@@ -44,6 +44,13 @@ class verify_module {
 public:
     virtual ~verify_module() = default;
 
+    /// **Whether this verifier can run attention above the MTP replay cap.**
+    /// The fused attention bitstream replays the KV cache in 16-row chunks, so
+    /// it stops at 16384 rows. A verifier that substitutes the prefill attention
+    /// core for its 16 full-attention layers can cross that line; the delta-net
+    /// layers are context-independent and stay on their own bitstream.
+    virtual bool long_context_attn() const { return false; }
+
     /// Take the snapshot a rejected draft rolls back to. Must precede the
     /// batch: the delta-net fold is destructive and this copy is its only
     /// inverse.

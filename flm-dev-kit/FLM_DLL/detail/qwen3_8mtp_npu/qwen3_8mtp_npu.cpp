@@ -60,8 +60,9 @@ inline uint64_t _elapsed_us(time_utils::time_point t0) {
 /// anything up to 12160 -- and the result is clamped to the cache cap
 /// (attn_cache::max_context(), 131072). The cap is what the prefill kv
 /// broadcast's 10-bit block dimension can walk; the verify replay's smaller
-/// 16384-row window is handled at runtime by routing decode to the prefill core
-/// (see forward()). _usable_context() is the length that still fits with a
+/// 16384-row window is handled at runtime by the hybrid verifier: its 48 delta
+/// layers stay on their context-free bitstream and its 16 attention layers use
+/// the prefill core, which walks 128-row blocks. _usable_context() is the length that still fits with a
 /// whole PREFILL_CHUNK of headroom, which the clamp preserves because it is
 /// exactly cap - PREFILL_CHUNK.
 ///
@@ -1252,8 +1253,14 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_lookup(int last_token,
 
     const time_utils::time_point t_cycle0 = time_utils::now();
     std::vector<int> vargmax;
+    // The hybrid verifier runs the batch itself: 48 delta layers on their fused
+    // bitstream, 16 attention layers on the prefill core, with the native
+    // snapshot/commit_prefix rollback. Only a verifier that cannot cross the
+    // replay cap falls back to the whole-stack prefill batch.
     const int accepted =
-        prefill_verify_batched(verify_ids, drafts, vargmax);
+        (verify_mod && verify_mod->long_context_attn())
+            ? prefill_verify(verify_ids, drafts, vargmax)
+            : prefill_verify_batched(verify_ids, drafts, vargmax);
     const uint64_t cycle_us = _elapsed_us(t_cycle0);
 
     const int commit = spec_last_commit;
@@ -1384,10 +1391,14 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     if (max_draft <= 0) return {};
     // Both learned drafters verify through the 16-row replay, which cannot walk
     // a context past replay_context(). Below that line they run as before; above
-    // it the host lookup drafter takes over, verified by the prefill core.
+    // it the host lookup drafter takes over. The verifier itself can cross the
+    // line when it can substitute the prefill attention core (long_context_attn),
+    // in which case the same lookup batch is verified by the hybrid module
+    // rather than by the full prefill core.
     const bool verify_can_run =
         current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
-        (int)q38npu::attn_cache::replay_context();
+            (int)q38npu::attn_cache::replay_context() ||
+        (verify_mod && verify_mod->long_context_attn());
     const bool lookup_armed =
         (int)MAX_L > (int)q38npu::attn_cache::replay_context();
     if (df) {
@@ -1590,17 +1601,16 @@ buffer<bf16> qwen3_8mtp_npu::Impl::forward(int ids) {
         const char* e = std::getenv("FLM_Q38_DECODE_VIA_PREFILL");
         return e && e[0] && std::strcmp(e, "0") != 0;
     }();
-    // **The verify replay stops at 16384 rows.** Its kv replay walks L_CHUNK
-    // rows per 10-bit chunk, so a pass above replay_context() - L_TOKENS cannot
-    // be emitted at all (gen_attn_layer_seq throws rather than truncating the
-    // history). Past that line decode moves to the prefill core, which walks
-    // 128-row blocks and holds the whole 131072-row buffer. It is slower per
-    // token (~3.4 s against ~0.9 s) but it is the only path that reaches the
-    // long context the buffer was sized for.
+    // **The verify replay stops at 16384 rows**, unless the verifier can
+    // substitute the prefill attention core for its 16 full-attention layers
+    // (long_context_attn). The delta-net layers are context-free, so that
+    // hybrid keeps the fast 48-layer path and pays the prefill core only for
+    // the 16 attention layers -- far cheaper than the whole-stack prefill path.
     const bool verify_fits =
         verify_mod != nullptr &&
-        current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
-            (int)q38npu::attn_cache::replay_context();
+        (verify_mod->long_context_attn() ||
+         current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
+             (int)q38npu::attn_cache::replay_context());
     if (via_prefill || !verify_fits) return this->_prefill_with_mm(one, nullptr);
     return _verify_window(one);
 }
@@ -1619,15 +1629,27 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
         throw std::runtime_error("a verify pass at " + std::to_string(current_context_length) +
                                  " would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     // ...and it must stay inside the replay's own 10-bit chunk window, which is
-    // smaller than a long-context buffer. Above it the prefill core is the only
-    // path; see forward().
-    if (current_context_length + q38npu::npu_lm_head_8::ROWS >
-        (int)q38npu::attn_cache::replay_context())
+    // smaller than a long-context buffer. A verifier that substitutes the
+    // prefill attention core crosses that line; the others must use the
+    // whole-stack prefill path instead.
+    const bool long_ctx = verify_mod && verify_mod->long_context_attn();
+    if (!long_ctx &&
+        current_context_length + q38npu::npu_lm_head_8::ROWS >
+            (int)q38npu::attn_cache::replay_context())
         throw std::runtime_error(
             "a verify pass at " + std::to_string(current_context_length) +
             " is past the " +
             std::to_string(q38npu::attn_cache::replay_context()) +
             "-token replay window -- use the prefill path");
+    // The hybrid attention pads its window to a whole PREFILL_CHUNK, so the
+    // same headroom the prefill path needs applies here.
+    if (long_ctx &&
+        current_context_length + (int)q38npu::attn_cache::PREFILL_CHUNK >
+            (int)MAX_L)
+        throw std::runtime_error(
+            "a verifier pass at " + std::to_string(current_context_length) +
+            " plus a 128-row prefill window would exceed MAX_L (" +
+            std::to_string(MAX_L) + ")");
     const int ctx_before = current_context_length;
     const std::vector<int32_t> input_idx = get_input_idx(ids, nullptr);
     verify_mod->run(ids, input_idx.data());
@@ -2038,7 +2060,8 @@ bool qwen3_8mtp_npu::supports_speculation() const {
     // Not a compile-time property: a checkpoint without the mtp.* tensors runs
     // fine on the plain decode path, and should not pay the branch forever.
     // A long-context buffer loses the MTP head (its replay is 16k-bounded) but
-    // gains the host lookup drafter, which the prefill core verifies.
+    // gains the host lookup drafter, which the hybrid verifier checks: 48 delta
+    // layers on their own bitstream, 16 attention layers on the prefill core.
     return this->_impl->spec_mod != nullptr || this->_impl->df != nullptr ||
            ((int)this->_impl->MAX_L > q38npu::attn_cache::replay_context());
 }

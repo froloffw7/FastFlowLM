@@ -20,6 +20,7 @@
 #include "common/npu/lm_head8_op.hpp"
 #include "common/rope.hpp"
 #include "common/window.hpp"
+#include "prefill/prefill_cpu.hpp"      // prefill_attn_block, the hybrid seam
 #include "qwen3_8mtp_model_def.hpp"
 
 #include <cstdlib>
@@ -61,7 +62,8 @@ public:
                q38npu::npu_lm_head_8* head8)
         : desc_(desc), stack_(stack), embed_(embed), head_(head),
           norm_w_(final_norm_w), head8_(head8),
-          attn_block_(&bufs_), linear_block_(&bufs_) {
+          attn_block_(&bufs_), linear_block_(&bufs_),
+          prefill_attn_(&bufs_, stack) {
         if (!head8_)
             throw std::runtime_error(
                 "verify: no NPU lm_head_8 -- module 3 projects on the device");
@@ -103,6 +105,11 @@ public:
         return fast_rollback_ && stack_->can_commit_prefix();
     }
 
+    /// The 48 delta-net layers are context-free and always run; only the 16
+    /// attention layers need the prefill core above the replay cap, and this
+    /// verifier substitutes it per call in run().
+    bool long_context_attn() const override { return true; }
+
     void commit_prefix(int accept_len) override {
         if (!held_)
             throw std::runtime_error("verify: commit_prefix without snapshot");
@@ -122,14 +129,31 @@ public:
         DPROF_RESET();
         DPROF_B(pass);
 
+        // **Hybrid attention past the replay cap.** The fused bitstream's KV
+        // replay is 16-row chunks in a 10-bit dimension, so it cannot walk a
+        // context above replay_context(). The prefill attention core uses
+        // 128-row blocks and can. The 48 delta-net layers are context-free and
+        // stay on their fused bitstream either way -- they are 75% of the
+        // weight stream and the reason this hybrid is worth having at all.
+        const int attn_ctx = stack_->attention_cache_len();
+        const bool hybrid =
+            attn_ctx >= 0 &&
+            attn_ctx + (int)q38npu::npu_lm_head_8::ROWS >
+                (int)q38npu::attn_cache::replay_context();
+
         float* x = bufs_.x.data();
         float* y = bufs_.y.data();
         const bool tapping = taps_ && taps_->enabled();
         if (tapping) taps_->begin(L);
         for (uint32_t i = 0; i < desc_->num_hidden_layers; i++) {
             decoder_layer& layer = (*stack_)[(int)i];
-            if (layer.is_full_attention()) attn_block_.forward(layer, x, L, y);
-            else                           linear_block_.forward(layer, x, L, y);
+            if (layer.is_full_attention()) {
+                if (hybrid) prefill_attn_.forward((int)i, x, L, y);
+                else        attn_block_.forward(layer, x, L, y);
+            }
+            else {
+                linear_block_.forward(layer, x, L, y);
+            }
             std::memcpy(x, y, (size_t)L * desc_->D * sizeof(float));
             if (tapping) taps_->capture((int)i, x, L);
         }
@@ -224,6 +248,7 @@ private:
     window_buffers      bufs_;
     verify_attn_block   attn_block_;
     verify_linear_block linear_block_;
+    prefill_attn_block  prefill_attn_;   ///< hybrid seam above the replay cap
     std::vector<float>  logits_;
     int                 rows_ = 0;
     bool                held_ = false;

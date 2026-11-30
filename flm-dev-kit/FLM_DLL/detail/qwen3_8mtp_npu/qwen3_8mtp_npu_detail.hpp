@@ -131,15 +131,15 @@ struct qwen3_8mtp_npu::Impl {
                        std::vector<int>& out_argmax);
 
     /// **Long-context speculation with a host-side drafter.** Above the MTP
-    /// head's 16384-token replay window the head is not built, but the prefill
-    /// core can verify a whole k+1 batch in one pass -- and its 512-row GEMM
-    /// costs the same for one row as for 512, so the batch is nearly free.
-    /// The drafter is a prompt lookup over `committed_ids`: find the most
+    /// head's 16384-token replay window the head is not built, but the verifier
+    /// can cross that line in hybrid mode (48 delta layers on their own
+    /// bitstream, 16 attention layers on the prefill core). Its 512-row GEMM
+    /// costs the same for one row as for eight, so a verified batch is nearly
+    /// free. The drafter is a prompt lookup over `committed_ids`: find the most
     /// recent earlier occurrence of the last few tokens and propose what
     /// followed it. Every proposal is verified by the base stack, so the
-    /// output is exact; a bad proposal costs one extra prefill (the rollback
-    /// re-runs the accepted prefix), a good one amortizes the pass over
-    /// several tokens.
+    /// output is exact; a bad proposal costs only the batch, whose rejected
+    /// suffix is dropped by the verifier's commit_prefix rollback.
     std::vector<int> speculate_lookup(int last_token, int max_draft);
     /// Up to `k` tokens that followed the last few committed tokens earlier in
     /// this context. Empty when no suffix of at least four tokens recurs.

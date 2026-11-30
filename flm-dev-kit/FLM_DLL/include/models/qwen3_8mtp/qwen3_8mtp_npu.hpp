@@ -192,9 +192,10 @@ public:
     ///         decode pads its window up to a whole 128-row block.
     /// \note A larger MAX_L (constructor or update_max_length) is lowered to this with a warning, so the runtime has to
     ///       read it back and cap its own context length, or it would decode past the last row the engine can write.
-    /// \note Above 16376 tokens decode runs through the prefill attention core rather than the verify replay, which is
-    ///       slower per token. The MTP head is replaced by a host-side prompt-lookup drafter, verified by that same
-    ///       prefill core: output stays exact, and copy/repetitive generations amortize one pass over several tokens.
+    /// \note Above 16376 tokens the verifier goes hybrid rather than falling back to the whole-stack prefill: its 48
+    ///       delta-net layers keep their context-free bitstream and only the 16 attention layers move to the prefill
+    ///       core. The MTP head is replaced by a host-side prompt-lookup drafter checked by that same verifier: output
+    ///       stays exact, and copy/repetitive generations amortize one pass over several tokens.
     ///       FLM_DISABLE_SPECULATION=1 turns it off for a plain-decode comparison.
     /// \note Non-virtual: it adds no vtable slot.
     uint32_t max_context_length() const;
