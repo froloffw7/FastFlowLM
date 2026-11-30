@@ -34,10 +34,10 @@ inline uint64_t _elapsed_us(time_utils::time_point t0) {
 }
 
 /// **The requested context turned into a KV cache buffer height.** The ONE
-/// place that happens, so that `Impl::MAX_L`, `attn_layout::MAX_L`,
-/// `mtp_layout::MAX_L` and the rows actually allocated are all the same number
-/// -- the way `MAX_L` reads in qwen3_5vl_npu, where `get_kv_cache_size(MAX_L)`
-/// is simply `MAX_L * (DK + DV)`.
+/// place that happens, so that `Impl::MAX_L`, `attn_layout::MAX_L` and the rows
+/// actually allocated are all the same number -- the way `MAX_L` reads in
+/// qwen3_5vl_npu, where `get_kv_cache_size(MAX_L)` is simply
+/// `MAX_L * (DK + DV)`.
 ///
 /// Up to 8192 tokens, three things happen here, in order:
 ///
@@ -55,14 +55,15 @@ inline uint64_t _elapsed_us(time_utils::time_point t0) {
 ///                 of the BO. The 128 rows are what keeps a caller who fills
 ///                 the context to the power of two from tripping those guards.
 ///
-/// **Above 8192 the power of two would overshoot the cap** (FLM#1001): 16384
-/// plus the headroom is 16512 rows, past attn_layout's 16384, so every length
-/// between 8193 and 16384 failed to load. There the headroom goes on first and
-/// the sum rounds up to a whole page (4096 rows) -- 12288 for anything up to
-/// 12160 -- and the result is clamped to the cap. Near the cap that leaves less
-/// than a PREFILL_CHUNK of headroom; _prefill_with_mm then runs the last rows
-/// of a prompt through the verify pass instead, which needs only L_TOKENS of
-/// it. _usable_context() is the length that still fits.
+/// **Above 8192 the power of two would overshoot** (FLM#1001): the headroom goes
+/// on first and the sum rounds up to a whole page (4096 rows) -- 12288 for
+/// anything up to 12160 -- and the result is clamped to the cache cap
+/// (attn_cache::max_context(), 131072). The cap is what the prefill kv
+/// broadcast's 10-bit block dimension can walk; the verify replay's smaller
+/// 16384-row window is handled at runtime by routing decode to the prefill core
+/// (see forward()). _usable_context() is the length that still fits with a
+/// whole PREFILL_CHUNK of headroom, which the clamp preserves because it is
+/// exactly cap - PREFILL_CHUNK.
 ///
 /// The result is a multiple of PREFILL_CHUNK, which is what `build()` asserts
 /// -- a power of two at or above 4096 already is one, so the round is a
@@ -83,15 +84,16 @@ inline uint32_t _kv_buffer_rows(uint32_t requested) {
     return (n + C - 1) / C * C;
 }
 
-/// **The longest context the engine can hold: 16377 tokens.** The buffer tops
-/// out at attn_layout's 16384 rows, and the deepest verify pass -- a decode
-/// step or the tail of a prompt -- still appends a whole L_TOKENS (8) rows, so
-/// it has to start at 16376 at the latest. The prefill path's 128-row padding
-/// is not the bound: _prefill_with_mm hands the rows it cannot pad to the
-/// verify pass.
+/// **The longest context the engine can hold: 130944 tokens.** The buffer tops
+/// out at attn_cache::max_context() (131072 rows), and the prefill path -- which
+/// carries every decode step above the verify replay's 16384-token window --
+/// pads its window up to a whole PREFILL_CHUNK, so the last legal cursor is
+/// 128 rows below the top. Below 16376 the verify path needs only 8, but the
+/// buffer is sized for the prefill path because that is what a long context
+/// uses.
 constexpr uint32_t _usable_context() {
     return (uint32_t)q38npu::attn_cache::max_context() -
-           (uint32_t)q38npu::npu_lm_head_8::ROWS + 1;
+           (uint32_t)q38npu::attn_cache::PREFILL_CHUNK;
 }
 
 /// A request past _usable_context() is lowered to it, with a warning, rather
@@ -441,7 +443,16 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
 
     // A checkpoint without the mtp.* tensors is still a usable base model, so
     // a missing head disables speculation rather than throwing.
-    if (!df && desc.mtp_num_hidden_layers > 0 &&
+    //
+    // **A buffer larger than the verify replay's 16384 rows disables it too.**
+    // The head's own KV cache replays the context through MTP_layer.xclbin,
+    // whose chunk dimension is the same 10-bit field as the base verify replay,
+    // so it cannot be walked above replay_context(). Rather than build a head
+    // that would fail on the first draft past that line, leave it out and let
+    // the host prompt-lookup drafter take over: its batches are verified by the
+    // prefill core, so the output is still exact (see speculate_lookup).
+    const bool spec_fits = (int)MAX_L <= q38npu::attn_cache::replay_context();
+    if (!df && desc.mtp_num_hidden_layers > 0 && spec_fits &&
         weights->has("model.mtp.layers.0.self_attn.q_proj.weight")) {
         // Same rule as the attention stack: no host arm. The draft head used
         // to have one (`FLM_Q38_MTP_CPU`) because speculation is output-neutral
@@ -471,8 +482,15 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
             prefill_attn_xclbin, proj_xclbin, lm_head_npu.get());
     }
     else if (!df && desc.mtp_num_hidden_layers > 0) {
-        header_print("FLM", "config declares an MTP head but model.q4nx carries "
-                            "no model.mtp.* tensors -- speculation disabled");
+        if (!spec_fits)
+            header_print("FLM", "context " + std::to_string(MAX_L) +
+                                " exceeds the MTP head's " +
+                                std::to_string(q38npu::attn_cache::replay_context()) +
+                                "-token replay window -- MTP head off, long-context "
+                                "lookup drafter enabled");
+        else
+            header_print("FLM", "config declares an MTP head but model.q4nx carries "
+                                "no model.mtp.* tensors -- speculation disabled");
     }
 
     this->clear_context();
@@ -543,7 +561,25 @@ void qwen3_8mtp_npu::Impl::update_max_length(uint32_t new_MAX_L) {
     // attention layers are bounded by MAX_L.
     this->MAX_L = new_MAX_L;
     stack.set_max_length((int)this->MAX_L);
-    if (spec_mod) spec_mod->set_max_length((int)this->MAX_L);
+    if (spec_mod) {
+        if ((int)this->MAX_L > (int)q38npu::attn_cache::replay_context()) {
+            // The head's replay cannot walk a buffer this tall (its 10-bit
+            // chunk dimension tops out at replay_context()). Drop it rather
+            // than grow it into a layout build() refuses; supports_speculation()
+            // then reports false and the frontend decodes plainly, with
+            // forward() moving contexts above the line to the prefill core.
+            spec_mod.reset();
+            mtp_hist.clear();
+            mtp_hist_base = current_context_length;
+            header_print("FLM", "context grown past the MTP head's " +
+                                std::to_string(q38npu::attn_cache::replay_context()) +
+                                "-token replay window -- MTP head dropped, lookup "
+                                "drafter enabled");
+        }
+        else {
+            spec_mod->set_max_length((int)this->MAX_L);
+        }
+    }
 
     header_print("FLM", "Context grown to " + std::to_string(this->MAX_L) +
                         "; caches were resized in place and keep their contents");
@@ -721,14 +757,27 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
 
     // **Near the top of the cache (FLM#1001).** A prefill pass pads its window
     // to a whole PREFILL_CHUNK and the padding has to fit too, so `fit` real
-    // rows are all it can still take. Above 16256 tokens the buffer cannot keep
-    // 128 rows of headroom (see _kv_buffer_rows), so a prompt ending there sends
-    // its tail through the verify pass, eight rows at a time, which only needs
-    // L_TOKENS of room. Text only: the verify pass embeds ids, it cannot splice
-    // image rows.
+    // rows are all it can still take. The verify path needs only L_TOKENS of
+    // room, so it can absorb a short tail -- but only while the context is
+    // still inside its 16384-row replay window. Above that window the verify
+    // path cannot be used at all, and a prompt that does not fit is an error
+    // rather than a silent truncation. Text only: the verify pass embeds ids,
+    // it cannot splice image rows.
     constexpr int C = q38npu::attn_cache::PREFILL_CHUNK;
     const int fit = ((int)MAX_L - current_context_length) / C * C;
-    if (L_in > fit && verify_mod) {
+    if (L_in > fit) {
+        const bool verify_safe =
+            verify_mod != nullptr &&
+            current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
+                (int)q38npu::attn_cache::replay_context();
+        if (!verify_safe)
+            throw std::runtime_error(
+                "prefill: " + std::to_string(L_in) + " tokens at context " +
+                std::to_string(current_context_length) + " leave no room for a " +
+                std::to_string(C) + "-row prefill window in MAX_L " +
+                std::to_string(MAX_L) + ", and the context is past the verify "
+                "path's " + std::to_string(q38npu::attn_cache::replay_context()) +
+                "-token replay window");
         if (payload)
             throw std::runtime_error("prefill: a prompt with images has to end at least " +
                                      std::to_string(C) + " tokens below the context limit");
@@ -901,6 +950,10 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
     if (verify_ids.size() != drafts.size() + 1)
         throw std::runtime_error("prefill_verify: need k+1 ids for k drafts");
     const int L = (int)verify_ids.size();
+    // This path fills its logits through verify_mod; clear the flag the
+    // long-context lookup path sets so last_speculation_logits() reads the
+    // right buffer.
+    spec_logits_prefill = false;
 
     // Before the batch: once the 48 delta-net layers have folded these tokens
     // there is no way back, because the fold is destructive.
@@ -1051,8 +1104,184 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
 }
 
 // ===============================================
-// the cycle: draft / verify / commit
+// long-context speculation: host lookup + prefill verify
 // ===============================================
+std::vector<int> qwen3_8mtp_npu::Impl::lookup_draft(int last_token, int k) {
+    // `committed_ids` holds every token with a KV row; `last_token` is the one
+    // still missing one. The suffix to look for is the tail of that stream,
+    // ending at `last_token`, and the proposal is whatever followed the same
+    // suffix the last time it occurred.
+    const int n = (int)committed_ids.size();
+    if (n < 4 || k <= 0) return {};
+
+    // Longest suffix first: a six-token match predicts much better than a
+    // three-token one, and the proposal costs the same pass either way. The
+    // cap keeps the scan cheap and the match meaningful.
+    const int max_m = std::min(8, n);
+    for (int m = max_m; m >= 4; m--) {
+        // Positions p where committed_ids[p .. p+m-2] equals the suffix's
+        // first m-1 tokens and committed_ids[p+m-1] equals `last_token`.
+        // Searched newest-first so the proposal follows the most recent
+        // occurrence, which is the one the model is most likely repeating.
+        for (int p = n - m; p >= 0; p--) {
+            bool match = committed_ids[(size_t)(p + m - 1)] == last_token;
+            for (int i = 0; match && i < m - 1; i++)
+                if (committed_ids[(size_t)(p + i)] !=
+                    committed_ids[(size_t)(n - m + 1 + i)])
+                    match = false;
+            if (!match) continue;
+
+            // The continuation must come from already-committed text, so it
+            // stops at the current end. A proposal that runs into `last_token`
+            // itself is not a prediction of the future.
+            std::vector<int> out;
+            out.reserve((size_t)k);
+            for (int i = 0; i < k && p + m + i < n; i++)
+                out.push_back(committed_ids[(size_t)(p + m + i)]);
+            if (!out.empty()) return out;
+        }
+    }
+    return {};
+}
+
+int qwen3_8mtp_npu::Impl::prefill_verify_batched(
+        const std::vector<int>& verify_ids,
+        const std::vector<int>& drafts,
+        std::vector<int>& out_argmax) {
+    if (verify_ids.size() != drafts.size() + 1)
+        throw std::runtime_error(
+            "prefill_verify_batched: need k+1 ids for k drafts");
+    const int L = (int)verify_ids.size();
+    if (L > q38npu::npu_lm_head_8::ROWS)
+        throw std::runtime_error(
+            "prefill_verify_batched: the 8-row head projects at most " +
+            std::to_string(q38npu::npu_lm_head_8::ROWS) + " rows");
+
+    const int ctx_before = current_context_length;
+    const int pos_before = general_token_idx;
+
+    // Snapshot before the batch. The delta-net fold is destructive, so this
+    // copy is the only inverse -- the same reason verify_module::snapshot()
+    // exists, and the same slot the verify path uses.
+    stack.save_state(qwen38::state_slot::speculative);
+
+    std::vector<int> ids = verify_ids;
+    // Runs the whole 64-layer stack over the batch, appends all L rows, and
+    // leaves the last window's pre-norm hidden states in last_hidden.
+    this->_prefill_with_mm(ids, nullptr);
+    if (last_window_len != L || last_hidden == nullptr)
+        throw std::runtime_error(
+            "prefill_verify_batched: the batch did not leave " +
+            std::to_string(L) + " hidden rows (got " +
+            std::to_string(last_window_len) + ")");
+
+    // Project every row at once with the same 8-row head the verify path uses.
+    // Row i is the base model's distribution after verify_ids[i], so its
+    // argmax is the token that should follow it.
+    const int vocab = (int)desc.vocab_size;
+    spec_logits_host.resize((size_t)L * (size_t)vocab);
+    lm_head8_npu->run(last_hidden, L, final_norm_w.data(), L,
+                      spec_logits_host.data(), desc.rms_eps);
+    spec_logits_prefill = true;
+
+    out_argmax.assign((size_t)L, 0);
+    for (int i = 0; i < L; i++) {
+        const float* row = spec_logits_host.data() + (size_t)i * (size_t)vocab;
+        // The chooser may carry grammar/constraint state, so it must see the
+        // rows strictly in order and stop at the first mismatch, exactly as
+        // prefill_verify's loop does.
+        out_argmax[(size_t)i] =
+            spec_chooser ? spec_chooser(i, row, vocab)
+                         : cpu_ref::argmax(row, vocab);
+        if (i < L - 1 && out_argmax[(size_t)i] != drafts[(size_t)i]) break;
+    }
+
+    const qwen38::accept_result r = qwen38::accept_prefix(out_argmax, drafts);
+    const int stop_at = _first_stop(out_argmax, r.accepted);
+    const int commit = (stop_at >= 0) ? stop_at + 1 : r.accepted + 1;
+    spec_last_commit = commit;
+    spec_last_replay_us = 0;
+
+    if (commit < L) {
+        // Rejected suffix. Restore the snapshot, rewind the ledgers, and run
+        // only the accepted prefix. The first pass's rows 0 .. commit-1 are
+        // causally independent of the rejected rows, so the logits already in
+        // spec_logits_host are the right ones for the committed tokens.
+        const time_utils::time_point t_replay0 = time_utils::now();
+        stack.restore_state(qwen38::state_slot::speculative);
+        set_context_length(ctx_before, pos_before);
+        _trim_committed(ctx_before);
+        std::vector<int> keep(verify_ids.begin(), verify_ids.begin() + commit);
+        this->_prefill_with_mm(keep, nullptr);
+        spec_last_replay_us = _elapsed_us(t_replay0);
+    }
+    // else: the batch committed all L rows; the snapshot is stale.
+
+    return r.accepted;
+}
+
+std::vector<int> qwen3_8mtp_npu::Impl::speculate_lookup(int last_token,
+                                                        int max_draft) {
+    spec_logit_rows = 0;
+    spec_logits_prefill = false;
+    spec_last_prime_us = 0;
+    spec_prime_pending = false;
+    if (!weights || max_draft <= 0) return {};
+    if (current_context_length <= 0) return {};
+    if ((int)committed_ids.size() != current_context_length) return {};
+
+    // One 8-row head projects the whole batch, so the batch is at most eight
+    // rows: `last_token` plus seven drafts.
+    const int k = std::min(max_draft, (int)q38npu::npu_lm_head_8::ROWS - 1);
+    // A prefill pass pads its window to a whole PREFILL_CHUNK, so the batch
+    // has to leave that much headroom. _usable_context() already reserves it;
+    // this declines rather than throwing on a caller that ignored the cap.
+    if (current_context_length + (int)q38npu::attn_cache::PREFILL_CHUNK >
+        (int)MAX_L)
+        return {};
+
+    const time_utils::time_point t_draft0 = time_utils::now();
+    const std::vector<int> drafts = lookup_draft(last_token, k);
+    const uint64_t draft_us = _elapsed_us(t_draft0);
+    if (drafts.empty()) return {};
+
+    std::vector<int> verify_ids;
+    verify_ids.reserve(drafts.size() + 1);
+    verify_ids.push_back(last_token);
+    verify_ids.insert(verify_ids.end(), drafts.begin(), drafts.end());
+
+    const time_utils::time_point t_cycle0 = time_utils::now();
+    std::vector<int> vargmax;
+    const int accepted =
+        prefill_verify_batched(verify_ids, drafts, vargmax);
+    const uint64_t cycle_us = _elapsed_us(t_cycle0);
+
+    const int commit = spec_last_commit;
+    std::vector<int> committed(vargmax.begin(), vargmax.begin() + commit);
+    spec_logit_rows = commit;
+
+    const uint64_t replay_us = std::min(spec_last_replay_us, cycle_us);
+    spec_cycles++;
+    spec_accepted_total += (uint64_t)accepted;
+    spec_drafted_total  += (uint64_t)drafts.size();
+    spec_tokens_total   += (uint64_t)committed.size();
+    spec_verify_rows    += (uint64_t)verify_ids.size();
+    spec_draft_us       += draft_us;
+    spec_verify_us      += cycle_us - replay_us;
+    spec_replay_us      += replay_us;
+    spec_cycle_us       += _elapsed_us(t_cycle0);
+    spec_draft_steps    += 1;
+    if (commit < (int)verify_ids.size()) spec_replays++;
+
+    DEBUG_BLOCK(1,
+        header_print("FLM", "speculate (lookup): " + std::to_string(accepted) +
+                            "/" + std::to_string(drafts.size()) +
+                            " accepted, " + std::to_string(commit) +
+                            " committed"););
+    return committed;
+}
+
+
 std::vector<int> qwen3_8mtp_npu::Impl::mtp_catch_up_window(int last_token,
                                                            int width) const {
     // The head's row r holds position r+1, so covering positions cache+1 .. C
@@ -1152,9 +1381,28 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     // ordinary forward() + sample() instead. So all of them come before any
     // state is mutated.
     spec_logit_rows = 0;
-    if (df) return speculate_df(last_token, max_draft);
-    if (!spec_mod || !weights) return {};
     if (max_draft <= 0) return {};
+    // Both learned drafters verify through the 16-row replay, which cannot walk
+    // a context past replay_context(). Below that line they run as before; above
+    // it the host lookup drafter takes over, verified by the prefill core.
+    const bool verify_can_run =
+        current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
+        (int)q38npu::attn_cache::replay_context();
+    const bool lookup_armed =
+        (int)MAX_L > (int)q38npu::attn_cache::replay_context();
+    if (df) {
+        if (verify_can_run) return speculate_df(last_token, max_draft);
+        return lookup_armed ? speculate_lookup(last_token, max_draft)
+                            : std::vector<int>{};
+    }
+    // Past the MTP head's replay window the head is not built (load_weights
+    // skips it), but the prefill core can verify a whole batch.
+    if (!spec_mod) {
+        return lookup_armed ? speculate_lookup(last_token, max_draft)
+                            : std::vector<int>{};
+    }
+    if (!verify_can_run) return {};
+    if (!weights) return {};
     if (current_context_length <= 0) return {};
     if ((int)committed_ids.size() != current_context_length) return {};
 
@@ -1342,7 +1590,18 @@ buffer<bf16> qwen3_8mtp_npu::Impl::forward(int ids) {
         const char* e = std::getenv("FLM_Q38_DECODE_VIA_PREFILL");
         return e && e[0] && std::strcmp(e, "0") != 0;
     }();
-    if (via_prefill || !verify_mod) return this->_prefill_with_mm(one, nullptr);
+    // **The verify replay stops at 16384 rows.** Its kv replay walks L_CHUNK
+    // rows per 10-bit chunk, so a pass above replay_context() - L_TOKENS cannot
+    // be emitted at all (gen_attn_layer_seq throws rather than truncating the
+    // history). Past that line decode moves to the prefill core, which walks
+    // 128-row blocks and holds the whole 131072-row buffer. It is slower per
+    // token (~3.4 s against ~0.9 s) but it is the only path that reaches the
+    // long context the buffer was sized for.
+    const bool verify_fits =
+        verify_mod != nullptr &&
+        current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
+            (int)q38npu::attn_cache::replay_context();
+    if (via_prefill || !verify_fits) return this->_prefill_with_mm(one, nullptr);
     return _verify_window(one);
 }
 
@@ -1359,6 +1618,16 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
     if (current_context_length + q38npu::npu_lm_head_8::ROWS > (int)MAX_L)
         throw std::runtime_error("a verify pass at " + std::to_string(current_context_length) +
                                  " would exceed MAX_L (" + std::to_string(MAX_L) + ")");
+    // ...and it must stay inside the replay's own 10-bit chunk window, which is
+    // smaller than a long-context buffer. Above it the prefill core is the only
+    // path; see forward().
+    if (current_context_length + q38npu::npu_lm_head_8::ROWS >
+        (int)q38npu::attn_cache::replay_context())
+        throw std::runtime_error(
+            "a verify pass at " + std::to_string(current_context_length) +
+            " is past the " +
+            std::to_string(q38npu::attn_cache::replay_context()) +
+            "-token replay window -- use the prefill path");
     const int ctx_before = current_context_length;
     const std::vector<int32_t> input_idx = get_input_idx(ids, nullptr);
     verify_mod->run(ids, input_idx.data());
@@ -1768,7 +2037,10 @@ extern "C" const flm_state_api* qwen3_8mtp_state_api(void* engine) {
 bool qwen3_8mtp_npu::supports_speculation() const {
     // Not a compile-time property: a checkpoint without the mtp.* tensors runs
     // fine on the plain decode path, and should not pay the branch forever.
-    return this->_impl->spec_mod != nullptr || this->_impl->df != nullptr;
+    // A long-context buffer loses the MTP head (its replay is 16k-bounded) but
+    // gains the host lookup drafter, which the prefill core verifies.
+    return this->_impl->spec_mod != nullptr || this->_impl->df != nullptr ||
+           ((int)this->_impl->MAX_L > q38npu::attn_cache::replay_context());
 }
 
 std::vector<int> qwen3_8mtp_npu::speculate(int last_token, int max_draft) {
@@ -1843,7 +2115,16 @@ const float* qwen3_8mtp_npu::last_speculation_logits(int& rows, int& vocab) cons
     rows  = 0;
     vocab = 0;
     const Impl* impl = this->_impl;
-    if (!impl->verify_mod || impl->spec_logit_rows <= 0) return nullptr;
+    if (impl->spec_logit_rows <= 0) return nullptr;
+    if (impl->spec_logits_prefill) {
+        const size_t need = (size_t)impl->spec_logit_rows *
+                            (size_t)impl->desc.vocab_size;
+        if (impl->spec_logits_host.size() < need) return nullptr;
+        rows  = impl->spec_logit_rows;
+        vocab = (int)impl->desc.vocab_size;
+        return impl->spec_logits_host.data();
+    }
+    if (!impl->verify_mod) return nullptr;
     int verify_rows = 0;
     const float* logits = impl->verify_mod->logits(verify_rows, vocab);
     if (!logits || verify_rows < impl->spec_logit_rows) {

@@ -188,9 +188,14 @@ public:
     void set_speculation_chooser(std::function<int(int, const float*, int)> chooser);
 
     /// \brief the longest context this engine can hold, in tokens (FLM#1001)
-    /// \return 16377: the KV cache tops out at 16384 rows and a verify pass appends 8
+    /// \return 130944: the KV cache tops out at 131072 rows and the prefill path that carries long-context
+    ///         decode pads its window up to a whole 128-row block.
     /// \note A larger MAX_L (constructor or update_max_length) is lowered to this with a warning, so the runtime has to
     ///       read it back and cap its own context length, or it would decode past the last row the engine can write.
+    /// \note Above 16376 tokens decode runs through the prefill attention core rather than the verify replay, which is
+    ///       slower per token. The MTP head is replaced by a host-side prompt-lookup drafter, verified by that same
+    ///       prefill core: output stays exact, and copy/repetitive generations amortize one pass over several tokens.
+    ///       FLM_DISABLE_SPECULATION=1 turns it off for a plain-decode comparison.
     /// \note Non-virtual: it adds no vtable slot.
     uint32_t max_context_length() const;
 

@@ -130,6 +130,28 @@ struct qwen3_8mtp_npu::Impl {
                        const std::vector<int>& drafts,
                        std::vector<int>& out_argmax);
 
+    /// **Long-context speculation with a host-side drafter.** Above the MTP
+    /// head's 16384-token replay window the head is not built, but the prefill
+    /// core can verify a whole k+1 batch in one pass -- and its 512-row GEMM
+    /// costs the same for one row as for 512, so the batch is nearly free.
+    /// The drafter is a prompt lookup over `committed_ids`: find the most
+    /// recent earlier occurrence of the last few tokens and propose what
+    /// followed it. Every proposal is verified by the base stack, so the
+    /// output is exact; a bad proposal costs one extra prefill (the rollback
+    /// re-runs the accepted prefix), a good one amortizes the pass over
+    /// several tokens.
+    std::vector<int> speculate_lookup(int last_token, int max_draft);
+    /// Up to `k` tokens that followed the last few committed tokens earlier in
+    /// this context. Empty when no suffix of at least four tokens recurs.
+    std::vector<int> lookup_draft(int last_token, int k);
+    /// `prefill_verify()` for a context past the verify replay: run
+    /// `verify_ids` through the prefill core, project every row with the
+    /// 8-row head, and commit the accepted prefix (snapshot, roll back and
+    /// re-prefill on a partial accept). Returns the accepted draft count.
+    int prefill_verify_batched(const std::vector<int>& verify_ids,
+                               const std::vector<int>& drafts,
+                               std::vector<int>& out_argmax);
+
     /// The stop ids, or empty when the caller never set them. Held as a plain
     /// vector rather than a set: it has three entries for this checkpoint and
     /// is scanned at most k+1 times per cycle, so a hash would cost more than
@@ -161,6 +183,13 @@ struct qwen3_8mtp_npu::Impl {
     /// when it declined. Kept apart from spec_last_commit because a decline
     /// leaves that, and the verify logits, at the previous cycle's values.
     int spec_logit_rows = 0;
+
+    /// **Where the last speculate()'s logits came from.** The MTP/DFlash path
+    /// leaves them in `verify_mod`; the long-context lookup path computes them
+    /// from the prefill module's hidden rows and keeps them here as fp32. A
+    /// single flag selects the source rather than two accessors.
+    std::vector<float> spec_logits_host;
+    bool               spec_logits_prefill = false;
 
     /// One full cycle: catch the head up, draft, verify, commit. Returns the
     /// committed tokens, or {} to decline.
