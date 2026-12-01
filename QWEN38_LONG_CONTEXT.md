@@ -155,6 +155,20 @@ Document in `system`, question in `user`, `qwen3.8-mtp:27b`, `-c 131072`.
 | 17 097 tok | 177.54 s | **3.94 s** | 1552 MiB |
 | 100 196 tok | 1398 s (~23.3 min) | **5.03 s** | 8369 MiB |
 
+### 4.3 Real 100k code-review cycle (DFlash2 + prefix cache)
+
+Document ~98k tokens in `system` (Python function at the end), two different review
+questions in `user`, `qwen3.8-dflash2:27b`, 128 max tokens.
+
+| | wall | prefill | decode | decode t/s | DFlash accept |
+|---|---|---|---|---|---|
+| A: first review (cold) | 1434 s (~23.9 min) | 1326.63 s | 104.81 s | 1.22 | 2.74 |
+| B: follow-up fix (warm) | **54 s** | **4.91 s** (98 350 cached) | 44.71 s | **1.97** | 3.39 |
+
+Slot: **8219 MiB** for 98 350 tokens; budget 14336 MiB. Both answers were correct
+and concise (empty-list bug; then a guard-based fix). So the working loop is:
+one ~22-minute document ingestion, then ~1 minute per follow-up question at 100k.
+
 Slot cost ~84 KiB/token + 151 MiB state:
 - 17k -> ~1.55 GiB
 - 100k -> ~8.2 GiB
