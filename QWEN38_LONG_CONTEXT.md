@@ -39,6 +39,7 @@ produced wrong-language / hallucinated answers. The cap is now 1023.
 | `78108489` | 130k context cap, prefill-core long-context decode, host lookup drafter |
 | `724268b3` | hybrid verifier (48 delta layers on their fused bitstream, 16 attention layers on the prefill core) |
 | `3a285235` | 1023-block boundary fix, replay cap 16 368, hard guards at 1024 |
+| `5db71300` | delta q4: drop the dead `b_col` cache (+6.4% decode); L=16 mmul tiling groundwork |
 
 Build:
 
@@ -195,6 +196,63 @@ Slot cost ~84 KiB/token + 151 MiB state:
 Memory at 100k: live KV ~6.25 GiB + slot ~8.2 GiB + weights ~17 GB + state ~0.16 GB
 ~= 32 GB. Fits 64 GB; the slot is host RAM, not a pinned BO.
 
+### 4.5 Delta kernel: the dead `b_col` cache (+6.4%)
+
+The default q4 mmul path takes its per-group activation sums from the matrix
+unit and never reads `b_col_reduce_*`; only the `Q4K_MAC_LEGACY` vector x scalar
+kernel does. `proj_main` nevertheless filled that 17 KiB cache at `i == 0` for
+every mvm, and `proj_tile` allocated it on every projection core. Both the fill
+and the allocation are now behind `Q4K_MAC_LEGACY` (default 0), which still
+builds the old kernel with `make bitstream Q4K_MAC_LEGACY=1`.
+
+A/B on the 433-token ITEM list, 4096 ctx, MTP, HRX, same request:
+
+| xclbin | 32 tokens | 128 tokens | accept | output |
+|---|---|---|---|---|
+| shipped | 6.577 t/s (4.87 s) | 7.644 t/s (16.75 s) | 5.20 / 6.47 | reference |
+| rebuilt | **7.005 t/s (4.57 s)** | **8.134 t/s (15.74 s)** | 5.20 / 6.47 | identical |
+
++6.4-6.5% on both lengths; the acceptance and the text do not move. The host
+harness (`make host`) stays at ~23-24 ms for 8 rows, so this is steady-state
+dispatch work, not the one-pass latency the harness includes.
+
+This build: `build/QWEN3_8_27B/xclbins/deltanet_layer.xclbin`, 305 770 B,
+sha256 `21245c0e6ca6ff233ee0e7192b3ac36d78e341fecf95d966cd258a7e2ff15d90`,
+`rtp_addresses.txt` empty. Install by backing up and replacing
+`/opt/fastflowlm/xclbins/Qwen3.8-27B-NPU2/deltanet_layer.xclbin`; no engine
+rebuild and no RTP coupling.
+
+### 4.6 L=16 status: q4 compiles, the layer does not fit
+
+The q4 tiling is generalized to `L = 8/16`: two 8-token halves share one weight
+tile, each half keeps the L=8 register set, and `proj_main.o` compiles at
+`L_TOKENS=16`. The full bitstream is still blocked by two hard limits, both
+measured from the target model/layout:
+
+1. **rms hidden residency.** 16 rows x D bf16 need 16 CT memory banks. The rms
+   core reaches own + west + north + south, but own 4 banks are `x_ping`,
+   `x_pong`, `w`, `y`; west/north/south give at most 3 x 4 = 12. With the
+   current tile it has only 2 reachable neighbour tiles = 8 rows, which is the
+   `rms_residual.py` capacity check. The C ABI also spells out `h0..h7`
+   (`static_assert(L_TOKENS == 8)`).
+2. **x replay memtile.** The dedicated down buffer is
+   `L_TOKENS * intermediate_size` bf16 = 544 KiB at L=16, over the 512 KiB
+   (`0x80000`) memtile. At L=8 it is 272 KiB; the shared qkv/o/up_gate buffer
+   is 160 KiB at L=16 (96 KiB at L=8).
+
+So a 16-row block needs an rms redesign (DDR/memtile-backed `h`, or a
+different phase schedule) and a split down phase -- a dataflow project, not a
+knob. The largest block that fits both limits without that redesign is 12:
+down 408 KiB, and 12 resident rows via moving rms to `CT[1][3]` and swapping
+`gate` out of `CT[2][3]` (west/north/south = 12). That still needs q4 8+4
+tiling and engine support for 11 drafts.
+
+### 4.7 Weight prefetch depth: negative
+
+Four weight stages per CT (18.9 KiB, crossing a 16 KiB bank) measured 34 ms
+against 24 ms for ping/pong in the host harness. Deeper prefetch is worse on
+this array; reverted.
+
 ## 5. Operating recipe
 
 ```bash
@@ -262,9 +320,13 @@ delta weight stream is fixed), not about the verify shape:
 
 - **Weight bandwidth / lower-bit weights for the delta layers** (75% of the cycle,
   ~11.5 GB streamed per verified block). A better DMA schedule or a 3-bit format
-  would move the floor; quality and layout work required.
-- **Larger verified block** (16 rows instead of 8): shares the delta stream over
-  more rows, but needs a 16-row delta/attention bitstream and `lm_head` shape.
+  would move the floor; quality and layout work required. Removing the dead
+  `b_col` work already recovered 6.4% (4.5); deeper prefetch did not (4.7).
+- **Larger verified block** (16 rows instead of 8): the q4 tiling is ready and
+  compiles, but the full layer does not fit: rms `h` needs 16 banks against 12
+  reachable, and down's x replay is 544 KiB against a 512 KiB memtile (4.6).
+  12 rows is the largest block that fits both; it needs a tile reshuffle, q4
+  8+4 tiling and an 11-draft engine path.
 - **Decode-shaped attention/GEMM** (M = 8/32 instead of 128 query rows): helps the
   ~20% attention share, not the delta stream; lower ROI than it first looked.
 - int8 KV first (2x bandwidth/memory on the ~20% attention share, simpler);
@@ -281,8 +343,14 @@ delta weight stream is fixed), not about the verify shape:
 - [ ] MTP head with a sliding window: it accepted 5.2/7 at 4k, well above DFlash2's
       3.4. Window its 16k replay (<=1023 chunks), keep a ring cache, and re-base
       positions; no kernel change if the replay window is a host parameter.
-- [ ] Kernel work deferred: delta weight bandwidth / lower-bit weights, larger
-      verified block, int8 KV/TurboQuant, Qwen3.6-MoE Q8_0.
+- [x] Delta q4: remove the dead `b_col` fill/allocation. +6.4% decode at both
+      32 and 128 tokens, same output and acceptance (4.5).
+- [ ] L=16 verified block: q4 tiling compiles, but the layer is blocked by rms
+      residency (12 reachable banks) and down's 544 KiB > 512 KiB memtile (4.6).
+      Either take 12 rows (tile reshuffle + 8+4 tiling + 11-draft engine) or
+      redesign rms `h` and split down -- both are dataflow projects.
+- [ ] Kernel work deferred: lower-bit weights, int8 KV/TurboQuant,
+      Qwen3.6-MoE Q8_0.
 
 ## 9. Reproducing the tests
 
