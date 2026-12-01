@@ -169,6 +169,23 @@ Slot: **8219 MiB** for 98 350 tokens; budget 14336 MiB. Both answers were correc
 and concise (empty-list bug; then a guard-based fix). So the working loop is:
 one ~22-minute document ingestion, then ~1 minute per follow-up question at 100k.
 
+### 4.4 Where the warm cycle goes
+
+A warm 100k cycle (~2.1-2.2 s) decomposes as:
+
+| part | cost |
+|---|---|
+| 48 delta-net layers (fused verify bitstream, L=8) | ~1.38 s (75%) |
+| 16 attention layers (hybrid prefill core, KV stream) | ~0.3-0.5 s (~20%) |
+| lm_head_8 | ~0.07 s |
+| DFlash2 drafter (absorb + 5 layers + selector) | ~0.36 s (~17%) |
+
+The delta weight stream (~75% of ~15.4 GB) is the floor and is **shared across the
+8 verified rows**, so the multiplier is the acceptance length: 3.4/7 accepted gives
+~4.4 tokens per cycle; 5.5/7 would give ~0.33 s/token (~1.5x). The attention shape
+is only ~20% of the cycle, so a decode-shaped attention kernel is a smaller lever
+than it looks; weight bandwidth and acceptance are the real ones.
+
 Slot cost ~84 KiB/token + 151 MiB state:
 - 17k -> ~1.55 GiB
 - 100k -> ~8.2 GiB
@@ -222,21 +239,34 @@ Request shape:
 
 ## 7. Remaining opportunities (no kernel redesign)
 
-1. DFlash2 for all long-context free-form work (done; measure per workload).
+Given the 4.4 breakdown, the useful host-side levers are about **acceptance** (the
+delta weight stream is fixed), not about the verify shape:
+
+1. DFlash2 for all long-context free-form work (done).
 2. Prefix cache with the document in `system` (done; recipe above).
-3. MTP head with a sliding window (host-side investigation): its replay could
-   cover only the last ~16k, giving a learned drafter without the DFlash2 package.
-4. Lookup-drafter tuning (longer suffixes, adaptive k, code-aware matching).
-5. Context-reset cost: `clear_context()` zeroes the whole used cache; only the
-   tail above the new cursor is needed.
-6. `--prefill-chunk-len`, `--pmode turbo`, `OMP_NUM_THREADS` (small).
+3. Combined drafter: try the free prompt lookup first and fall back to DFlash2 when
+   it does not produce a full block. Code review often quotes the document, where
+   lookup can hit 7/7; DFlash2 covers free-form.
+4. DFlash2 window A/B: `sliding_window` is 2048 (already saturated at 17k). A larger
+   window is a config-only change (the drafter attention is host); test whether it
+   raises acceptance, at the cost of host time.
+5. MTP head with a sliding window: it accepted 5.2/7 at 4k, well above DFlash2's
+   3.4. Windowing its 16k replay (<=1023 chunks) could give a learned, higher-accept
+   drafter without the DFlash2 package. Medium host work, no kernels if the replay
+   window is a host parameter.
+6. Context-reset cost and prefill/chunk/tuning knobs (small).
 
 ## 8. Kernel-level work (not done)
 
-- Decode-shaped attention/GEMM (M = 8/32 instead of the 512-row tile and 128 query
-  rows). This is the next big decode win.
-- int8 KV first (2x bandwidth/memory, simpler), TurboQuant/int4 later (~4.5x
-  memory, needs rotation/LUT in the AIE kernel).
+- **Weight bandwidth / lower-bit weights for the delta layers** (75% of the cycle,
+  ~11.5 GB streamed per verified block). A better DMA schedule or a 3-bit format
+  would move the floor; quality and layout work required.
+- **Larger verified block** (16 rows instead of 8): shares the delta stream over
+  more rows, but needs a 16-row delta/attention bitstream and `lm_head` shape.
+- **Decode-shaped attention/GEMM** (M = 8/32 instead of 128 query rows): helps the
+  ~20% attention share, not the delta stream; lower ROI than it first looked.
+- int8 KV first (2x bandwidth/memory on the ~20% attention share, simpler);
+  TurboQuant/int4 later (~4.5x memory, needs rotation/LUT in the AIE kernel).
 - Q8_0 weights for Qwen3.6-MoE: the engine already has Q8_0 hooks (lm_head,
   weight descriptor); use a Q8_0/BF16 GGUF source and prefer partial Q8_0
   (attention + shared expert + lm_head) over a full 35B Q8_0 (~38 GB weights).
