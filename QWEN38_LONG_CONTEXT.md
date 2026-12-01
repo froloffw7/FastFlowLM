@@ -253,6 +253,56 @@ Four weight stages per CT (18.9 KiB, crossing a 16 KiB bank) measured 34 ms
 against 24 ms for ping/pong in the host harness. Deeper prefetch is worse on
 this array; reverted.
 
+### 4.8 L=12/16 acceptance probe: the drafter is the limit
+
+The verified block can already be widened on the host: `verify_cpu::run` tiles
+any `L` into `L_TOKENS` windows and uses the host lm_head above eight rows, so
+an L=16 verify is numerically the target pass a future L=16 kernel would run
+(only slower, two L=8 dispatches per layer). Forcing the same host head at
+L=8 gave the same 6.71/7 as the device head, so the projection backend is not
+the variable.
+
+MTP head, 433-token ITEM prompt, 4096 ctx, 128 generated:
+
+| block | acceptance | decode | note |
+|---|---|---|---|
+| L=8 (k=7) | **6.71 / 7** | 8.07 t/s | production head, default |
+| L=12 (k=11) | 5.79 / 11 | 1.31 t/s | invalid as a true 12-block, see below |
+| L=16 (k=15) | 5.45 / 15 | 1.15 t/s | invalid as a true 16-block, see below |
+
+The k=11/15 rows are **not** a larger-block acceptance result. The MTP head is
+built for seven steps; running it past that degrades its cache/mask and pulls
+the mean down. The first cycle proves it: with `max_tokens=4`, both k=7 and
+k=15 accept exactly **5.00** -- the extra eight drafts are not accepted, and the
+first seven drafts are the same. So the useful reading is "the extra slots do
+not pay on this prompt", not "L=16 is slower".
+
+Free-form is worse than the copy list. An 81-token Python-review prompt,
+64 generated, 4096 ctx:
+
+| drafter | acceptance | decode |
+|---|---|---|
+| MTP head (k=7) | 2.61 / 7 | 3.81 t/s |
+| DFlash2 (k=7) | **4.15 / 7** | **4.79 t/s** |
+
+So the earlier 5.2/7 MTP figure was task-dependent; on free-form code review
+the MTP head is **below** DFlash2. A crude independent-draft model from 4.15/7
+(per-slot survival ~0.87) puts a hypothetical 15-slot block at ~5.7 accepted:
+about 15% less delta time, ~10% end to end -- not the 2x the block size
+suggests. L=12 is the cheaper version of the same estimate.
+
+Conclusion: the delta kernel is already amortized over eight rows, and the
+free-form limit is **draft quality**, not block width. L=16 needs the rms/memtile
+redesign and a 15-step drafter; L=12 needs a tile swap and q4 8+4. Neither is
+justified by this measurement. If a larger block is still wanted, do L=12
+first; otherwise the measured wins are the 6.4% `b_col` removal and DFlash2.
+
+The probe also exposed a real latent bug: `npu_delta_layer::can_commit_prefix()`
+returned true unconditionally, but a tiled window (`L > L_TOKENS`) leaves
+`last_window_ = -1` and `commit_prefix()` then throws. It now reports
+`last_window_ >= 0`; L=8 is unchanged, L>8 takes the correct rollback +
+re-prefill path.
+
 ## 5. Operating recipe
 
 ```bash
@@ -310,10 +360,10 @@ delta weight stream is fixed), not about the verify shape:
    window is a config-only change (the drafter attention is host). **Tested**:
    4096 gives accept 3.23 / 1.95 t/s against 3.38 / 2.12 at 2048 -- worse, because
    the model was trained with 2048. Keep 2048.
-5. MTP head with a sliding window: it accepted 5.2/7 at 4k, well above DFlash2's
-   3.4. Windowing its 16k replay (<=1023 chunks) could give a learned, higher-accept
-   drafter without the DFlash2 package. Medium host work, no kernels if the replay
-   window is a host parameter.
+5. MTP head with a sliding window: the 5.2/7 figure was the copy task, not
+   free-form. On the Python-review prompt the MTP head is 2.61/7 against
+   DFlash2's 4.15/7 (4.8), so windowing it is not a clear win; keep DFlash2 for
+   free-form and the lookup drafter for copy.
 6. Context-reset cost and prefill/chunk/tuning knobs (small).
 
 ## 8. Kernel-level work (not done)
@@ -326,7 +376,9 @@ delta weight stream is fixed), not about the verify shape:
   compiles, but the full layer does not fit: rms `h` needs 16 banks against 12
   reachable, and down's x replay is 544 KiB against a 512 KiB memtile (4.6).
   12 rows is the largest block that fits both; it needs a tile reshuffle, q4
-  8+4 tiling and an 11-draft engine path.
+  8+4 tiling and an 11-draft engine path. The acceptance probe (4.8) does not
+  justify it on free-form: extra slots barely pay when the drafter accepts
+  ~4/7, and the MTP head is 7-step-limited. Do L=12 first if this is revisited.
 - **Decode-shaped attention/GEMM** (M = 8/32 instead of 128 query rows): helps the
   ~20% attention share, not the delta stream; lower ROI than it first looked.
 - int8 KV first (2x bandwidth/memory on the ~20% attention share, simpler);
@@ -345,10 +397,12 @@ delta weight stream is fixed), not about the verify shape:
       positions; no kernel change if the replay window is a host parameter.
 - [x] Delta q4: remove the dead `b_col` fill/allocation. +6.4% decode at both
       32 and 128 tokens, same output and acceptance (4.5).
-- [ ] L=16 verified block: q4 tiling compiles, but the layer is blocked by rms
-      residency (12 reachable banks) and down's 544 KiB > 512 KiB memtile (4.6).
-      Either take 12 rows (tile reshuffle + 8+4 tiling + 11-draft engine) or
-      redesign rms `h` and split down -- both are dataflow projects.
+- [x] L=12/16 acceptance probe (4.8): the extra slots do not pay on free-form.
+      MTP is 2.61/7 vs DFlash2 4.15/7; the MTP head is also 7-step-limited, so
+      the naive k=11/15 numbers are invalid. No larger block for now.
+- [ ] L=16 verified block (deferred): q4 tiling compiles, but the layer is
+      blocked by rms residency (12 reachable banks) and down's 544 KiB >
+      512 KiB memtile (4.6). L=12 is the cheaper form if this is revisited.
 - [ ] Kernel work deferred: lower-bit weights, int8 KV/TurboQuant,
       Qwen3.6-MoE Q8_0.
 

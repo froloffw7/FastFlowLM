@@ -356,7 +356,12 @@ public:
         else
             _replay(accept_len);
     }
-    bool can_commit_prefix() const override { return true; }
+    // A tiled window (L > L_TOKENS) leaves last_window_ = -1: `arena_stage_`
+    // and the conv-out block hold the last tile only, so there is no staged
+    // arena for the accepted prefix. Report that instead of letting
+    // commit_prefix throw -- the verifier then takes the rollback + re-prefill
+    // path, which is slower but correct. At L <= L_TOKENS this is still true.
+    bool can_commit_prefix() const override { return last_window_ >= 0; }
 
     // ---- accessors ---------------------------------------------------------
     /// The state of record. Joins the pending fold first, so a caller always
