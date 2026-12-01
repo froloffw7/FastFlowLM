@@ -98,6 +98,10 @@ struct prefill_attn_block {
         // The rows have to be in the cache before the core reads them: query
         // t attends through key base + t, which is this window's own row t.
         dev->append_rows(kk_.data(), vv_.data(), L);
+        // Host-side TurboQuant probe: quantize this window's rows before the
+        // core reads them, so the whole cache is quantized on write. No-op
+        // unless FLM_TQ_SIM_BITS is set.
+        dev->quantize_rows(base, L);
         PREFILL8_PROF_TICK("attn:append_rows");
 
         attn_.resize((size_t)L * DQ);          // run() writes every row

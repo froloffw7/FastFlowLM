@@ -18,6 +18,7 @@
 #include "common/cpu_simd.hpp"   // the vectorised fp32 -> bf16 marshalling
 #include "common/npu/decode_prof.hpp"   // DPROF_*, no-ops without DECODE_PROFILE=1
 #include "verify/npu/attn_sequence.hpp"
+#include "verify/npu/tq_sim.hpp"
 
 #include "npu_utils/npu_utils.hpp"
 #include "buffer.hpp"
@@ -203,6 +204,9 @@ public:
                     " -- a timeout is a sequence bug or a stale RTP address");
 
             DPROF_V(attn_read_us, eng_->x.sync_from_device());
+            // The row just appended was exact for this query; quantize it for
+            // every later one. No-op unless FLM_TQ_SIM_BITS is set.
+            quantize_rows(seen_, n);
             const bf16* out = eng_->x.data() + t.h2_offset;
             float* yi = y + (size_t)base * D;
             DPROF_V(attn_widen_us, q38simd::bf16_to_f32(yi, out, (size_t)n * D));
@@ -381,6 +385,30 @@ public:
         }
         cache_.sync_to_device();
         seen_ += n;
+    }
+
+    /// Host-side TurboQuant quality probe: quantize K/V rows [base, base+n)
+    /// in place and write the reconstruction back as bf16. No dispatch, no
+    /// layout change. Off unless FLM_TQ_SIM_BITS=3 or 4. Called by the prefill
+    /// path between append_rows() and the attention op (quantize on write),
+    /// and by the verify path after a dispatch (the row is exact for its own
+    /// query, quantized for every later one -- the usual online KV semantics).
+    void quantize_rows(int base, int n) {
+        static const int bits = qwen38::tq_sim::env_bits();
+        if (bits <= 0 || n <= 0) return;
+        const attn_layout& t = eng_->t;
+        cache_.sync_from_device();
+        for (int r = base; r < base + n; ++r) {
+            for (int plane = 0; plane < 2; ++plane) {
+                bf16* row = cache_.data() + (plane ? t.v_at(r) : t.k_at(r));
+                for (int h = 0; h < t.num_kv_heads; ++h) {
+                    const uint32_t seed = 0x9e3779b9u ^
+                        static_cast<uint32_t>(layer_ * 131 + h * 17 + plane);
+                    qwen38::tq_sim::quantize_vector(row + h * t.DH, t.DH, bits, seed);
+                }
+            }
+        }
+        cache_.sync_to_device();
     }
 
     /// Overwrite this layer's weights with caller-built blobs. For drivers that

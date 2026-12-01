@@ -350,6 +350,37 @@ BDs. First run a **host-side quality simulation** on the CPU attention block at
 AIE kernel. Until that passes, keep bf16 KV -- and take the selector top_k=8
 win, which changes no numerics at all.
 
+### 4.11 TurboQuant host probe on the real 27B KV cache
+
+`FLM_TQ_SIM_BITS=3|4` quantizes each K/V head vector in place after it is
+written (WHT + Lloyd-Max MSE codebook, inverse, bf16), so the target attention
+runs on the real cache with the reconstruction error a compressed cache would
+have. It is the MSE variant; the QJL residual is not simulated, so its
+inner-product error is slightly pessimistic. The AIE kernel is untouched --
+the host overhead in the numbers below is the probe, not the kernel cost.
+
+17,118-token code review (`c_review128`, 32k ctx, DFlash2 top_k=8, 128 tok):
+
+| cache | prefill | decode | t/s | accept | answer |
+|---|---|---|---|---|---|
+| bf16 | 168.5 s | 53.3 s | 2.40 | 3.70 / 7 | empty-list bug |
+| 4-bit | 196.0 s | 60.6 s | 2.11 | 3.23 / 7 | same prefix |
+| 3-bit | 195.9 s | 60.6 s | 2.11 | 3.23 / 7 | same prefix |
+
+17,095-token secret-code retrieval (`longreq`, 7 tok): bf16, 4-bit and 3-bit
+all answer **483921**; accept 1.33 in all three.
+
+So the 27B tolerates both widths on these prompts, and the 3-bit cliff seen on
+Qwen3-1.7B (head_dim 64/128) does not appear at head_dim 256. The cost is real:
+the target logits move enough to drop DFlash acceptance from 3.70 to 3.23,
+which eats into the decode gain. The prefill/decode times include the host
+probe and are not the kernel's.
+
+Recommendation: **4-bit is the safe target**; 3-bit is not ruled out but needs
+more prompts and the QJL variant. Do not start the AIE rotation/LUT kernel
+until a 4-bit probe on the real 100k review (or several more 17k prompts)
+stays clean.
+
 ## 5. Operating recipe
 
 ```bash
@@ -455,9 +486,12 @@ delta weight stream is fixed), not about the verify shape:
 - [ ] L=16 verified block (deferred): q4 tiling compiles, but the layer is
       blocked by rms residency (12 reachable banks) and down's 544 KiB >
       512 KiB memtile (4.6). L=12 is the cheaper form if this is revisited.
-- [ ] TurboQuant: 4-bit (or 3.5-bit gated) only; first a host quality
-      simulation over a 17k document, then decide on the AIE rotation/LUT
-      kernel. Bounded by the ~20% attention share (4.10).
+- [x] TurboQuant host probe: 4-bit and 3-bit preserve the 17k code review and
+      the secret-code retrieval; accept drops 3.70 -> 3.23. 4-bit is the safe
+      target, 3-bit needs more prompts. Probe is `FLM_TQ_SIM_BITS=3|4` (4.11).
+- [ ] TurboQuant AIE kernel: deferred until the 4-bit probe is clean on the
+      real 100k review (or several more 17k prompts). Bounded by the ~20%
+      attention share (4.10).
 - [ ] Kernel work deferred: lower-bit weights, Qwen3.6-MoE Q8_0.
 
 ## 9. Reproducing the tests
