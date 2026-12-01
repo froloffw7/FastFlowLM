@@ -370,16 +370,32 @@ the host overhead in the numbers below is the probe, not the kernel cost.
 17,095-token secret-code retrieval (`longreq`, 7 tok): bf16, 4-bit and 3-bit
 all answer **483921**; accept 1.33 in all three.
 
-So the 27B tolerates both widths on these prompts, and the 3-bit cliff seen on
-Qwen3-1.7B (head_dim 64/128) does not appear at head_dim 256. The cost is real:
-the target logits move enough to drop DFlash acceptance from 3.70 to 3.23,
-which eats into the decode gain. The prefill/decode times include the host
-probe and are not the kernel's.
+The real 100k gate also passes. `cr100` (98 381-token document, 128 / 86
+tokens, DFlash2 top_k=8, prefix cache 14 GiB / 1 slot):
 
-Recommendation: **4-bit is the safe target**; 3-bit is not ruled out but needs
-more prompts and the QJL variant. Do not start the AIE rotation/LUT kernel
-until a 4-bit probe on the real 100k review (or several more 17k prompts)
-stays clean.
+| run | prefill | decode | t/s | accept | answer |
+|---|---|---|---|---|---|
+| bf16 cold | 1326.6 s | 104.8 s | 1.221 | 2.74 | empty-list bug |
+| 4-bit cold | 1456.6 s | 102.9 s | 1.244 | 2.85 | same diagnosis |
+| bf16 warm | 4.91 s | 44.7 s | 1.968 | 3.39 | guard fix |
+| 4-bit warm | 5.04 s | **37.2 s** | **2.313** | 3.63 | same fix |
+
+The 4-bit cold answer identifies the same `IndexError` (it names `n//2 - 1`
+rather than `n//2`; both are empty-list failures) and the warm answer builds
+the same median with the guard moved before `sorted`. Prefix cache works:
+98 350 of 98 376 tokens resumed from slot 1, 8 219 MiB.
+
+So the 27B tolerates 4-bit at 100k, and the 3-bit cliff seen on Qwen3-1.7B
+(head_dim 64/128) does not appear at head_dim 256. Two cautions remain: the
+warm 2.31 t/s is **not** TurboQuant's speed -- that run also carries the bcol
+xclbin and selector top_k=8, while the probe itself only adds host work and
+does not shrink the KV bytes. And 3-bit has not been through the 100k gate.
+
+Recommendation: **4-bit is validated as a quality gate at 100k**. The AIE
+rotation/LUT kernel is now justified by memory/bandwidth (slot 8.2 GiB ->
+~2.2 GiB), but its decode gain is still unmeasured; either prototype the
+kernel or run a clean bf16 100k with the same engine/xclbin to isolate the
+probe's own effect. Keep 3-bit behind a separate 100k gate.
 
 ## 5. Operating recipe
 
@@ -486,12 +502,16 @@ delta weight stream is fixed), not about the verify shape:
 - [ ] L=16 verified block (deferred): q4 tiling compiles, but the layer is
       blocked by rms residency (12 reachable banks) and down's 544 KiB >
       512 KiB memtile (4.6). L=12 is the cheaper form if this is revisited.
-- [x] TurboQuant host probe: 4-bit and 3-bit preserve the 17k code review and
-      the secret-code retrieval; accept drops 3.70 -> 3.23. 4-bit is the safe
-      target, 3-bit needs more prompts. Probe is `FLM_TQ_SIM_BITS=3|4` (4.11).
-- [ ] TurboQuant AIE kernel: deferred until the 4-bit probe is clean on the
-      real 100k review (or several more 17k prompts). Bounded by the ~20%
-      attention share (4.10).
+- [x] TurboQuant 4-bit host probe: 17k code review, 17k secret-code retrieval
+      and the real 100k review all survive; 100k accept 2.85/3.63 against
+      2.74/3.39, warm 2.31 t/s (that run also carries bcol + top_k=8). Probe is
+      `FLM_TQ_SIM_BITS=3|4` (4.11).
+- [ ] TurboQuant AIE kernel: justified by memory/bandwidth (slot 8.2 -> ~2.2
+      GiB), but the decode gain is unmeasured. Prototype it, or run a clean
+      bf16 100k with the same engine/xclbin first, to isolate the probe from
+      the bcol/top_k gains.
+- [ ] TurboQuant 3-bit 100k gate, separate from 4-bit; the 17k result is clean
+      but headroom is half.
 - [ ] Kernel work deferred: lower-bit weights, Qwen3.6-MoE Q8_0.
 
 ## 9. Reproducing the tests
