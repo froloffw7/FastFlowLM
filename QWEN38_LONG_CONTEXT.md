@@ -129,7 +129,8 @@ slot then contains the document and is shared by every request.
 | 17k, hybrid + lookup, copy task | - | **3.74 t/s** |
 | 17k, hybrid + DFlash2, code review | 0.58 t/s | **1.64 t/s** (2.8x, accept 2.54) |
 | 17k, hybrid + DFlash2, code review, 128 tok | - | **2.10 t/s** (accept 3.38, hit 49.2%) |
-| 17k, hybrid + DFlash2, copy task | - | 3.79 t/s |
+| 17k, combined lookup+DFlash2, copy code | - | **4.43 t/s** (accept 6.62, hit 94.6%) |
+| 17k, combined lookup+DFlash2, free-form review | - | 2.12 t/s (accept 3.38; falls back to DFlash2) |
 
 DFlash2 profile at 17k, 128 tokens (`FLM_DFLASH_PROF=1`, per draft cycle):
 
@@ -245,8 +246,8 @@ delta weight stream is fixed), not about the verify shape:
 1. DFlash2 for all long-context free-form work (done).
 2. Prefix cache with the document in `system` (done; recipe above).
 3. Combined drafter: try the free prompt lookup first and fall back to DFlash2 when
-   it does not produce a full block. Code review often quotes the document, where
-   lookup can hit 7/7; DFlash2 covers free-form.
+   it does not produce a full block. **Done**: copy-the-function 4.43 t/s / accept
+   6.62 vs ~2.1 for DFlash2 alone; free-form review unchanged at 2.12 t/s.
 4. DFlash2 window A/B: `sliding_window` is 2048 (already saturated at 17k). A larger
    window is a config-only change (the drafter attention is host); test whether it
    raises acceptance, at the cost of host time.

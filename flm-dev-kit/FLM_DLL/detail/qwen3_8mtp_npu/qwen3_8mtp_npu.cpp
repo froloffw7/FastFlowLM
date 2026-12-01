@@ -1113,19 +1113,21 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
 // ===============================================
 // long-context speculation: host lookup + prefill verify
 // ===============================================
-std::vector<int> qwen3_8mtp_npu::Impl::lookup_draft(int last_token, int k) {
+std::vector<int> qwen3_8mtp_npu::Impl::lookup_draft(int last_token, int k,
+                                                    int min_m) {
     // `committed_ids` holds every token with a KV row; `last_token` is the one
     // still missing one. The suffix to look for is the tail of that stream,
     // ending at `last_token`, and the proposal is whatever followed the same
     // suffix the last time it occurred.
     const int n = (int)committed_ids.size();
-    if (n < 4 || k <= 0) return {};
+    min_m = std::max(2, std::min(min_m, 8));
+    if (n < min_m || k <= 0) return {};
 
     // Longest suffix first: a six-token match predicts much better than a
     // three-token one, and the proposal costs the same pass either way. The
     // cap keeps the scan cheap and the match meaningful.
     const int max_m = std::min(8, n);
-    for (int m = max_m; m >= 4; m--) {
+    for (int m = max_m; m >= min_m; m--) {
         // Positions p where committed_ids[p .. p+m-2] equals the suffix's
         // first m-1 tokens and committed_ids[p+m-1] equals `last_token`.
         // Searched newest-first so the proposal follows the most recent
@@ -1227,8 +1229,9 @@ int qwen3_8mtp_npu::Impl::prefill_verify_batched(
     return r.accepted;
 }
 
-std::vector<int> qwen3_8mtp_npu::Impl::speculate_lookup(int last_token,
-                                                        int max_draft) {
+std::vector<int> qwen3_8mtp_npu::Impl::speculate_lookup(
+        int last_token, int max_draft, int min_m,
+        const std::vector<int>* precomputed) {
     spec_logit_rows = 0;
     spec_logits_prefill = false;
     spec_last_prime_us = 0;
@@ -1248,8 +1251,9 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_lookup(int last_token,
         return {};
 
     const time_utils::time_point t_draft0 = time_utils::now();
-    const std::vector<int> drafts = lookup_draft(last_token, k);
-    const uint64_t draft_us = _elapsed_us(t_draft0);
+    const std::vector<int> drafts =
+        precomputed ? *precomputed : lookup_draft(last_token, k, min_m);
+    const uint64_t draft_us = precomputed ? 0 : _elapsed_us(t_draft0);
     if (drafts.empty()) return {};
 
     std::vector<int> verify_ids;
@@ -1408,7 +1412,21 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     const bool lookup_armed =
         (int)MAX_L > (int)q38npu::attn_cache::replay_context();
     if (df) {
-        if (verify_can_run) return speculate_df(last_token, max_draft);
+        if (verify_can_run) {
+            // **Combined drafter.** A strong lookup block (a >=6-token suffix
+            // match with a full k continuation) is free and often beats DFlash2
+            // on code that quotes the document. Anything weaker falls through to
+            // the learned drafter.
+            if (lookup_armed) {
+                const int k = std::min(max_draft,
+                                       (int)q38npu::npu_lm_head_8::ROWS - 1);
+                const std::vector<int> look =
+                    lookup_draft(last_token, k, /*min_m=*/6);
+                if ((int)look.size() == k)
+                    return speculate_lookup(last_token, max_draft, 6, &look);
+            }
+            return speculate_df(last_token, max_draft);
+        }
         return lookup_armed ? speculate_lookup(last_token, max_draft)
                             : std::vector<int>{};
     }

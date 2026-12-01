@@ -140,10 +140,18 @@ struct qwen3_8mtp_npu::Impl {
     /// followed it. Every proposal is verified by the base stack, so the
     /// output is exact; a bad proposal costs only the batch, whose rejected
     /// suffix is dropped by the verifier's commit_prefix rollback.
-    std::vector<int> speculate_lookup(int last_token, int max_draft);
     /// Up to `k` tokens that followed the last few committed tokens earlier in
-    /// this context. Empty when no suffix of at least four tokens recurs.
-    std::vector<int> lookup_draft(int last_token, int k);
+    /// this context. Empty when no suffix of at least `min_m` tokens recurs.
+    /// `min_m` above 4 is the combined-drafter's stricter mode: a longer match
+    /// is much less likely to be a coincidence, so it is safe to spend a cycle
+    /// on the lookup instead of DFlash2.
+    std::vector<int> lookup_draft(int last_token, int k, int min_m = 4);
+    /// Draft (or take `precomputed`), verify through the hybrid, commit.
+    /// `min_m` and `precomputed` let the combined lookup/DFlash2 path probe with
+    /// a stricter suffix and then reuse that exact draft.
+    std::vector<int> speculate_lookup(int last_token, int max_draft,
+                                      int min_m = 4,
+                                      const std::vector<int>* precomputed = nullptr);
     /// `prefill_verify()` for a context past the verify replay: run
     /// `verify_ids` through the prefill core, project every row with the
     /// 8-row head, and commit the accepted prefix (snapshot, roll back and
