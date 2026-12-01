@@ -249,8 +249,9 @@ delta weight stream is fixed), not about the verify shape:
    it does not produce a full block. **Done**: copy-the-function 4.43 t/s / accept
    6.62 vs ~2.1 for DFlash2 alone; free-form review unchanged at 2.12 t/s.
 4. DFlash2 window A/B: `sliding_window` is 2048 (already saturated at 17k). A larger
-   window is a config-only change (the drafter attention is host); test whether it
-   raises acceptance, at the cost of host time.
+   window is a config-only change (the drafter attention is host). **Tested**:
+   4096 gives accept 3.23 / 1.95 t/s against 3.38 / 2.12 at 2048 -- worse, because
+   the model was trained with 2048. Keep 2048.
 5. MTP head with a sliding window: it accepted 5.2/7 at 4k, well above DFlash2's
    3.4. Windowing its 16k replay (<=1023 chunks) could give a learned, higher-accept
    drafter without the DFlash2 package. Medium host work, no kernels if the replay
@@ -271,6 +272,17 @@ delta weight stream is fixed), not about the verify shape:
 - Q8_0 weights for Qwen3.6-MoE: the engine already has Q8_0 hooks (lm_head,
   weight descriptor); use a Q8_0/BF16 GGUF source and prefer partial Q8_0
   (attention + shared expert + lm_head) over a full 35B Q8_0 (~38 GB weights).
+
+## 10. Approved next plan
+
+- [x] Combined drafter: lookup (>=6-token suffix, full 7-token continuation) then
+      DFlash2. Copy 4.43 t/s / accept 6.62; free-form unchanged at 2.12 t/s.
+- [x] DFlash2 window A/B: 4096 is worse than 2048; keep 2048.
+- [ ] MTP head with a sliding window: it accepted 5.2/7 at 4k, well above DFlash2's
+      3.4. Window its 16k replay (<=1023 chunks), keep a ring cache, and re-base
+      positions; no kernel change if the replay window is a host parameter.
+- [ ] Kernel work deferred: delta weight bandwidth / lower-bit weights, larger
+      verified block, int8 KV/TurboQuant, Qwen3.6-MoE Q8_0.
 
 ## 9. Reproducing the tests
 
