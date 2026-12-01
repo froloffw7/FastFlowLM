@@ -17,7 +17,7 @@ from utils import mlir_context, tile_with_location, connect_dma, dma_port, conne
 from utils import AIE_CT_IP, AIE_MT_IP
 
 from utils import ENABLE_CHESSCC
-from constants import proj_pkt_id, proj_x_pkt_id, L_TOKENS
+from constants import proj_pkt_id, proj_x_pkt_id, L_TOKENS, Q4K_MAC_LEGACY
 
 from typing import Any, List
 # phase 1: qkv proj, D -> (D + D // 2) to RoPE
@@ -88,10 +88,14 @@ class proj_tile_main(AIE_CT_IP):
         
         proj_args = [self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, np.int32]
         self.extra_args = []
-        if not ENABLE_CHESSCC:
-            # Peano only: the column-sum cache of proj_main.cc, sized as there,
-            # as two buffers of this tile. Peano links the kernel's statics into
-            # one region, which has no room for it.
+        if not ENABLE_CHESSCC and Q4K_MAC_LEGACY:
+            # Peano + the legacy vector x scalar kernel only: the column-sum
+            # cache of proj_main.cc, sized as there, as two buffers of this tile.
+            # Peano links the kernel's statics into one region, which has no
+            # room for it.  The default mmul path gets its group sums from the
+            # matmul and does not read this cache, so it is not allocated --
+            # 17 KiB at L = 8 and 34 KiB at L = 16 is the difference between a
+            # 16-token core fitting its 64 KiB data memory or not.
             col_block = model_config.q4nx_col_block_size
             max_k = max(model_config.hidden_size, model_config.intermediate_size,
                         getattr(model_config, "linear_DV", 0), getattr(model_config, "DQ", 0))

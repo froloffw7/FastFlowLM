@@ -18,7 +18,16 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 L_TOKENS ?= 8
 export L_TOKENS
 
+# Restore the old vector x scalar q4 kernel.  The default mmul path needs no
+# b_col_reduce cache, so this knob also decides whether proj_main takes the two
+# extra buffers (IRON reads the same environment variable).
+Q4K_MAC_LEGACY ?= 0
+export Q4K_MAC_LEGACY
+
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS}
+ifeq ($(Q4K_MAC_LEGACY),1)
+KERNEL_ARGS += -DQ4K_MAC_LEGACY
+endif
 IRON_ARGS := ${MODEL_TYPE}
 
 # Kernel makefile

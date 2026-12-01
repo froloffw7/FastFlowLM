@@ -8,6 +8,12 @@ from enum import IntEnum, auto
 # languages move together.
 L_TOKENS = int(os.environ.get("L_TOKENS", "8"))
 
+# The default q4 kernel is the 8x8x8 mmul path, which takes its group sums from
+# the matmul and does not read the b_col_reduce cache.  Only the legacy
+# vector x scalar kernel needs that cache, and only then does proj_main take the
+# two extra buffers.  Mirrors Q4K_MAC_LEGACY in the top-level Makefile.
+Q4K_MAC_LEGACY = int(os.environ.get("Q4K_MAC_LEGACY", "0"))
+
 class proj_pkt_id(IntEnum):
     """The engine's y tree. One-hot, and the values are load-bearing.
 

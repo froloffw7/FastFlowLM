@@ -57,6 +57,7 @@ alignas(aie::vector_decl_align) static bf16 q_scratch[GGML_GROUP_SIZE * QXNX_ROW
 // The alternative -- refilling the sums on every row block instead of only at
 // i == 0 -- is ~44 k extra reduce_adds per core per down mvm, several times what
 // the mvm itself costs.
+#if defined(Q4K_MAC_LEGACY)
 constexpr int MAX_MVM_K_    = MODEL_DIM > Linear_DV ? MODEL_DIM : Linear_DV;
 constexpr int MAX_MVM_K     = MAX_MVM_K_ > INTERMEDIATE_SIZE ? MAX_MVM_K_ : INTERMEDIATE_SIZE;
 constexpr int B_BLOCK_LIMBS = 2 * L_TOKENS * QXNX_COL_BLOCK_SIZE / GGML_GROUP_SIZE;
@@ -75,6 +76,7 @@ alignas(aie::vector_decl_align) static bf16 b_col_reduce_add_hi[(B_BLOCKS - B_BL
 static bf16 *b_col_reduce_add_lo;
 static bf16 *b_col_reduce_add_hi;
 #endif
+#endif // Q4K_MAC_LEGACY
 
 void mvm(
     int M, int K,
@@ -117,6 +119,7 @@ void mvm(
 
 
             #if QUANT_TYPE == __Q4_K__
+#if defined(Q4K_MAC_LEGACY)
                 // [column block][row][group], two bf16 limbs per group. The
                 // cache is cut in half on a column-block boundary; see above.
                 static_assert(B_BLOCK_LIMBS == L * 2 * groups_per_block,
@@ -157,6 +160,12 @@ void mvm(
                 }
                 _Q4K_x_bf16_L<L>(c_accum_s, c_accum_m, acc_s_group,
                                  x_using, w_using, b_col_reduce_add_ptr, q_scratch);
+#else
+                // The mmul kernel takes its group sums from the matrix unit,
+                // so the column-sum cache is neither allocated nor filled.
+                _Q4K_x_bf16_L<L>(c_accum_s, c_accum_m, acc_s_group,
+                                 x_using, w_using, nullptr, q_scratch);
+#endif
             #elif QUANT_TYPE == __Q8_0__
                 _Q80_x_bf16(y_acc, x_using, w_using);
             #endif
@@ -221,12 +230,12 @@ void proj_main(
     QUANT_BLOCK * w_pong,
     bf16 * x_pong,
     int send_x_output
-#if !defined(__chess__)
+#if !defined(__chess__) && defined(Q4K_MAC_LEGACY)
     , bf16 *b_col_lo, bf16 *b_col_hi
 #endif
 )
 {
-#if !defined(__chess__)
+#if !defined(__chess__) && defined(Q4K_MAC_LEGACY)
     b_col_reduce_add_lo = b_col_lo;
     b_col_reduce_add_hi = b_col_hi;
 #endif

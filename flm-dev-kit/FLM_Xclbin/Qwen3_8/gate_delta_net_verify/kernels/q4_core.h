@@ -426,12 +426,14 @@ void _Q4K_x_bf16_L(
     const bf16 * __restrict /*b_col_reduce_buffer, unused: group sums come from the mmul*/,
     bf16 * __restrict q_scratch
 ) {
-    static_assert(L == 8, "mmul tiling is written for 8 tokens");
+    static_assert(L == 8 || L == 16, "mmul tiling is written for 8 or 16 tokens");
+    static_assert(L % 8 == 0, "the mmul token tile is 8 rows");
     static_assert(QXNX_ROW_BLOCK_SIZE == 32 && QXNX_COL_BLOCK_SIZE == 256 && GGML_GROUP_SIZE == 32);
     static constexpr int GROUPS_PER_SB = 8;
     static constexpr int RT = 4;           // row tiles of 8 rows
     static constexpr int KS = 4;           // k steps of 8 columns per group
     static constexpr int TILE = 64;        // floats per accumulator tile
+    static constexpr int HT = L / 8;       // 8-token halves sharing one weight tile
     using MMUL = aie::mmul<8, 8, 8, bf16, bf16, accfloat>;
 
     uint4* it_quant = w_buffer->qs;
@@ -452,7 +454,7 @@ void _Q4K_x_bf16_L(
 #if !defined(__chess__)
             AIE_LOOP_UNROLL_FULL
 #endif
-            for (int half = 0; half < 2; half++) {
+            for (int hblk = 0; hblk < 2; hblk++) {
                 // 128 nibbles = 4 columns x 32 rows; uint4 -> bf16 is exact
                 aie::vector<uint4, 128> q_raw = aie::load_v<128>(it_quant);
                 it_quant += 64;
@@ -465,7 +467,7 @@ void _Q4K_x_bf16_L(
                                                 u.first.template extract<32>(1), 8);
                 auto od = aie::interleave_unzip(u.second.template extract<32>(0),
                                                 u.second.template extract<32>(1), 8);
-                bf16* qp = q_scratch + s * 64 + half * 32;
+                bf16* qp = q_scratch + s * 64 + hblk * 32;
                 aie::store_v(qp + 0 * KS * 64, ev.first);     // rt 0
                 aie::store_v(qp + 1 * KS * 64, od.first);     // rt 1
                 aie::store_v(qp + 2 * KS * 64, ev.second);    // rt 2
@@ -483,88 +485,99 @@ void _Q4K_x_bf16_L(
             aie::store_v(mn_buf, m_acc.template to_vector<bf16>());
         }
 
-        // ---- activation tiles A[s]: 8 tokens x 8 columns ---------------------------
-        aie::vector<bf16, 64> A[KS];
-        for (int s = 0; s < KS; s++) {
-            const bf16* p = x + g * 32 + s * 8;
-            A[s] = aie::concat(aie::load_v<8>(p),
-                               aie::load_v<8>(p + 256),
-                               aie::load_v<8>(p + 512),
-                               aie::load_v<8>(p + 768),
-                               aie::load_v<8>(p + 1024),
-                               aie::load_v<8>(p + 1280),
-                               aie::load_v<8>(p + 1536),
-                               aie::load_v<8>(p + 1792));
-        }
+        // ---- activations and matmuls, one 8-token half at a time --------------
+        // The weight tiles above are shared by every 8-token half; only the
+        // activations and the accumulators are per half.  Running one half at
+        // a time keeps the live register set the same as L = 8.
+        AIE_LOOP_NO_UNROLL
+        for (int th = 0; th < HT; th++) {
+            // ---- activation tiles A[s]: 8 tokens x 8 columns -------------------
+            aie::vector<bf16, 64> A[KS];
+            for (int s = 0; s < KS; s++) {
+                const bf16* p = x + th * 8 * QXNX_COL_BLOCK_SIZE + g * 32 + s * 8;
+                A[s] = aie::concat(aie::load_v<8>(p),
+                                   aie::load_v<8>(p + 256),
+                                   aie::load_v<8>(p + 512),
+                                   aie::load_v<8>(p + 768),
+                                   aie::load_v<8>(p + 1024),
+                                   aie::load_v<8>(p + 1280),
+                                   aie::load_v<8>(p + 1536),
+                                   aie::load_v<8>(p + 1792));
+            }
 
-        // group sum of the quantised activations, split into two bf16 limbs
-        aie::vector<bf16, 64> xs_hi, xs_lo;
-        {
-            const aie::vector<bf16, 64> ones64 = aie::broadcast<bf16, 64>((bf16)1.0f);
-            Q4K_MMUL C1;
-            C1.mul(A[0], ones64);
-            C1.mac(A[1], ones64);
-            C1.mac(A[2], ones64);
-            C1.mac(A[3], ones64);
-            auto lim = bf16_limb::split_f32<64>(C1.template to_vector<float>());
-            xs_hi = lim.first;
-            xs_lo = lim.second;
-        }
+            // group sum of the quantised activations, split into two bf16 limbs
+            aie::vector<bf16, 64> xs_hi, xs_lo;
+            {
+                const aie::vector<bf16, 64> ones64 = aie::broadcast<bf16, 64>((bf16)1.0f);
+                Q4K_MMUL C1;
+                C1.mul(A[0], ones64);
+                C1.mac(A[1], ones64);
+                C1.mac(A[2], ones64);
+                C1.mac(A[3], ones64);
+                auto lim = bf16_limb::split_f32<64>(C1.template to_vector<float>());
+                xs_hi = lim.first;
+                xs_lo = lim.second;
+            }
 
 #if defined(__chess__)
-        AIE_LOOP_NO_UNROLL
+            AIE_LOOP_NO_UNROLL
 #else
-        AIE_LOOP_UNROLL_FULL
+            AIE_LOOP_UNROLL_FULL
 #endif
-        for (int rt = 0; rt < RT; rt++) {
-            // scale path: group sum of q * x_q over the group's 32 columns
-            Q4K_MMUL C;
-            C.mul(A[0], aie::load_v<64>(q_scratch + (rt * KS + 0) * 64));
-            C.mac(A[1], aie::load_v<64>(q_scratch + (rt * KS + 1) * 64));
-            C.mac(A[2], aie::load_v<64>(q_scratch + (rt * KS + 2) * 64));
-            C.mac(A[3], aie::load_v<64>(q_scratch + (rt * KS + 3) * 64));
-            aie::vector<float, 64> G = C.template to_vector<float>();
+            for (int rt = 0; rt < RT; rt++) {
+                // scale path: group sum of q * x_q over the group's 32 columns
+                Q4K_MMUL C;
+                C.mul(A[0], aie::load_v<64>(q_scratch + (rt * KS + 0) * 64));
+                C.mac(A[1], aie::load_v<64>(q_scratch + (rt * KS + 1) * 64));
+                C.mac(A[2], aie::load_v<64>(q_scratch + (rt * KS + 2) * 64));
+                C.mac(A[3], aie::load_v<64>(q_scratch + (rt * KS + 3) * 64));
+                aie::vector<float, 64> G = C.template to_vector<float>();
 
-            const aie::vector<bf16, 64> splat =
-                aie::load_v<8>(sc_buf + 8 * rt).template grow_replicate<64>();
-            float* lp = acc_s_group + rt * TILE;
-            aie::accum<accfloat, 64> ls;
-            if (g == 0) ls.from_vector(aie::zeros<float, 64>());
-            else        ls.from_vector(aie::load_v<64>(lp));
-            ls = bf16_limb::mac_f32_bf16_low(ls, G, splat);
-            aie::store_v(lp, ls.template to_vector<float>());
+                const int off = (th * RT + rt) * TILE;
+                const aie::vector<bf16, 64> splat =
+                    aie::load_v<8>(sc_buf + 8 * rt).template grow_replicate<64>();
+                float* lp = acc_s_group + off;
+                aie::accum<accfloat, 64> ls;
+                if (g == 0) ls.from_vector(aie::zeros<float, 64>());
+                else        ls.from_vector(aie::load_v<64>(lp));
+                ls = bf16_limb::mac_f32_bf16_low(ls, G, splat);
+                aie::store_v(lp, ls.template to_vector<float>());
 
-            // min path: m'_g * sum x_q
-            const aie::vector<bf16, 64> msplat =
-                aie::load_v<8>(mn_buf + 8 * rt).template grow_replicate<64>();
-            float* mp = mm_group + rt * TILE;
-            aie::accum<accfloat, 64> mm;
-            if (g == 0) mm.from_vector(aie::zeros<float, 64>());
-            else        mm.from_vector(aie::load_v<64>(mp));
-            mm = aie::mac(mm, msplat, xs_lo);     // smallest limb first
-            mm = aie::mac(mm, msplat, xs_hi);
-            aie::store_v(mp, mm.template to_vector<float>());
+                // min path: m'_g * sum x_q
+                const aie::vector<bf16, 64> msplat =
+                    aie::load_v<8>(mn_buf + 8 * rt).template grow_replicate<64>();
+                float* mp = mm_group + off;
+                aie::accum<accfloat, 64> mm;
+                if (g == 0) mm.from_vector(aie::zeros<float, 64>());
+                else        mm.from_vector(aie::load_v<64>(mp));
+                mm = aie::mac(mm, msplat, xs_lo);     // smallest limb first
+                mm = aie::mac(mm, msplat, xs_hi);
+                aie::store_v(mp, mm.template to_vector<float>());
+            }
         }
 
         it_scale += 32;
         it_min   += 32;
     }
 
-    // S' and M' once per block, per row tile
+    // S' and M' once per block, per row tile, for every token half
     AIE_LOOP_NO_UNROLL
-    for (int rt = 0; rt < RT; rt++) {
-        const aie::vector<bf16, 64> sS = aie::load_v<8>(w_buffer->S + 8 * rt).template grow_replicate<64>();
-        const aie::vector<bf16, 64> sM = aie::load_v<8>(w_buffer->M + 8 * rt).template grow_replicate<64>();
-        const int off = rt * TILE;
-        aie::accum<accfloat, 64> cs;
-        cs.from_vector(aie::load_v<64>(c_accum_s + off));
-        cs = bf16_limb::mac_f32_bf16_low(cs, aie::load_v<64>(acc_s_group + off), sS);
-        aie::store_v(c_accum_s + off, cs.template to_vector<float>());
+    for (int th = 0; th < HT; th++) {
+        AIE_LOOP_NO_UNROLL
+        for (int rt = 0; rt < RT; rt++) {
+            const aie::vector<bf16, 64> sS = aie::load_v<8>(w_buffer->S + 8 * rt).template grow_replicate<64>();
+            const aie::vector<bf16, 64> sM = aie::load_v<8>(w_buffer->M + 8 * rt).template grow_replicate<64>();
+            const int off = (th * RT + rt) * TILE;
+            aie::accum<accfloat, 64> cs;
+            cs.from_vector(aie::load_v<64>(c_accum_s + off));
+            cs = bf16_limb::mac_f32_bf16_low(cs, aie::load_v<64>(acc_s_group + off), sS);
+            aie::store_v(c_accum_s + off, cs.template to_vector<float>());
 
-        aie::accum<accfloat, 64> cm;
-        cm.from_vector(aie::load_v<64>(c_accum_m + off));
-        cm = bf16_limb::mac_f32_bf16_low(cm, aie::load_v<64>(mm_group + off), sM);
-        aie::store_v(c_accum_m + off, cm.template to_vector<float>());
+            aie::accum<accfloat, 64> cm;
+            cm.from_vector(aie::load_v<64>(c_accum_m + off));
+            cm = bf16_limb::mac_f32_bf16_low(cm, aie::load_v<64>(mm_group + off), sM);
+            aie::store_v(c_accum_m + off, cm.template to_vector<float>());
+        }
     }
 }
 
@@ -583,11 +596,16 @@ void _Q4K_finalize_L(
     const float * c_accum_m
 ) {
     AIE_LOOP_NO_UNROLL
-    for (int rt = 0; rt < 4; rt++) {
-        aie::vector<float, 64> v = aie::add(aie::load_v<64>(c_accum_s + rt * 64),
-                                            aie::load_v<64>(c_accum_m + rt * 64));
-        for (int t = 0; t < 8; t++)
-            aie::store_v(c + t * PARALLEL_ROWS + 8 * rt, v.template extract<8>(t));
+    for (int th = 0; th < L / 8; th++) {
+        AIE_LOOP_NO_UNROLL
+        for (int rt = 0; rt < 4; rt++) {
+            const int off = (th * 4 + rt) * 64;
+            aie::vector<float, 64> v = aie::add(aie::load_v<64>(c_accum_s + off),
+                                                aie::load_v<64>(c_accum_m + off));
+            for (int t = 0; t < 8; t++)
+                aie::store_v(c + (th * 8 + t) * PARALLEL_ROWS + 8 * rt,
+                             v.template extract<8>(t));
+        }
     }
 }
 
