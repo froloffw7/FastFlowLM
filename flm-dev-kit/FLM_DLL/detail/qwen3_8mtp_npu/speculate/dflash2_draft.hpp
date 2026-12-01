@@ -105,6 +105,15 @@ struct dflash2_config {
         c.conv_kernel = d.at("conv_kernel_size").get<int>();
         c.sel_rank    = d.at("selector_rank").get<int>();
         c.sel_topk    = d.at("selector_top_k").get<int>();
+        // Runtime override for the selector's candidate count. The package
+        // ships 16, but two free-form code prompts accepted more at 8 (3.23 vs
+        // 3.10 and 4.04 vs 3.70 per 7) and 32/64 were worse; the selector is a
+        // host path over the same logits, so the target verifier still decides
+        // every token and the output is unchanged. 1..64 is the code's buffer.
+        if (const char* e = std::getenv("FLM_DFLASH_SELECTOR_TOPK")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 64) c.sel_topk = v;
+        }
         c.mask_token  = d.at("mask_token_id").get<int>();
         c.taps        = d.at("target_layer_ids").get<std::vector<int>>();
         if (j.contains("rope_parameters"))

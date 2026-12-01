@@ -303,6 +303,53 @@ returned true unconditionally, but a tiled window (`L > L_TOKENS`) leaves
 `last_window_ >= 0`; L=8 is unchanged, L>8 takes the correct rollback +
 re-prefill path.
 
+### 4.9 DFlash2 selector top_k: 8 beats the package's 16
+
+The selector is a host-side path over the DFlash2 logits; the target verifier
+still decides every committed token, so this changes acceptance and speed, not
+the output. The package config ships `selector_top_k = 16`. Two free-form code
+prompts, 128 generated, 4096 ctx:
+
+| prompt | top_k=8 | top_k=16 |
+|---|---|---|
+| `process()` review | **3.23 / 7**, 4.16 t/s | 3.10 / 7, 4.01 t/s |
+| `merge()` review | **4.04 / 7**, 4.87 t/s | 3.70 / 7, 4.54 t/s |
+
+The 64-token run agreed (4.25 vs 4.15; 5.21 vs 4.79 t/s), and top_k=32/64 were
+worse (3.85/7). Set `FLM_DFLASH_SELECTOR_TOPK=8` (new env override in
+`dflash2_draft.hpp`) or edit `selector_top_k` in the package config. The output
+text is identical.
+
+Lookup `min_m` (4/6/8) made no difference: the ITEM copy is already **6.94/7 at
+100% hit**, and the code-copy prompt is DFlash2-bound. Keep 6.
+
+### 4.10 TurboQuant: where it fits, and why it is not a quality lever
+
+TurboQuant (arXiv 2504.19874) rotates each K/V vector (random or Hadamard),
+applies a per-coordinate Lloyd-Max codebook, and uses a 1-bit QJL residual for
+unbiased inner products. The paper reports quality-neutral 3.5-bit and marginal
+2.5-bit; 4-bit is the safe operating point. The cliff is model-specific:
+independent MLX tests show Qwen3-1.7B at 3-bit dropping to logit cosine 0.128,
+while 4-bit holds 0.949; vLLM's 3-bit preset carries +20.6% PPL against +2.7%
+for 4-bit. For a quality-first 27B model, 4-bit (or 3.5-bit with a gate) is the
+target; 3-bit is not.
+
+It applies to the 16 full-attention layers' KV cache (bf16 today,
+`2 * MAX_L * DK` per layer), the host prefix-cache slot, and the DFlash2
+drafter's 2048-row host KV -- **not** to the delta-net recurrence, which is a
+matrix state rather than a KV cache. The attention share is ~20% of the warm
+cycle, so the decode gain is bounded: a 4x KV bandwidth cut is a ~5-10%
+end-to-end win, not the delta stream's 75%. The memory wins are real: live KV
+6.25 GiB -> ~1.7 GiB at 4-bit, prefix slot 8.2 GiB -> ~2.2 GiB.
+
+The kernel cost is the reason to wait: the AIE attention kernels read bf16 K/V
+from DDR and do the score/AV math; TurboQuant needs the rotation (WHT),
+codebook indices and dequant/QJL in that path, plus a new KV layout and replay
+BDs. First run a **host-side quality simulation** on the CPU attention block at
+4-bit/3.5-bit over a 17k document and compare logits/cos; only then consider the
+AIE kernel. Until that passes, keep bf16 KV -- and take the selector top_k=8
+win, which changes no numerics at all.
+
 ## 5. Operating recipe
 
 ```bash
@@ -381,8 +428,11 @@ delta weight stream is fixed), not about the verify shape:
   ~4/7, and the MTP head is 7-step-limited. Do L=12 first if this is revisited.
 - **Decode-shaped attention/GEMM** (M = 8/32 instead of 128 query rows): helps the
   ~20% attention share, not the delta stream; lower ROI than it first looked.
-- int8 KV first (2x bandwidth/memory on the ~20% attention share, simpler);
-  TurboQuant/int4 later (~4.5x memory, needs rotation/LUT in the AIE kernel).
+- KV compression: 4-bit TurboQuant is the safe target (3-bit is model-specific
+  and can destroy Qwen3-class logits; 3.5-bit needs a gate), and it only buys
+  the ~20% attention share. Do a host quality simulation before the AIE
+  rotation/LUT kernel work (4.10). Not a quality lever -- it is a memory and
+  bandwidth one.
 - Q8_0 weights for Qwen3.6-MoE: the engine already has Q8_0 hooks (lm_head,
   weight descriptor); use a Q8_0/BF16 GGUF source and prefer partial Q8_0
   (attention + shared expert + lm_head) over a full 35B Q8_0 (~38 GB weights).
@@ -392,19 +442,23 @@ delta weight stream is fixed), not about the verify shape:
 - [x] Combined drafter: lookup (>=6-token suffix, full 7-token continuation) then
       DFlash2. Copy 4.43 t/s / accept 6.62; free-form unchanged at 2.12 t/s.
 - [x] DFlash2 window A/B: 4096 is worse than 2048; keep 2048.
-- [ ] MTP head with a sliding window: it accepted 5.2/7 at 4k, well above DFlash2's
-      3.4. Window its 16k replay (<=1023 chunks), keep a ring cache, and re-base
-      positions; no kernel change if the replay window is a host parameter.
+- [x] MTP head with a sliding window: rejected for free-form. The 5.2/7 figure
+      was the copy task; on the Python-review prompt MTP is 2.61/7 against
+      DFlash2's 4.15/7 (4.8). Keep DFlash2 for free-form.
 - [x] Delta q4: remove the dead `b_col` fill/allocation. +6.4% decode at both
       32 and 128 tokens, same output and acceptance (4.5).
+- [x] DFlash2 selector top_k=8: +4-7% free-form t/s on two prompts, output
+      identical (4.9). Env `FLM_DFLASH_SELECTOR_TOPK=8`.
 - [x] L=12/16 acceptance probe (4.8): the extra slots do not pay on free-form.
       MTP is 2.61/7 vs DFlash2 4.15/7; the MTP head is also 7-step-limited, so
       the naive k=11/15 numbers are invalid. No larger block for now.
 - [ ] L=16 verified block (deferred): q4 tiling compiles, but the layer is
       blocked by rms residency (12 reachable banks) and down's 544 KiB >
       512 KiB memtile (4.6). L=12 is the cheaper form if this is revisited.
-- [ ] Kernel work deferred: lower-bit weights, int8 KV/TurboQuant,
-      Qwen3.6-MoE Q8_0.
+- [ ] TurboQuant: 4-bit (or 3.5-bit gated) only; first a host quality
+      simulation over a 17k document, then decide on the AIE rotation/LUT
+      kernel. Bounded by the ~20% attention share (4.10).
+- [ ] Kernel work deferred: lower-bit weights, Qwen3.6-MoE Q8_0.
 
 ## 9. Reproducing the tests
 
