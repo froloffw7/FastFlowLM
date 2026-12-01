@@ -188,11 +188,11 @@ public:
     void set_speculation_chooser(std::function<int(int, const float*, int)> chooser);
 
     /// \brief the longest context this engine can hold, in tokens (FLM#1001)
-    /// \return 130944: the KV cache tops out at 131072 rows and the prefill path that carries long-context
-    ///         decode pads its window up to a whole 128-row block.
+    /// \return 130816: the KV cache tops out at 130944 rows (1023 prefill blocks -- a 10-bit BD size field cannot hold
+    ///         1024) and the prefill path that carries long-context decode pads its window up to a whole 128-row block.
     /// \note A larger MAX_L (constructor or update_max_length) is lowered to this with a warning, so the runtime has to
     ///       read it back and cap its own context length, or it would decode past the last row the engine can write.
-    /// \note Above 16376 tokens the verifier goes hybrid rather than falling back to the whole-stack prefill: its 48
+    /// \note Above 16360 tokens the verifier goes hybrid rather than falling back to the whole-stack prefill: its 48
     ///       delta-net layers keep their context-free bitstream and only the 16 attention layers move to the prefill
     ///       core. The MTP head is replaced by a host-side prompt-lookup drafter checked by that same verifier: output
     ///       stays exact, and copy/repetitive generations amortize one pass over several tokens.

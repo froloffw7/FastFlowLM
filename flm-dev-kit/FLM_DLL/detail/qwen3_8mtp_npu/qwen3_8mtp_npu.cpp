@@ -58,13 +58,14 @@ inline uint64_t _elapsed_us(time_utils::time_point t0) {
 /// **Above 8192 the power of two would overshoot** (FLM#1001): the headroom goes
 /// on first and the sum rounds up to a whole page (4096 rows) -- 12288 for
 /// anything up to 12160 -- and the result is clamped to the cache cap
-/// (attn_cache::max_context(), 131072). The cap is what the prefill kv
-/// broadcast's 10-bit block dimension can walk; the verify replay's smaller
-/// 16384-row window is handled at runtime by the hybrid verifier: its 48 delta
-/// layers stay on their context-free bitstream and its 16 attention layers use
-/// the prefill core, which walks 128-row blocks. _usable_context() is the length that still fits with a
-/// whole PREFILL_CHUNK of headroom, which the clamp preserves because it is
-/// exactly cap - PREFILL_CHUNK.
+/// (attn_cache::max_context(), 130944). The cap is what the prefill kv
+/// broadcast's 10-bit block dimension can walk -- 1023 blocks of 128 rows, not
+/// 1024; the verify replay's smaller window is handled at runtime by the hybrid
+/// verifier: its 48 delta layers stay on their context-free bitstream and its
+/// 16 attention layers use the prefill core, which walks 128-row blocks.
+/// _usable_context() is the length that still fits with a whole PREFILL_CHUNK
+/// of headroom, which the clamp preserves because it is exactly
+/// cap - PREFILL_CHUNK.
 ///
 /// The result is a multiple of PREFILL_CHUNK, which is what `build()` asserts
 /// -- a power of two at or above 4096 already is one, so the round is a
@@ -85,13 +86,13 @@ inline uint32_t _kv_buffer_rows(uint32_t requested) {
     return (n + C - 1) / C * C;
 }
 
-/// **The longest context the engine can hold: 130944 tokens.** The buffer tops
-/// out at attn_cache::max_context() (131072 rows), and the prefill path -- which
-/// carries every decode step above the verify replay's 16384-token window --
-/// pads its window up to a whole PREFILL_CHUNK, so the last legal cursor is
-/// 128 rows below the top. Below 16376 the verify path needs only 8, but the
-/// buffer is sized for the prefill path because that is what a long context
-/// uses.
+/// **The longest context the engine can hold: 130816 tokens.** The buffer tops
+/// out at attn_cache::max_context() (130944 rows = 1023 prefill blocks), and the
+/// prefill path -- which carries every decode step above the verify replay's
+/// window -- pads its window up to a whole PREFILL_CHUNK, so the last legal
+/// cursor is 128 rows below the top. Below the verify cap that path needs only
+/// 8, but the buffer is sized for the prefill path because that is what a long
+/// context uses.
 constexpr uint32_t _usable_context() {
     return (uint32_t)q38npu::attn_cache::max_context() -
            (uint32_t)q38npu::attn_cache::PREFILL_CHUNK;
@@ -445,14 +446,17 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     // A checkpoint without the mtp.* tensors is still a usable base model, so
     // a missing head disables speculation rather than throwing.
     //
-    // **A buffer larger than the verify replay's 16384 rows disables it too.**
-    // The head's own KV cache replays the context through MTP_layer.xclbin,
-    // whose chunk dimension is the same 10-bit field as the base verify replay,
-    // so it cannot be walked above replay_context(). Rather than build a head
-    // that would fail on the first draft past that line, leave it out and let
-    // the host prompt-lookup drafter take over: its batches are verified by the
-    // prefill core, so the output is still exact (see speculate_lookup).
-    const bool spec_fits = (int)MAX_L <= q38npu::attn_cache::replay_context();
+    // **A buffer larger than the MTP layout's own cap disables it too.** The
+    // head's KV cache replays the context through MTP_layer.xclbin, whose chunk
+    // dimension is the same 10-bit field, so a buffer above its 16384-row layout
+    // cap has no legal replay. The head's real contexts stay at or below the
+    // frontend's 16256 (MAX_L - 128), so the 1023-chunk count cap is never
+    // reached there. Above this line the host prompt-lookup drafter takes over:
+    // its batches are verified by the hybrid verifier, so the output is still
+    // exact (see speculate_lookup).
+    const bool spec_fits =
+        (int)MAX_L <= q38npu::attn_cache::CHUNKS_LIMIT *
+                          q38npu::attn_cache::L_CHUNK;
     if (!df && desc.mtp_num_hidden_layers > 0 && spec_fits &&
         weights->has("model.mtp.layers.0.self_attn.q_proj.weight")) {
         // Same rule as the attention stack: no host arm. The draft head used
@@ -486,8 +490,9 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
         if (!spec_fits)
             header_print("FLM", "context " + std::to_string(MAX_L) +
                                 " exceeds the MTP head's " +
-                                std::to_string(q38npu::attn_cache::replay_context()) +
-                                "-token replay window -- MTP head off, long-context "
+                                std::to_string(q38npu::attn_cache::CHUNKS_LIMIT *
+                                               q38npu::attn_cache::L_CHUNK) +
+                                "-row layout cap -- MTP head off, long-context "
                                 "lookup drafter enabled");
         else
             header_print("FLM", "config declares an MTP head but model.q4nx carries "
@@ -563,18 +568,19 @@ void qwen3_8mtp_npu::Impl::update_max_length(uint32_t new_MAX_L) {
     this->MAX_L = new_MAX_L;
     stack.set_max_length((int)this->MAX_L);
     if (spec_mod) {
-        if ((int)this->MAX_L > (int)q38npu::attn_cache::replay_context()) {
-            // The head's replay cannot walk a buffer this tall (its 10-bit
-            // chunk dimension tops out at replay_context()). Drop it rather
-            // than grow it into a layout build() refuses; supports_speculation()
-            // then reports false and the frontend decodes plainly, with
-            // forward() moving contexts above the line to the prefill core.
+        const int mtp_cap = q38npu::attn_cache::CHUNKS_LIMIT *
+                            q38npu::attn_cache::L_CHUNK;
+        if ((int)this->MAX_L > mtp_cap) {
+            // The head's layout cannot describe a buffer this tall (16384
+            // rows). Drop it rather than grow it into a build() that refuses;
+            // supports_speculation() then reports the lookup drafter, which the
+            // hybrid verifier checks.
             spec_mod.reset();
             mtp_hist.clear();
             mtp_hist_base = current_context_length;
             header_print("FLM", "context grown past the MTP head's " +
-                                std::to_string(q38npu::attn_cache::replay_context()) +
-                                "-token replay window -- MTP head dropped, lookup "
+                                std::to_string(mtp_cap) +
+                                "-row layout cap -- MTP head dropped, lookup "
                                 "drafter enabled");
         }
         else {

@@ -260,10 +260,11 @@ void _receive_h2(npu_sequence* seq, const attn_layout& t) {
 /// MAX_L-scaled stride; see _receive_kv_cache.
 ///
 /// What *does* bound a verify pass is right here: dim1 counts whole L_CHUNKs and
-/// a BD size field is 10 bits, so a pass can replay at most 1024 chunks. That is
-/// attn_cache::CHUNKS_LIMIT (replay_context() rows), enforced by
+/// a BD size field is 10 bits, so a pass can replay at most 1023 chunks (1024
+/// does not fit). That is attn_cache::CHUNKS_LIMIT - 1 (replay_context() rows),
+/// enforced by
 /// gen_attn_layer_seq against context_offset + L_TOKENS. The cache itself may
-/// be taller -- the prefill path holds 131072 rows -- but that path never
+/// be taller -- the prefill path holds 130944 rows -- but that path never
 /// emits this descriptor.
 void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offset) {
     const int      L_CHUNK = attn_layout::L_CHUNK;
@@ -280,7 +281,7 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
     // because context_offset + L_TOKENS <= MAX_L (gen_attn_layer_seq checks it)
     // and MAX_L is a whole number of chunks, so the round-up lands ON the top.
     assert(rows <= (uint32_t)t.plane_rows());
-    assert(chunks <= 1024);      // dim1 is 10 bits
+    assert(chunks < 1024);       // dim1 is 10 bits, 1024 wraps to 0
     assert(width <= 1023 * 2);   // 10-bit dims, doubled for bf16
 
     // **One pass over the whole context per token; the repeat covers the
@@ -416,21 +417,20 @@ void gen_attn_layer_seq(npu_sequence* seq, const attn_layout& t,
             std::to_string(context_offset) + " appends through " +
             std::to_string(context_offset + t.L_TOKENS) +
             ", outside a cache of MAX_L " + std::to_string(t.MAX_L));
-    // **The replay's own cap, which is smaller than the buffer's.** dim1 counts
-    // L_CHUNK rows in a 10-bit field, so a pass can walk at most
-    // replay_context() rows. The cache may be taller (the prefill path holds
-    // far more), but the verify/MTP replay must never be emitted above this --
-    // an overshoot would mask the count and score against a truncated history,
-    // silently. The engine routes decode to the prefill core above the cap;
-    // this guard is what catches a caller that did not.
+    // **The replay's own cap, which is smaller than the buffer's.** The chunk
+    // count is a 10-bit field, so a pass can walk at most 1023 chunks -- 1024
+    // wraps to zero and scores against the wrong history, silently. The cache
+    // may be taller (the prefill path holds far more), but the verify/MTP
+    // replay must never be emitted at 1024 chunks. The engine routes decode to
+    // the prefill core above the cap; this guard catches a caller that did not.
     const int reach_chunks =
         (context_offset + t.L_TOKENS + t.L_CHUNK - 1) / t.L_CHUNK;
-    if (reach_chunks > attn_cache::CHUNKS_LIMIT)
+    if (reach_chunks >= attn_cache::CHUNKS_LIMIT)
         throw std::runtime_error(
             "gen_attn_layer_seq: a pass at context_offset " +
             std::to_string(context_offset) + " reaches " +
             std::to_string(reach_chunks) + " chunks, past the " +
-            std::to_string(attn_cache::CHUNKS_LIMIT) +
+            std::to_string(attn_cache::CHUNKS_LIMIT - 1) +
             " its 10-bit replay dimension can walk. Contexts above " +
             std::to_string(attn_cache::replay_context()) +
             " must run through the prefill attention core.");

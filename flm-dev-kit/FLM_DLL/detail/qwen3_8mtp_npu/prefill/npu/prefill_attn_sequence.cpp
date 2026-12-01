@@ -98,6 +98,18 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
             const int kv_end    = (Lq_current + 2 * data_per_round - 1)
                                 / data_per_round * data_per_round;
             const int kv_length = kv_end - kv_begin;
+            // **The 10-bit block count, and 1023 is the real cap.** The BD size
+            // field is written directly, so 1024 wraps to zero and the kernels
+            // would stream the wrong history -- silently, because a DDR read
+            // past a block does not fault. max_context() stops the buffer one
+            // block short; this is the backstop for a layout that did not.
+            if (kv_length / Q_CHUNK > attn_cache::PREFILL_BLOCKS_LIMIT)
+                throw std::runtime_error(
+                    "gen_prefill_attn_seq: a round at " +
+                    std::to_string(Lq_current) + " broadcasts " +
+                    std::to_string(kv_length / Q_CHUNK) + " kv blocks, past the " +
+                    std::to_string(attn_cache::PREFILL_BLOCKS_LIMIT) +
+                    " a 10-bit BD size field can carry");
 
             // The backstop on prefill_attn_op::run's guard. There is no apron
             // above MAX_L: if this ever fires, the device would be reading the

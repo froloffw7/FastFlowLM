@@ -47,7 +47,10 @@ constexpr int L_CHUNK = 16;
 /// check that can never fire is cheaper than one that was never written.
 constexpr size_t BD_STRIDE_LIMIT = size_t(1) << 20;
 
-/// The most chunks the replay's dim1 can walk: a 10-bit BD dimension.
+/// The most chunks the replay's dim1 can walk: a 10-bit BD dimension. The
+/// field is written directly (`dim_size_mask = 0x3FF`), so the largest count it
+/// can carry is 1023 -- **not 1024**, which needs an eleventh bit and wraps to
+/// zero. CHUNKS_LIMIT names the width; the count cap is CHUNKS_LIMIT - 1.
 constexpr int CHUNKS_LIMIT = 1 << 10;
 
 /// The prefill design's query chunk, `lc * 8` in
@@ -55,11 +58,13 @@ constexpr int CHUNKS_LIMIT = 1 << 10;
 /// covers a whole number of these and its kv broadcast walks 128-row blocks.
 constexpr int PREFILL_CHUNK = 128;
 
-/// The most blocks the prefill kv broadcast's dim1 can walk: the same 10-bit
-/// BD field as CHUNKS_LIMIT, but counting PREFILL_CHUNK rows rather than
-/// L_CHUNK. This is what lets a prefill-only engine hold far more context than
-/// the verify replay can: 1024 x 128 = 131072 rows against 1024 x 16 = 16384.
-constexpr int PREFILL_BLOCKS_LIMIT = 1 << 10;
+/// The most blocks the prefill kv broadcast can walk. Same 10-bit field, same
+/// "0..1023 only" rule, but counting PREFILL_CHUNK rows instead of L_CHUNK.
+/// **1023, not 1024**: at 1024 the count wraps to zero and the attention reads
+/// the wrong history -- silently, because a DDR read past a block does not
+/// fault. 1023 x 128 = 130944 rows is the real buffer cap; the verify replay's
+/// 16-row blocks reach 1023 x 16 = 16368.
+constexpr int PREFILL_BLOCKS_LIMIT = (1 << 10) - 1;
 
 /// **The cache has no apron: `MAX_L` is the buffer, the pitch, and the cap.**
 ///
@@ -99,18 +104,16 @@ constexpr int PREFILL_BLOCKS_LIMIT = 1 << 10;
 /// above 8192, adds the PREFILL_CHUNK first and rounds up to a 4096-row page,
 /// clamped to max_context().
 
-/// **The longest context the verify replay can walk: 16384 tokens.**
+/// **The longest context the verify replay can walk: 16368 tokens.**
 ///
-/// Its dim1 carries the chunk count, a 10-bit field, and a chunk is L_CHUNK
-/// rows. This is the bound the base model's decode path used to impose on the
-/// whole cache, and it is still the bound on every pass that goes through
-/// `gen_attn_layer_seq` (the verify replay and the MTP head's fused layer).
-/// Above it the engine must not use that path; see qwen3_8mtp_npu.cpp's
-/// forward(), which hands decode to the prefill core once the context crosses
-/// this line.
-constexpr int replay_context() { return CHUNKS_LIMIT * L_CHUNK; }
+/// Its chunk dimension is the same 10-bit field: 1023 chunks of L_CHUNK rows,
+/// not 1024 (which wraps to zero). A pass at `context_offset` replays
+/// `round_up(context_offset + L_TOKENS, L_CHUNK)` rows, so the largest legal
+/// `context_offset + L_TOKENS` is 16368. Above it the engine switches to the
+/// prefill attention core -- see qwen3_8mtp_npu.cpp's forward().
+constexpr int replay_context() { return (CHUNKS_LIMIT - 1) * L_CHUNK; }
 
-/// **The largest `MAX_L` build() accepts: 131072.**
+/// **The largest `MAX_L` build() accepts: 130944.**
 ///
 /// **This used to be a stride, and it used to be 2041.** The append crossed
 /// from a token's k to its v inside one BD, a hop of `MAX_L * DK`, which is
@@ -120,12 +123,11 @@ constexpr int replay_context() { return CHUNKS_LIMIT * L_CHUNK; }
 /// two S2MM channels of the column's shim, and each plane is written by its own
 /// BD whose only stride is one row. See _receive_kv_cache.
 ///
-/// What is left is the prefill kv broadcast: its dim1 carries a block count on
-/// the same 10-bit field, but a block is PREFILL_CHUNK rows, so the buffer can
-/// hold PREFILL_BLOCKS_LIMIT x PREFILL_CHUNK = 131072 rows. The verify replay's
-/// smaller bound is replay_context(), enforced at runtime by gen_attn_layer_seq
-/// rather than here: a layout may describe a bigger cache than one path can
-/// walk, as long as that path is never used above its own cap.
+/// What is left is the prefill kv broadcast: a block is PREFILL_CHUNK rows, so
+/// the buffer can hold PREFILL_BLOCKS_LIMIT x PREFILL_CHUNK = 130944 rows. The
+/// verify replay's smaller bound is replay_context(), enforced at runtime by
+/// gen_attn_layer_seq rather than here: a layout may describe a bigger cache
+/// than one path can walk, as long as that path is never used above its cap.
 constexpr int max_context() { return PREFILL_BLOCKS_LIMIT * PREFILL_CHUNK; }
 
 } // namespace attn_cache
@@ -165,7 +167,7 @@ struct attn_layout {
     /// and into the DMA descriptor sizes.
     int L_TOKENS = 8;
 
-    /// **The largest MAX_L this cache layout can address: 131072 tokens.**
+    /// **The largest MAX_L this cache layout can address: 130944 tokens.**
     ///
     /// It was 2032, and the thing that bound it was a stride. The append BD
     /// used to write a token's k AND its v in ONE descriptor, because the RoPE
