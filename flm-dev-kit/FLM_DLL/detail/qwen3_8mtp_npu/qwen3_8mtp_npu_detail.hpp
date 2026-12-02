@@ -6,6 +6,8 @@
 ///        the orchestration policy that wires them together.
 #pragma once
 
+#include <array>
+
 #include "models/qwen3_8mtp/qwen3_8mtp_npu.hpp"
 
 #include "common/embedding.hpp"
@@ -389,6 +391,15 @@ struct qwen3_8mtp_npu::Impl {
     /// overstate any cycle that drafted short.
     uint64_t spec_drafted_total  = 0;
     uint64_t spec_declines       = 0;
+    /// Why each speculate() declined, by reason code. See speculate_inner's
+    /// decline() lambda; the stats line prints only the non-zero buckets.
+    std::array<uint64_t, 12> spec_decline_reasons{};
+    /// The MTP head was ahead of the base stack and got cropped back to
+    /// base-1: once after width<=0, once after a post-draft short return.
+    uint64_t spec_head_realigns  = 0;
+    /// width > history rows, so the head skipped rows it had no hidden state
+    /// for. Expected after restore(); ordinary otherwise.
+    uint64_t spec_head_clamps    = 0;
     /// tokens returned to the caller, summed. Equals the caller's generated
     /// token count exactly -- that is the invariant the stop truncation in
     /// prefill_verify() exists to hold, and the reason this counter rather

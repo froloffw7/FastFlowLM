@@ -1398,7 +1398,15 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     // ordinary forward() + sample() instead. So all of them come before any
     // state is mutated.
     spec_logit_rows = 0;
-    if (max_draft <= 0) return {};
+    // Diagnostics: every decline gets a reason bucket, so a long turn that
+    // mostly declines says *why* instead of only how many. The stats line
+    // prints the non-zero buckets.
+    auto decline = [this](int why) -> std::vector<int> {
+        if (why >= 0 && why < (int)spec_decline_reasons.size())
+            spec_decline_reasons[(size_t)why]++;
+        return {};
+    };
+    if (max_draft <= 0) return decline(0);
     // Both learned drafters verify through the 16-row replay, which cannot walk
     // a context past replay_context(). Below that line they run as before; above
     // it the host lookup drafter takes over. The verifier itself can cross the
@@ -1433,13 +1441,15 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     // Past the MTP head's replay window the head is not built (load_weights
     // skips it), but the prefill core can verify a whole batch.
     if (!spec_mod) {
-        return lookup_armed ? speculate_lookup(last_token, max_draft)
-                            : std::vector<int>{};
+        auto out = lookup_armed ? speculate_lookup(last_token, max_draft)
+                                : std::vector<int>{};
+        if (out.empty()) return decline(2);   // lookup_miss / no head
+        return out;
     }
-    if (!verify_can_run) return {};
-    if (!weights) return {};
-    if (current_context_length <= 0) return {};
-    if ((int)committed_ids.size() != current_context_length) return {};
+    if (!verify_can_run) return decline(3);
+    if (!weights) return decline(4);
+    if (current_context_length <= 0) return decline(5);
+    if ((int)committed_ids.size() != current_context_length) return decline(6);
 
     const int k = std::min(max_draft, spec_mod->max_steps());
 
@@ -1447,11 +1457,20 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     // check is against k+1, not against the number finally committed -- and
     // never less than L_TOKENS, which the pass appends however few drafts
     // there are; past that, decode plainly (FLM#1001).
-    if (current_context_length + std::max(k + 1, (int)q38npu::npu_lm_head_8::ROWS) > (int)MAX_L) return {};
+    if (current_context_length + std::max(k + 1, (int)q38npu::npu_lm_head_8::ROWS) > (int)MAX_L) return decline(7);
 
     // ---- 1. catch the head up ---------------------------------------------
     int width = current_context_length - spec_mod->cache_len();
-    if (width <= 0) return {};          // head ahead of the base stack
+    if (width <= 0) {
+        // The head advanced rows the base stack never committed -- usually a
+        // post-draft decline whose return was after mtp_draft() moved it. Put
+        // it back on the one-behind invariant and retry the cycle instead of
+        // declining forever.
+        spec_mod->crop(std::max(0, current_context_length - 1));
+        spec_head_realigns++;
+        width = current_context_length - spec_mod->cache_len();
+        if (width <= 0) return decline(8);   // still ahead: real bug
+    }
     const int width_raw = width;        // before the shortfall clamp below
 
     // Every row the head has not folded, back to `mtp_hist_base` -- the prompt
@@ -1460,9 +1479,10 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     // makes step 0 a real prefill rather than a one-row decode.
     int L = 0, D = 0;
     const float* prev = mtp_prev_rows(L, D);
-    if (!prev || L <= 0) return {};
+    if (!prev || L <= 0) return decline(9);
 
     if (width > L) {
+        spec_head_clamps++;
         // Rows [C-width, C-L) have no live hidden states, so the head cannot
         // fuse them. Skip them, and move the head's row 0 forward by as many as
         // we skipped so that base + cache_len() still names the right absolute
@@ -1507,7 +1527,14 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
     // of at one whole context.
     _mtp_hist_drop_front(current_context_length);
 
-    if ((int)drafts.size() != k) return {};
+    if ((int)drafts.size() != k) {
+        // This return is AFTER mtp_draft() advanced the head. Leaving it
+        // ahead of the base is what turns one short draft into a permanent
+        // decline cascade, so crop back to the invariant before returning.
+        spec_mod->crop(std::max(0, current_context_length - 1));
+        spec_head_realigns++;
+        return decline(10);
+    }
 
     // Split the prime out of the draft. `spec_prime_pending` was armed by the
     // public prefill(), so exactly one cycle per prompt gets this treatment --
@@ -1879,9 +1906,10 @@ buffer<bf16> qwen3_8mtp_npu::Impl::get_v_cache(int layer_idx, int idx) {
 // statistics
 // ===============================================
 std::string qwen3_8mtp_npu::Impl::spec_stats_line() const {
-    // Say nothing rather than print a row of zeros that looks like
-    // speculation ran and failed.
-    if (spec_cycles == 0) return std::string();
+    // Say nothing only when speculation was never attempted. A turn whose
+    // every call declined has cycles == 0 but is exactly the case the reason
+    // buckets exist for, so it must still print.
+    if (spec_cycles == 0 && spec_declines == 0) return std::string();
 
     // snprintf, not a stringstream: this shares a translation unit with the
     // decode path and iostream formatting state is global.
@@ -1909,16 +1937,36 @@ std::string qwen3_8mtp_npu::Impl::spec_stats_line() const {
     //   * The hit rate's denominator, k, is not shown. Accept length alone
     //     cannot say whether 1.41 is a weak head or a shallow k; read
     //     draft steps / cycles out of the breakdown for that.
+    // `df` is the learned DFlash2 drafter; without it, a null spec_mod means
+    // the long-context lookup drafter -- not the MTP head. The old label called
+    // every non-DFlash run "MTP", which made a lookup-miss collapse read as an
+    // MTP-head bug.
+    const char* kind = df ? "DFlash" : (spec_mod ? "MTP" : "lookup");
     char buf[320];
-    std::snprintf(buf, sizeof buf,
-                  "%s acceptance length: %.2f, hit rate: %.1f%%",
-                  df ? "DFlash" : "MTP",
-                  mean_accepted_length(),
-                  100.0 * draft_hit_rate());
-
-    std::string s(buf);
+    std::string s;
+    if (spec_cycles > 0) {
+        std::snprintf(buf, sizeof buf,
+                      "%s acceptance length: %.2f, hit rate: %.1f%%",
+                      kind, mean_accepted_length(), 100.0 * draft_hit_rate());
+        s = buf;
+    } else {
+        s = std::string(kind) + ": 0 cycles";
+    }
     if (spec_declines)
         s += ", " + std::to_string((unsigned long long)spec_declines) + " declined";
+    static const char* reason_names[] = {
+        "max_draft", "df", "lookup_miss", "verify_window", "no_weights",
+        "ctx0", "id_log", "headroom", "head_ahead", "no_hist",
+        "draft_short", "other",
+    };
+    for (size_t i = 0; i < spec_decline_reasons.size(); ++i)
+        if (spec_decline_reasons[i])
+            s += ", " + std::string(reason_names[i]) + "=" +
+                 std::to_string((unsigned long long)spec_decline_reasons[i]);
+    if (spec_head_realigns)
+        s += ", realigned=" + std::to_string((unsigned long long)spec_head_realigns);
+    if (spec_head_clamps)
+        s += ", head_clamps=" + std::to_string((unsigned long long)spec_head_clamps);
     return s;
 }
 
@@ -2136,6 +2184,9 @@ void qwen3_8mtp_npu::reset_speculation_stats() {
     this->_impl->spec_accepted_total = 0;
     this->_impl->spec_drafted_total  = 0;
     this->_impl->spec_declines       = 0;
+    this->_impl->spec_decline_reasons.fill(0);
+    this->_impl->spec_head_realigns  = 0;
+    this->_impl->spec_head_clamps    = 0;
     this->_impl->spec_tokens_total   = 0;
     this->_impl->spec_draft_us       = 0;
     this->_impl->spec_verify_us      = 0;

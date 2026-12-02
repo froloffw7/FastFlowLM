@@ -399,6 +399,39 @@ if memory or prefix-slot pressure becomes real (slot 8.2 -> ~2.2 GiB); at
 64 GB that is not the current constraint. Keep the 4-bit probe as a validated
 option, and keep 3-bit behind its own 100k gate.
 
+### 4.12 Long-context drafter: the model tag is the A/B
+
+At `-c 131072` the engine logs
+`context ... exceeds the MTP head's 16384-row layout cap -- MTP head off,
+long-context lookup drafter enabled`, but the frontend still prints
+`Speculative decoding enabled (MTP draft head)` and the old stats line labeled
+every non-DFlash run `MTP`. So an 8k prompt on `qwen3.8-mtp:27b` with a 130k
+context is **lookup**, not MTP: the reported `2.04 / 2.37` acceptance is the
+lookup drafter over the few suffix matches, and the `1435 / 1011 declined` are
+**lookup misses**. `FLM_DFLASH_SELECTOR_TOPK` is a DFlash2 knob and does
+nothing in that run.
+
+The same 8,385-token summary prompt, 256 generated, 32k context:
+
+| request model | drafter | decode | t/s | accept | declines |
+|---|---|---|---|---|---|
+| `qwen3.8-mtp:27b` | lookup (MTP off) | 229.3 s | 1.12 | 0.50 | **251** |
+| `qwen3.8-dflash2:27b` | DFlash2 top_k=8 | **117.9 s** | **2.17** | 1.80 | 0 |
+
+That is 2x on the same prompt, and the DFlash2 run has no lookup-miss cascade.
+The 1.80 acceptance is low for this repetitive summary; the code prompts were
+4.15/7. Rule: the **request body model and the server model must both be
+`qwen3.8-dflash2:27b`** for long-context free-form; the MTP head only exists
+under its 16k layout cap (the engine adds ~4k of context headroom, so
+practically <=12k).
+
+The diagnostic engine now:
+- labels a null `spec_mod`/`df` run `lookup`, not `MTP`;
+- prints `lookup_miss`, `head_ahead`, `no_hist`, `draft_short` etc. counters;
+- realigns the MTP head (`crop(C-1)`) when it is ahead of the base, and crops
+  after a post-draft short return, instead of declining for the rest of the
+  turn.
+
 ## 5. Operating recipe
 
 ```bash
@@ -429,7 +462,11 @@ Request shape:
 ## 6. Known limitations
 
 - Above 16k the MTP head is not used; speculation is the host lookup drafter or
-  DFlash2. DFlash2's own sliding window is 2048 and works at any context.
+  DFlash2. DFlash2's own sliding window is 2048 and works at any context. A
+  `qwen3.8-mtp:27b` request at 130k therefore runs **lookup**, not MTP: use
+  `qwen3.8-dflash2:27b` in both the server and the request body. The old stats
+  line called every non-DFlash run "MTP"; the diagnostic engine labels it
+  `lookup` and reports `lookup_miss` (4.12).
 - Speculative batches and single-row decode use different tile shapes; a bf16
   near-tie can flip a token, so the output is not always bit-identical to plain
   decode. Quality/coherence are unaffected; use `FLM_DISABLE_SPECULATION=1` when
@@ -512,8 +549,14 @@ delta weight stream is fixed), not about the verify shape:
       win (same bcol+top8, host probe overhead, accept 3.63 vs 3.60).
 - [x] Install artifacts staged in `/home/opencode/patched/`:
       `deltanet_layer.xclbin` (bcol, sha256 21245c0e...) and
-      `libqwen3_8mtp_npu.so` (top_k env + can_commit_prefix, sha256 9bd709b8...),
-      with `install_bcol_top8.sh`.
+      `libqwen3_8mtp_npu.so` (top_k env + can_commit_prefix + decline
+      diagnostics, sha256 d5f17d06...), with `install_bcol_top8.sh`.
+- [x] Decline/model-tag diagnosis (4.12): at 130k the MTP head is off and the
+      old "MTP acceptance" line was the lookup drafter; the 1435/1011 declines
+      are lookup misses. Same 8k summary: lookup 1.12 t/s / 251 declines vs
+      DFlash2 **2.17 t/s / 0** with the request model set to
+      `qwen3.8-dflash2:27b`. The engine now labels `lookup` and counts the
+      reasons; the MTP path realigns/crops a head that ran ahead.
 - [ ] TurboQuant AIE kernel: deferred. Quality gate passes, but the production
       win is bcol+top8 and memory/slots are not constrained at 64 GB. Revisit
       only if the 8.2 GiB slot becomes a limit; then prototype 4-bit first.
