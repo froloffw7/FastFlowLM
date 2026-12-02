@@ -162,6 +162,10 @@ void log_request_summary(const chat_meta_info_t& m, size_t kv_used, size_t kv_ma
     os << "), kv " << kv_used << "/" << kv_max
        << ", finish " << stop_reason_to_string(m.stop_reason);
     header_print("FLM", os.str());
+    // Close the request's log with the same wall-clock form it opened with, so
+    // a reader can bracket the whole request (including the streaming tail)
+    // without reconstructing it from the prefill/decode durations.
+    header_print("LOG", "Time stamp: " << get_current_time_string());
 }
 
 /// \brief Whether a request sets a field
