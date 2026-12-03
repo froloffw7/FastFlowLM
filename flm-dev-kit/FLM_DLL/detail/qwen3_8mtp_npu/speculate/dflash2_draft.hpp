@@ -405,27 +405,35 @@ private:
         const int D = c_.D, DI = c_.inter, T = (int)c_.taps.size();
         const int QW = DQ() + 2 * DKV();
 
+        // The pack decides: a q8nx fc block is 8704 B, a q4_k one 4736 B.
+        const bool q8 = w_.nbytes("model.fc.weight") == q80_bytes((size_t)D * (size_t)T * D);
+        const dequant_mm_rtp_addresses rtp = q8 ? dequant_mm_rtp_q8() : dequant_mm_rtp_addresses{};
+        auto wbytes = [q8](size_t elems) { return q8 ? q80_bytes(elems) : q4k_bytes(elems); };
+        const size_t block_bytes = q8 ? q80_bytes(32 * 256) : W_BLOCK_BYTES;
+
         // one weight BO, every matrix reorder_cpy'd in at a recorded byte offset
         size_t total = 0;
-        const size_t off_fc = total;  total += q4k_bytes((size_t)D * T * D);
-        const size_t off_kv = total;  total += q4k_bytes((size_t)c_.layers * 2 * DKV() * D);
+        const size_t off_fc = total;  total += wbytes((size_t)D * T * D);
+        const size_t off_kv = total;  total += wbytes((size_t)c_.layers * 2 * DKV() * D);
         std::vector<size_t> off_qkv(c_.layers), off_o(c_.layers), off_ug(c_.layers), off_dn(c_.layers);
         for (int l = 0; l < c_.layers; l++) {
-            off_qkv[l] = total; total += q4k_bytes((size_t)QW * D);
-            off_o[l]   = total; total += q4k_bytes((size_t)D * DQ());
-            off_ug[l]  = total; total += q4k_bytes((size_t)2 * DI * D);
-            off_dn[l]  = total; total += q4k_bytes((size_t)D * DI);
+            off_qkv[l] = total; total += wbytes((size_t)QW * D);
+            off_o[l]   = total; total += wbytes((size_t)D * DQ());
+            off_ug[l]  = total; total += wbytes((size_t)2 * DI * D);
+            off_dn[l]  = total; total += wbytes((size_t)D * DI);
         }
 
         npu_app first = mgr->create_app();
         wbo_ = first.create_bo_buffer<u8>(total);
         uint8_t* base = wbo_.data();
         auto stage = [&](size_t off, const std::string& name, int N, int K) -> size_t {
-            const size_t bytes = q4k_bytes((size_t)N * K);
+            const size_t bytes = wbytes((size_t)N * K);
             if (w_.nbytes("model." + name) != bytes)
                 throw std::runtime_error("dflash2: " + name + " is " + std::to_string(w_.nbytes("model." + name)) +
-                                         " B, expected a [" + std::to_string(N) + "][" + std::to_string(K) + "] q4_k");
-            reorder_cpy(base + off, w_.raw("model." + name), bytes, K);
+                                         " B, expected a [" + std::to_string(N) + "][" + std::to_string(K) + "] " +
+                                         (q8 ? "q8_0" : "q4_k"));
+            if (q8) q8_reorder_cpy(base + off, w_.raw("model." + name), bytes, K);
+            else    reorder_cpy(base + off, w_.raw("model." + name), bytes, K);
             return off + bytes;
         };
         stage(off_fc, "fc.weight", D, T * D);
@@ -446,28 +454,31 @@ private:
             stage(off_o[l], p + "self_attn.o_proj.weight", D, DQ());
             // up|gate woven in 512-row bands, as the base model's draft head stages them
             const std::string un = "model." + p + "mlp.up_proj.weight", gn = "model." + p + "mlp.gate_proj.weight";
-            const size_t chunk = (size_t)512 / 32 * (D / 256) * W_BLOCK_BYTES;
-            const size_t tot = q4k_bytes((size_t)DI * D);
+            const size_t chunk = (size_t)512 / 32 * (D / 256) * block_bytes;
+            const size_t tot = wbytes((size_t)DI * D);
             if (w_.nbytes(un) != tot || w_.nbytes(gn) != tot || tot % chunk != 0)
-                throw std::runtime_error("dflash2: up/gate of layer " + std::to_string(l) + " are not [" + std::to_string(DI) + "][" + std::to_string(D) + "] q4_k");
+                throw std::runtime_error("dflash2: up/gate of layer " + std::to_string(l) + " are not [" + std::to_string(DI) + "][" + std::to_string(D) + "] " +
+                                         (q8 ? "q8_0" : "q4_k"));
             uint8_t* dst = base + off_ug[l];
             for (size_t i = 0; i < tot / chunk; i++) {
-                reorder_cpy(dst, w_.raw(un) + i * chunk, chunk, D); dst += chunk;
-                reorder_cpy(dst, w_.raw(gn) + i * chunk, chunk, D); dst += chunk;
+                if (q8) { q8_reorder_cpy(dst, w_.raw(un) + i * chunk, chunk, D); dst += chunk;
+                          q8_reorder_cpy(dst, w_.raw(gn) + i * chunk, chunk, D); dst += chunk; }
+                else    { reorder_cpy(dst, w_.raw(un) + i * chunk, chunk, D); dst += chunk;
+                          reorder_cpy(dst, w_.raw(gn) + i * chunk, chunk, D); dst += chunk; }
             }
             stage(off_dn[l], p + "mlp.down_proj.weight", D, DI);
         }
         wbo_.sync_to_device();
 
-        fc_ = std::make_unique<dequant_mm_op>(std::move(first), D, T * D, off_fc, dequant_mm_act_none);
-        kv_ = std::make_unique<dequant_mm_op>(mgr->create_app(), c_.layers * 2 * DKV(), D, off_kv, dequant_mm_act_none);
+        fc_ = std::make_unique<dequant_mm_op>(std::move(first), D, T * D, off_fc, dequant_mm_act_none, rtp, q8);
+        kv_ = std::make_unique<dequant_mm_op>(mgr->create_app(), c_.layers * 2 * DKV(), D, off_kv, dequant_mm_act_none, rtp, q8);
         for (int l = 0; l < c_.layers; l++) {
-            qkv_op_.push_back(std::make_unique<dequant_mm_op>(mgr->create_app(), QW, D, off_qkv[l], dequant_mm_act_none));
-            o_op_.push_back(std::make_unique<dequant_mm_op>(mgr->create_app(), D, DQ(), off_o[l], dequant_mm_act_none));
+            qkv_op_.push_back(std::make_unique<dequant_mm_op>(mgr->create_app(), QW, D, off_qkv[l], dequant_mm_act_none, rtp, q8));
+            o_op_.push_back(std::make_unique<dequant_mm_op>(mgr->create_app(), D, DQ(), off_o[l], dequant_mm_act_none, rtp, q8));
             ug_op_.push_back(std::make_unique<dequant_mm_op>(
                 mgr->create_app(), 2 * DI, D, off_ug[l],
-                std::vector<dequant_mm_pass>{{0, 2, dequant_mm_act_none}, {1, 2, dequant_mm_act_silu}}));
-            dn_op_.push_back(std::make_unique<dequant_mm_op>(mgr->create_app(), D, DI, off_dn[l], dequant_mm_act_none));
+                std::vector<dequant_mm_pass>{{0, 2, dequant_mm_act_none}, {1, 2, dequant_mm_act_silu}}, rtp, q8));
+            dn_op_.push_back(std::make_unique<dequant_mm_op>(mgr->create_app(), D, DI, off_dn[l], dequant_mm_act_none, rtp, q8));
         }
     }
 

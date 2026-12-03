@@ -160,9 +160,10 @@ public:
     /// \param rtp  the per-build core RTP addresses
     dequant_mm_op(npu_app a, int Dout, int Din, size_t w_byte_offset,
                   std::vector<dequant_mm_pass> passes,
-                  const dequant_mm_rtp_addresses& rtp = dequant_mm_rtp_addresses{})
+                  const dequant_mm_rtp_addresses& rtp = dequant_mm_rtp_addresses{},
+                  bool q8 = false)
         : app_(std::move(a)), Dout_((size_t)Dout), Din_((size_t)Din),
-          w_off_(w_byte_offset), passes_(std::move(passes)) {
+          w_off_(w_byte_offset), passes_(std::move(passes)), q8_(q8) {
         if (Dout <= 0 || Din <= 0)
             throw std::runtime_error("dequant_mm_op: non-positive shape");
 
@@ -171,7 +172,7 @@ public:
         // input. `npu_app::operator()` notices the version and sets the kernel
         // up on the first dispatch.
         gen_dequant_mm_seq(app_.seq(), (uint32_t)ROWS, (uint32_t)Dout,
-                           (uint32_t)Din, w_byte_offset, passes_, rtp);
+                           (uint32_t)Din, w_byte_offset, passes_, rtp, q8);
 
         // Fixed size, so no grow-only staging: unlike the attention op, whose
         // BOs scale with the window, these are the tile's and the tile never
@@ -185,13 +186,18 @@ public:
     /// projection but the woven `up|gate` wants.
     dequant_mm_op(npu_app a, int Dout, int Din, size_t w_byte_offset,
                   int act = dequant_mm_act_none,
-                  const dequant_mm_rtp_addresses& rtp = dequant_mm_rtp_addresses{})
+                  const dequant_mm_rtp_addresses& rtp = dequant_mm_rtp_addresses{},
+                  bool q8 = false)
         : dequant_mm_op(std::move(a), Dout, Din, w_byte_offset,
-                        std::vector<dequant_mm_pass>{{0, 1, act}}, rtp) {}
+                        std::vector<dequant_mm_pass>{{0, 1, act}}, rtp, q8) {}
 
     int    Dout() const { return (int)Dout_; }
     int    Din()  const { return (int)Din_; }
     size_t weight_offset() const { return w_off_; }
+    /// Bytes this op's matrix occupies in the weight BO: q4_k or q8nx.
+    size_t w_matrix_bytes() const {
+        return q8_ ? q80_bytes(Dout_ * Din_) : q4k_bytes(Dout_ * Din_);
+    }
     const std::vector<dequant_mm_pass>& passes() const { return passes_; }
 
     /// `y[L][Dout] = x[L][Din] . W^T`, tiling `L` at `ROWS`.
@@ -399,7 +405,7 @@ public:
                 "dequant_mm_op::dispatch_staged: a dispatch is already in "
                 "flight -- finish() it first; hrx::run::wait() waits the whole "
                 "stream, so this op keeps at most one");
-        if (w.size() < w_off_ + q4k_bytes(Dout_ * Din_))
+        if (w.size() < w_off_ + w_matrix_bytes())
             throw std::runtime_error(
                 "dequant_mm_op::dispatch_staged: the weight BO is " +
                 std::to_string(w.size()) + " B, too small for a " +
@@ -553,6 +559,7 @@ private:
     size_t       Dout_ = 0, Din_ = 0;
     size_t       w_off_ = 0;
     std::vector<dequant_mm_pass> passes_;
+    bool         q8_ = false;   ///< weights are q8nx (8704 B blocks), not q4_k
 
     slot         s_[2];
     /// The slot `stage()` writes. Pinned to 0 until `_ensure_pipelined()`.

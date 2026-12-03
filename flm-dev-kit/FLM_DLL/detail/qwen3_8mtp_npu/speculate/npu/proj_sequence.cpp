@@ -51,6 +51,7 @@ struct grid {
     size_t   w_byte_offset = 0;
     size_t   w_per_col   = 0;   ///< one core column's weight slab
     size_t   w_half_pass = 0;   ///< how far ahead the high four shims read
+    size_t   w_col_block = 0;   ///< one output-column block's weight slab (PASS_COLS x Din)
 };
 
 /// One pass: its RTP write, its rounds, and the drain that closes it.
@@ -100,7 +101,7 @@ void emit_pass(npu_sequence* seq, const dequant_mm_pass& pass, const grid& g,
             const uint32_t y_offset = i * PASS_ROWS * Dout + j * PASS_COLS;
             const uint32_t x_offset = i * PASS_ROWS * Din;
             const size_t   w_offset =
-                g.w_byte_offset + (size_t)j * q4k_bytes((size_t)PASS_COLS * Din);
+                g.w_byte_offset + (size_t)j * g.w_col_block;
 
             const npu_bd_id y_bd_0 = (npu_bd_id)(0 + bd_offset);
             const npu_bd_id x_bd   = (npu_bd_id)(1 + bd_offset);
@@ -194,7 +195,10 @@ void emit_pass(npu_sequence* seq, const dequant_mm_pass& pass, const grid& g,
 void gen_dequant_mm_seq(npu_sequence* seq, uint32_t L, uint32_t Dout,
                         uint32_t Din, size_t w_byte_offset,
                         const std::vector<dequant_mm_pass>& passes,
-                        const dequant_mm_rtp_addresses& rtp) {
+                        const dequant_mm_rtp_addresses& rtp, bool q8) {
+    auto wbytes = [q8](size_t elems) {
+        return q8 ? q80_bytes(elems) : q4k_bytes(elems);
+    };
     // ---- shape ------------------------------------------------------------
     // Upstream asserts these. They are throws here because an assert vanishes
     // under NDEBUG and every one of them is a silent hang, not a wrong number:
@@ -231,8 +235,9 @@ void gen_dequant_mm_seq(npu_sequence* seq, uint32_t L, uint32_t Dout,
     // One round's weight slab, and one core column's share of it. Both are
     // whole 4736 B blocks, so both are multiples of 4 and the DMA's u32 fold
     // is exact.
-    g.w_per_col   = q4k_bytes((size_t)N_TILE * Din);
-    g.w_half_pass = q4k_bytes((size_t)N_TILE * Din * 4);
+    g.w_col_block = wbytes((size_t)PASS_COLS * Din);
+    g.w_per_col   = wbytes((size_t)N_TILE * Din);
+    g.w_half_pass = wbytes((size_t)N_TILE * Din * 4);
 
     // ---- the passes must partition the column blocks ----------------------
     // Neither failure faults. A block no pass covers keeps whatever the

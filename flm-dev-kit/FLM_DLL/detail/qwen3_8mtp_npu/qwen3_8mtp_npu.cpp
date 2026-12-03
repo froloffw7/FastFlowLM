@@ -186,6 +186,9 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     // take separate apps from it. Required, like the core above.
     const std::string proj_xclbin =
         utils::path_join(xclbin_dir, "dequant_mm.xclbin");
+    // The q8nx build of the same design, used only by the DFlash2 drafter.
+    const std::string proj_xclbin_q8 =
+        utils::path_join(xclbin_dir, "dflash_mm.xclbin");
 
     // The 48 delta-net layers' recurrence: the gated delta rule and the
     // depthwise conv1d that feeds it, one bitstream each. Both or neither --
@@ -333,7 +336,9 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
             draft_dir.clear();
         }
         if (!draft_dir.empty()) {
-            const std::string wfile = utils::path_join(draft_dir, "dflash_weight.q4nx");
+            const bool q8 = std::getenv("FLM_DFLASH_Q8") != nullptr;
+            const std::string wfile = utils::path_join(draft_dir, q8 ? "dflash_weight.q8nx"
+                                                                     : "dflash_weight.q4nx");
             if (!std::filesystem::exists(wfile)) {
                 header_print("WARNING", "no " + wfile + " -- the DFlash2 drafter is not loaded");
             } else {
@@ -341,7 +346,7 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
                     qwen38::dflash2_config::from_file(utils::path_join(draft_dir, "config.json"));
                 df_weights = std::make_unique<cpu_ref::safetensors>(wfile);
                 df = std::make_unique<qwen38::dflash2_draft>(dcfg, *df_weights, embedding.get(), lm_head8_npu.get(),
-                                                             npu, proj_xclbin, (int)desc.D);
+                                                             npu, q8 ? proj_xclbin_q8 : proj_xclbin, (int)desc.D);
                 taps.layers    = dcfg.taps;
                 taps.D         = (int)desc.D;
                 taps.keep_rows = dcfg.window + 64;

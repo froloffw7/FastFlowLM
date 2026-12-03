@@ -109,6 +109,14 @@ struct dequant_mm_rtp_addresses {
     uint32_t act_odd      = 61760;   ///< core rows 3 and 5
 };
 
+/// The Q8 build of Qwen3_8/dequant_mm. The larger q8nx weight block moves the
+/// even core rows' RTP buffers (62720 / 62784); rows 3 and 5 stay where the
+/// q4_k build put them. Read from that build's input_with_addresses.mlir -- a
+/// stale value does not fault, it hangs the dispatch.
+inline dequant_mm_rtp_addresses dequant_mm_rtp_q8() {
+    return dequant_mm_rtp_addresses{62720, 62784, 61696, 61760};
+}
+
 /// The kernel's fused activation selector, `rtp_act`
 /// (FLM_Xclbin/Qwen3_8/dequant_mm/kernel/dequant_mm_e.cc).
 enum dequant_mm_act : int {
@@ -183,7 +191,8 @@ void gen_dequant_mm_seq(npu_sequence* seq, uint32_t L, uint32_t Dout,
                         uint32_t Din, size_t w_byte_offset,
                         const std::vector<dequant_mm_pass>& passes,
                         const dequant_mm_rtp_addresses& rtp =
-                            dequant_mm_rtp_addresses{});
+                            dequant_mm_rtp_addresses{},
+                        bool q8 = false);
 
 /// One pass over every column block, at a single activation.
 ///
@@ -192,9 +201,10 @@ void gen_dequant_mm_seq(npu_sequence* seq, uint32_t L, uint32_t Dout,
 inline void gen_dequant_mm_seq(npu_sequence* seq, uint32_t L, uint32_t Dout,
                                uint32_t Din, size_t w_byte_offset, int act,
                                const dequant_mm_rtp_addresses& rtp =
-                                   dequant_mm_rtp_addresses{}) {
+                                   dequant_mm_rtp_addresses{},
+                               bool q8 = false) {
     gen_dequant_mm_seq(seq, L, Dout, Din, w_byte_offset,
-                       std::vector<dequant_mm_pass>{{0, 1, act}}, rtp);
+                       std::vector<dequant_mm_pass>{{0, 1, act}}, rtp, q8);
 }
 
 } // namespace q38npu

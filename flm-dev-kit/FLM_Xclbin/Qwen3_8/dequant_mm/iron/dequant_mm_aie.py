@@ -18,6 +18,10 @@ from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_
 from utils import dma_port, connect_port
 from dequant_mm_tile import dequant_mm_memtile, dequant_mm_tile
 
+# The Q8 build variant streams a 8704 B q8nx block instead of a 4736 B q4_k one
+# and selects the int8 core; everything else (tiles, BDs, RTPs) is unchanged.
+WEIGHT_Q8 = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+
 def flow_arch():
     dev = aie.AIEDevice.npu2
     total_cols = 8
@@ -38,8 +42,8 @@ def flow_arch():
     y_acc_dtype = np.dtype[np.float32]
     qw_dtype = np.dtype[np.uint32]
 
-    qw_size = int(k_slice * n_slice * 4.625 // 8 // 4)
-    qw_mem_size = int(k * n * 4.625 // 8 // 4)
+    qw_size = int(k_slice * n_slice * (8.5 if WEIGHT_Q8 else 4.625) // 8 // 4)
+    qw_mem_size = int(k * n * (8.5 if WEIGHT_Q8 else 4.625) // 8 // 4)
     with mlir_mod_ctx() as ctx:
         @aie.device(dev)
         def device_body():

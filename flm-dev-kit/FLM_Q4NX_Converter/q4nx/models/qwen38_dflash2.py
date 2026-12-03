@@ -29,7 +29,9 @@ from ..gguf_tensor import GGUFTensor
 from ..constants import ModelArch
 
 GGML_TYPE_Q4_K = 12
+GGML_TYPE_Q8_0 = 8
 Q4_K_BLOCK, Q4_K_BYTES = 256, 144
+Q8_0_BLOCK, Q8_0_BYTES = 32, 34
 
 
 def _load_ggml(path):
@@ -53,8 +55,10 @@ def _load_ggml(path):
 class Qwen38DFlash2(__Q4NX_Converter, model_arch=ModelArch.QWEN38_DFLASH2):
     """Not driven by a GGUF: build with `Qwen38DFlash2(hf_dir)` and call `convert(out_dir)`."""
 
-    def __init__(self, hf_dir, ggml_lib=None):
+    def __init__(self, hf_dir, ggml_lib=None, matmul_type="q4_k"):
+        assert matmul_type in ("q4_k", "q8"), matmul_type
         self.hf_dir = hf_dir
+        self.matmul_type = matmul_type
         self.gguf_tensors = {}
         self.q4nx_tensors = {}
         self._load_config()
@@ -85,23 +89,53 @@ class Qwen38DFlash2(__Q4NX_Converter, model_arch=ModelArch.QWEN38_DFLASH2):
         assert got == dst.size, (got, dst.size)
         return dst
 
+    def quantize_q8(self, w):
+        """[N, K] bf16/fp32 -> GGML Q8_0 bytes (N * K / 32 blocks of 34 B)."""
+        n, k = w.shape
+        assert k % Q8_0_BLOCK == 0
+        src = np.ascontiguousarray(w.to(torch.float32).numpy())
+        dst = np.empty(n * k // Q8_0_BLOCK * Q8_0_BYTES, dtype=np.uint8)
+        got = self.ggml.ggml_quantize_chunk(GGML_TYPE_Q8_0, src.ctypes.data, dst.ctypes.data, 0, n, k, None)
+        assert got == dst.size, (got, dst.size)
+        return dst
+
     def pack_matmul(self, w):
+        if self.matmul_type == "q8":
+            return self.pack_matmul_q8(w)
         n, k = w.shape
         raw = self.quantize_q4_k(w)
         t, u, q = GGUFTensor.unpack_q4_k(raw, k)
         return self._pack_q4k(t, u, q)
 
-    def convert(self, q4nx_path, weights_type="language", only=None):
+    def pack_matmul_q8(self, w):
+        """[N, K] -> the Q4NX Q8 chunk the NPU streams (8704 B per 32x256 tile).
+
+        Q8_0's fp16 scale is narrowed to bf16 by `_pack_q8nx`, exactly as for
+        the Qwen3.5-4B lm_head; the codes stay int8.  The chunk is
+        N*K bytes of codes plus one 2-byte scale per 32 columns.
+        """
+        n, k = w.shape
+        raw = self.quantize_q8(w)
+        d, _, qw = GGUFTensor.unpack_q8_0(raw, k)
+        packed = self._pack_q8nx(d, None, qw)
+        expected = n * k + (n * k // Q8_0_BLOCK) * 2
+        assert packed.numel() == expected, (packed.numel(), expected)
+        return packed
+
+    def convert(self, q4nx_path, weights_type="language", only=None, filename=None):
         f = safe_open(os.path.join(self.hf_dir, "model.safetensors"), "pt")
+        tag = "Q8" if self.matmul_type == "q8" else "Q4_K"
         for name in sorted(f.keys()):
             if only and not only(name):
                 continue
             w = f.get_tensor(name)
             qname = self.q4nx_name(name)
             if self.is_matmul(name):
-                print(f"[Q4_K] {name} {tuple(w.shape)}", flush=True)
+                print(f"[{tag}] {name} {tuple(w.shape)}", flush=True)
                 self.q4nx_tensors[qname] = self.pack_matmul(w)
             else:
                 print(f"[BF16] {name} {tuple(w.shape)}", flush=True)
                 self.q4nx_tensors[qname] = w.to(torch.bfloat16).contiguous()
-        self._export_q4nx_tensors(q4nx_path, filename="dflash_weight.q4nx")
+        if filename is None:
+            filename = "dflash_weight.q8nx" if self.matmul_type == "q8" else "dflash_weight.q4nx"
+        self._export_q4nx_tensors(q4nx_path, filename=filename)

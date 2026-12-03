@@ -56,6 +56,41 @@ inline size_t q4_k_size(size_t elems) {
     return elems / ((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
 }
 
+/// \brief Q8NX block: 8 groups x 32 rows of bf16 scale (512 B) + int8 codes (8192 B).
+constexpr size_t Q8_BLOCK_BYTES = (size_t)Q4K_GROUPS * QXNX_ROW_BLOCK_SIZE * sizeof(bf16)
+                                + (size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE;
+static_assert(Q8_BLOCK_BYTES == 8704, "q8 block stride changed");
+
+inline size_t q8_size(size_t elems) {
+    assert(elems % ((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE) == 0);
+    return elems + elems / 32 * 2;
+}
+
+/// The same two-row-block interleave the Q4_K path uses, with Q8's 8704 B block.
+inline void q8_reorder_cpy(u8 *dst, const u8 *src, size_t src_bytes, int col, int vertical_blocks = 2) {
+    const size_t blocks_per_row = (size_t)col / 256;
+    const size_t rows = src_bytes / Q8_BLOCK_BYTES / blocks_per_row;
+    u8 *dst_ptr = dst;
+    std::vector<const u8 *> src_ptr(vertical_blocks);
+    for (int i = 0; i < vertical_blocks; i++)
+        src_ptr[i] = src + (size_t)i * Q8_BLOCK_BYTES * blocks_per_row;
+    const u8 *src_end = src + src_bytes;
+    for (size_t r = 0; r < rows; r += vertical_blocks) {
+        for (size_t c = 0; c < blocks_per_row; c++) {
+            for (int i = 0; i < vertical_blocks; i++) {
+                std::memcpy(dst_ptr, src_ptr[i], Q8_BLOCK_BYTES);
+                dst_ptr += Q8_BLOCK_BYTES;
+                src_ptr[i] += Q8_BLOCK_BYTES;
+            }
+        }
+        for (int i = 0; i < vertical_blocks; i++) {
+            src_ptr[i] += (size_t)(vertical_blocks - 1) * Q8_BLOCK_BYTES * blocks_per_row;
+            if (src_ptr[i] + Q8_BLOCK_BYTES * blocks_per_row > src_end)
+                src_ptr[i] = src;
+        }
+    }
+}
+
 /// \brief Read one bf16 out of an unaligned byte stream.
 inline float q4k_bf16_at(const u8 *p, size_t index) {
     u16 raw;

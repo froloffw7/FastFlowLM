@@ -6,7 +6,11 @@
 #include "npu_utils/npu_utils.hpp"
 #include "weights_desc.hpp"
 
-void gen_dequant_mm(npu_sequence* seq, const uint32_t L, const uint32_t Dout, const uint32_t Din, const size_t weight_offset, const int rtp_act){
+void gen_dequant_mm(npu_sequence* seq, const uint32_t L, const uint32_t Dout, const uint32_t Din, const size_t weight_offset, const int rtp_act, bool q8 = false){
+    auto wbytes = [q8](size_t elems) -> size_t {
+        return q8 ? (elems + (elems / 32) * 2)          // int8 + one bf16 scale per 32
+                  : (size_t)get_quantization_byte_size(elems, flm_q41);
+    };
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7}; 
 
     static constexpr int m = QXNX_ROW_BLOCK_SIZE;
@@ -35,8 +39,8 @@ void gen_dequant_mm(npu_sequence* seq, const uint32_t L, const uint32_t Dout, co
     for (int row = 2; row < 6; row+=2){
         for (int col = 0; col < columns; col++){
             npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, 54784, K_div_k);
-            seq->rtp_write(tile, 54848, rtp_act);
+            seq->rtp_write(tile, q8 ? 62720 : 54784, K_div_k);
+            seq->rtp_write(tile, q8 ? 62784 : 54848, rtp_act);
         }
     }
     for (int row = 3; row < 6; row+=2){
@@ -54,7 +58,7 @@ void gen_dequant_mm(npu_sequence* seq, const uint32_t L, const uint32_t Dout, co
             int bd_offset = is_pong * 8;
             uint32_t y_offset = i * desired_m * 4 * Dout + j * desired_n * columns;
             uint32_t x_offset = i * desired_m * 4 * Din;
-            int w_offset = get_quantization_byte_size((size_t)j * desired_n * Din * columns, flm_q41) + weight_offset;
+            int w_offset = (int)wbytes((size_t)j * desired_n * Din * columns) + weight_offset;
 
             npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset);
             npu_bd_id y_bd_1 = npu_bd_id(3 + bd_offset);
@@ -69,8 +73,8 @@ void gen_dequant_mm(npu_sequence* seq, const uint32_t L, const uint32_t Dout, co
                     IT[col],
                     w_bd_0,
                     it_channel_1,
-                    {0, 0, 0, (uint32_t)(w_offset + get_quantization_byte_size((size_t)col * desired_n * Din, flm_q41))},
-                    {1, 1, 1, (uint32_t)get_quantization_byte_size(desired_n * Din, flm_q41)},
+                    {0, 0, 0, (uint32_t)(w_offset + wbytes((size_t)col * desired_n * Din))},
+                    {1, 1, 1, (uint32_t)wbytes(desired_n * Din)},
                     {0, 0, 0, 1},
                     -1, 0, false, aggressive_cache
                 );
@@ -81,8 +85,8 @@ void gen_dequant_mm(npu_sequence* seq, const uint32_t L, const uint32_t Dout, co
                     IT[col + 4],
                     w_bd_1,
                     it_channel_1,
-                    {0, 0, 0, (uint32_t)(w_offset + get_quantization_byte_size((size_t)col * desired_n * Din, flm_q41) + get_quantization_byte_size(4 * desired_n * Din, flm_q41))},
-                    {1, 1, 1, (uint32_t)get_quantization_byte_size(desired_n * Din, flm_q41)},
+                    {0, 0, 0, (uint32_t)(w_offset + wbytes((size_t)col * desired_n * Din) + wbytes(4 * desired_n * Din))},
+                    {1, 1, 1, (uint32_t)wbytes(desired_n * Din)},
                     {0, 0, 0, 1},
                     -1, 0, false, aggressive_cache
                 );

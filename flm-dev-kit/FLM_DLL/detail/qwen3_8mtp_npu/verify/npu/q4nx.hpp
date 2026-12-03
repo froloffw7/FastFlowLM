@@ -83,6 +83,38 @@ inline void reorder_cpy(uint8_t* dst, const uint8_t* src, size_t src_bytes,
     }
 }
 
+/// The same two-row-block interleave for a q8nx block: 8704 B per 32x256
+/// (512 B of bf16 scales + 8192 B of int8 codes). The tile grid is the same, so
+/// only the block size changes; the kernel's Q8 build streams these blocks.
+inline void q8_reorder_cpy(uint8_t* dst, const uint8_t* src, size_t src_bytes,
+                           int col, int vertical_blocks = 2) {
+    const size_t a_block_size   = q80_bytes(32 * 256);
+    const size_t blocks_per_row = static_cast<size_t>(col) / 256;
+    const size_t rows = src_bytes / a_block_size / blocks_per_row;
+
+    uint8_t* dst_ptr = dst;
+    std::vector<const uint8_t*> src_ptr(vertical_blocks);
+    for (int i = 0; i < vertical_blocks; i++)
+        src_ptr[i] = src + static_cast<size_t>(i) * a_block_size * blocks_per_row;
+
+    const uint8_t* src_end = src + src_bytes;
+    for (size_t r = 0; r < rows; r += vertical_blocks) {
+        for (size_t c = 0; c < blocks_per_row; c++) {
+            for (int i = 0; i < vertical_blocks; i++) {
+                std::memcpy(dst_ptr, src_ptr[i], a_block_size);
+                dst_ptr += a_block_size;
+                src_ptr[i] += a_block_size;
+            }
+        }
+        for (int i = 0; i < vertical_blocks; i++) {
+            src_ptr[i] += static_cast<size_t>(vertical_blocks - 1)
+                        * a_block_size * blocks_per_row;
+            if (src_ptr[i] + a_block_size * blocks_per_row > src_end)
+                src_ptr[i] = src;   // useless padding
+        }
+    }
+}
+
 } // namespace q38npu
 
 #endif  // __QWEN3_8MTP_NPU_Q4NX_HPP__

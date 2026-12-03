@@ -2,6 +2,7 @@
 
 #include "aie_kernel_utils.h"
 #include "q4_core.h"
+#include "q8_core.h"
 #include "lut_based_ops.h"
 #include "common.hpp"
 
@@ -168,11 +169,19 @@ extern "C" {
                     _down_lock_acquire(qw_cons_lock, 1);
                     is_qw_ping = !is_qw_ping;
                     uint8* qw_using = is_qw_ping ? qw_ping : qw_pong;
+#if WEIGHT_Q8
+                    _Q8_K_bf16(
+                        w_buffer,
+                        qw_using,
+                        16
+                    );
+#else
                     _Q4_K_bf16(
                         w_buffer,
                         qw_using,
                         16
                     );
+#endif
 
                     // Barrier A: my half of w_buffer is written, wait for the
                     // even core's half.  Release before acquiring so the two

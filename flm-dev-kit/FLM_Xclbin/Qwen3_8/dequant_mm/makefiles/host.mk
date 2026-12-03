@@ -20,7 +20,8 @@
 
 HOST_C_TARGET := run.exe
 HOST_COMMON_DIR := ../../host_common
-CXX := g++-13
+XRT_ROOT ?= /opt/xilinx/xrt
+CXX ?= g++-13
 CXX_FLAGS := -std=c++20 -fPIC -Wall
 CXX_FLAGS += -DUSE_AVX2=1
 CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
@@ -29,10 +30,11 @@ CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
 CXX_FLAGS += -O2 -fopenmp
 CXX_FLAGS += -Ihost
 CXX_FLAGS += -I$(HOST_COMMON_DIR)
-CXX_FLAGS += -I/opt/xilinx/xrt/include
+CXX_FLAGS += -I$(XRT_ROOT)/include
 CXX_FLAGS += -MMD -MP
 
-LDFLAGS += -L/opt/xilinx/xrt/lib
+LDFLAGS += -L$(XRT_ROOT)/lib/x86_64-linux-gnu
+LDFLAGS += -L$(XRT_ROOT)/lib
 LDFLAGS += -L$(HOST_COMMON_DIR)
 LDFLAGS += -fopenmp
 LDFLAGS += -lxrt_coreutil $(HOST_COMMON_DIR)/../../../src/lib/xrt/libaiebu.a

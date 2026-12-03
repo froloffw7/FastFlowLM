@@ -9,8 +9,9 @@
 include makefiles/common.mk
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
-KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
-IRON_ARGS := ${MODEL_TYPE}
+WEIGHT_Q8 ?= 0
+KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DWEIGHT_Q8=${WEIGHT_Q8}
+IRON_ARGS := ${MODEL_TYPE} ${WEIGHT_Q8}
 
 ITERATION ?= 1
 

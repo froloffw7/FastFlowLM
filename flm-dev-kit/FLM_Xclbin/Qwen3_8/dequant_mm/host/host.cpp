@@ -241,9 +241,87 @@ static bool score_projection(buffer<bf16> &y_npu, buffer<bf16> &x, buffer<u8> &w
     return ok;
 }
 
+/// \brief Isolate the Q8 build: 512x512 random Q8NX matrix, one array pass,
+///        NPU result against a scalar dequant + fp32 GEMM from the same bytes.
+static void q8_iso() {
+    const int L = 512, Dout = 512, Din = 512;
+    header_print("info", "Q8 isolation: L=512, Dout=512, Din=512, Q8NX block 8704 B");
+
+    xrt::device dev = xrt::device(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* m = mgr.register_xclbin("build/QWEN3_8_27B_Q8/xclbins/dequant_mm.xclbin");
+    npu_app app = m->create_app();
+    gen_dequant_mm(app.seq(), L, Dout, Din, 0, 0, true);
+
+    buffer<u8>   w = app.create_bo_buffer<u8>(q8_size((size_t)Dout * Din));
+    buffer<bf16> x = app.create_bo_buffer<bf16>((size_t)L * Din);
+    buffer<bf16> y = app.create_bo_buffer<bf16>((size_t)L * Dout);
+
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> W((size_t)Dout * Din);
+    for (auto& v : W) v = dist(rng);
+
+    std::vector<u8> pack(q8_size((size_t)Dout * Din));
+    const int bpr = Din / 256;
+    for (int rb = 0; rb < Dout / 32; rb++)
+        for (int cb = 0; cb < bpr; cb++) {
+            u8* blk = pack.data() + (size_t)(rb * bpr + cb) * Q8_BLOCK_BYTES;
+            bf16* sc = (bf16*)blk;
+            int8_t* q = (int8_t*)(blk + (size_t)Q4K_GROUPS * QXNX_ROW_BLOCK_SIZE * sizeof(bf16));
+            for (int g = 0; g < Q4K_GROUPS; g++)
+                for (int r = 0; r < QXNX_ROW_BLOCK_SIZE; r++) {
+                    const int row = rb * 32 + r;
+                    float amax = 0;
+                    for (int c = 0; c < 32; c++)
+                        amax = std::max(amax, std::fabs(W[(size_t)row * Din + cb * 256 + g * 32 + c]));
+                    const float s = amax > 0 ? amax / 127.0f : 1.0f;
+                    sc[g * 32 + r] = (bf16)s;
+                    for (int c = 0; c < 32; c++) {
+                        int v = (int)std::lrintf(W[(size_t)row * Din + cb * 256 + g * 32 + c] / s);
+                        v = std::max(-127, std::min(127, v));
+                        q[(size_t)(g * 32 + c) * 32 + r] = (int8_t)v;
+                    }
+                }
+        }
+    q8_reorder_cpy(w.data(), pack.data(), pack.size(), Din);
+
+    buffer<bf16> wref((size_t)Dout * Din);
+    for (int rb = 0; rb < Dout / 32; rb++)
+        for (int cb = 0; cb < bpr; cb++) {
+            const u8* blk = pack.data() + (size_t)(rb * bpr + cb) * Q8_BLOCK_BYTES;
+            const bf16* sc = (const bf16*)blk;
+            const int8_t* q = (const int8_t*)(blk + (size_t)Q4K_GROUPS * QXNX_ROW_BLOCK_SIZE * sizeof(bf16));
+            for (int r = 0; r < QXNX_ROW_BLOCK_SIZE; r++)
+                for (int c = 0; c < QXNX_COL_BLOCK_SIZE; c++)
+                    wref[(size_t)(rb * 32 + r) * Din + cb * 256 + c] =
+                        (bf16)((float)q[(size_t)c * 32 + r] * (float)sc[(c / 32) * 32 + r]);
+        }
+
+    for (size_t i = 0; i < x.size(); i++) x.data()[i] = (bf16)dist(rng);
+    w.sync_to_device();
+    x.sync_to_device();
+
+    app(y, x, w);
+    y.sync_from_device();
+
+    buffer<bf16> yref((size_t)L * Dout);
+    cpu_ref_matmul(yref, x, wref, L, Dout, Din);
+    error_metrics met = get_error_metrics(y, yref);
+    print_error_metrics(met, "q8 512x512 vs CPU reference");
+    const bool ok = met.CosineSimilarity > 0.999f && met.RelativeL2 < 0.05f;
+    if (ok) header_print("info", std::string("Q8 PASS"));
+    else    header_print("error", std::string("Q8 FAIL"));
+}
+
 int main(int argc, char **argv) {
     // Fix the seed to ensure reproducibility in CI.
     srand(0);
+    // Isolated Q8 build check; bypasses the model/Q4 sections below.
+    if (argc > 1 && std::string(argv[1]) == "--q8") {
+        q8_iso();
+        return 0;
+    }
     po::options_description desc("Allowed options");
     po::variables_map vm;
     arg_utils::add_default_options(desc);

@@ -16,7 +16,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("hf_dir")
 ap.add_argument("out_dir")
 ap.add_argument("--ggml-lib", default=None)
+ap.add_argument("--matmul-type", choices=("q4_k", "q8"), default="q4_k",
+                help="weight format for the fc/q,k,v,o/gate,up,down matrices; "
+                     "q8 writes dflash_weight.q8nx and needs the int8 dequant_mm kernel")
 a = ap.parse_args()
 os.makedirs(a.out_dir, exist_ok=True)
-Qwen38DFlash2(a.hf_dir, a.ggml_lib).convert(a.out_dir)
+Qwen38DFlash2(a.hf_dir, a.ggml_lib, a.matmul_type).convert(a.out_dir)
 shutil.copy(os.path.join(a.hf_dir, "config.json"), os.path.join(a.out_dir, "config.json"))
