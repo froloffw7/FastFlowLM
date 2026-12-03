@@ -116,8 +116,10 @@ void mvm(
             bf16* x_using = is_x_ping ? x_ping : x_pong;
             is_w_ping = !is_w_ping;
             QUANT_BLOCK* w_using = is_w_ping ? w_ping : w_pong;
+            (void)x_using;
+            (void)w_using;
 
-
+#if !defined(STREAM_ONLY)
             #if QUANT_TYPE == __Q4_K__
 #if defined(Q4K_MAC_LEGACY)
                 // [column block][row][group], two bf16 limbs per group. The
@@ -169,6 +171,7 @@ void mvm(
             #elif QUANT_TYPE == __Q8_0__
                 _Q80_x_bf16(y_acc, x_using, w_using);
             #endif
+#endif // STREAM_ONLY
 
             _lock_release(w_prod_lock);
             _lock_release(x_prod_lock);

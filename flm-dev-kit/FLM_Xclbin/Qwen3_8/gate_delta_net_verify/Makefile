@@ -24,9 +24,17 @@ export L_TOKENS
 Q4K_MAC_LEGACY ?= 0
 export Q4K_MAC_LEGACY
 
+# Stream-only build: the projection cores consume the weight stream but skip the
+# dequant/mmul, so the layer's wall clock is the DMA path alone.
+STREAM_ONLY ?= 0
+export STREAM_ONLY
+
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS}
 ifeq ($(Q4K_MAC_LEGACY),1)
 KERNEL_ARGS += -DQ4K_MAC_LEGACY
+endif
+ifeq ($(STREAM_ONLY),1)
+KERNEL_ARGS += -DSTREAM_ONLY=1
 endif
 IRON_ARGS := ${MODEL_TYPE}
 

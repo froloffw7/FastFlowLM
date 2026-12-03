@@ -2,6 +2,7 @@
 
 #ifndef __MODELS_H__
 #define __MODELS_H__
+#include <cstdlib>
 #include <string>
 
 namespace model_list {
@@ -16,7 +17,10 @@ namespace model_list {
     }
 
     inline std::string get_model_path(model_t model) {
-        static const std::string base_path = "/path/to/models/";
+        static const std::string base_path = [] {
+            const char* e = std::getenv("FLM_MODEL_PATH");
+            return (e && e[0]) ? std::string(e) + "/models/" : std::string("/path/to/models/");
+        }();
         switch (model) {
             case QWEN3_8_27B:
                 return base_path + "Qwen3.8-27B-NPU2";

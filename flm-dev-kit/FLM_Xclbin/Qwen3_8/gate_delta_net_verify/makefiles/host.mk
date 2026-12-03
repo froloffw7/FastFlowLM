@@ -23,7 +23,7 @@ HOST_COMMON_DIR := ../../host_common
 
 VERBOSE ?= 0
 
-CXX := g++-13
+CXX ?= g++-13
 CXX_FLAGS := -std=c++20 -fPIC -Wall
 CXX_FLAGS += -DUSE_AVX2=1
 CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
@@ -31,7 +31,8 @@ CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
 # blocks; without this they still build, just single-threaded.
 CXX_FLAGS += -fopenmp
 CXX_FLAGS += -Ihost
-CXX_FLAGS += -I/opt/xilinx/xrt/include
+XRT_ROOT ?= /opt/xilinx/xrt
+CXX_FLAGS += -I$(XRT_ROOT)/include
 CXX_FLAGS += -I$(HOST_COMMON_DIR)
 CXX_FLAGS += -MMD -MP
 CXX_FLAGS += -DVERBOSE=$(VERBOSE)
@@ -41,7 +42,8 @@ L_TOKENS ?= 8
 CXX_FLAGS += -DL_TOKENS=$(L_TOKENS)
 
 LDFLAGS += -fopenmp
-LDFLAGS += -L/opt/xilinx/xrt/lib
+LDFLAGS += -L$(XRT_ROOT)/lib/x86_64-linux-gnu
+LDFLAGS += -L$(XRT_ROOT)/lib
 LDFLAGS += -L$(HOST_COMMON_DIR)
 LDFLAGS += -lxrt_coreutil $(HOST_COMMON_DIR)/../../../src/lib/xrt/libaiebu.a
 LDFLAGS += -lboost_program_options -lboost_filesystem
