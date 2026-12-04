@@ -157,8 +157,29 @@ correct small win; the xclbin/RTP must ship together (protocol change).
   (`PLAN_M8.md`). Prompts keep the M=512 `dequant_mm`.
   **Status: the prototype builds `proj.xclbin` (306426 B, 2376-line MLIR);
   the M=8 `proj_main` uses the same weight BO the hybrid already passes
-  (`dev->weights()`), and its bcol RTPs are at 16384/32768.** Next is the
-  host `proj8_op` (arg ids x/weights/qkv/z/o, three dispatches).
+  (`dev->weights()`), and its bcol RTPs are at 16384/32768.**
+
+  **Standalone extraction is blocked by the x replay.** `proj_x_replay_mt` is
+  one closed per-layer cycle: qkv/o/up share a staging buffer and one
+  `prod_lock` initialised to the last phase's credits, the inbound BD of each
+  phase takes its credits and the replay channels return them; the phases
+  share `S2MM[0]` and are told apart by arrival order. Splitting the layer into
+  three host dispatches (qkv -> o -> up/down) leaves the qkv dispatch's cycle
+  waiting for the o/up x: the app hangs. Making every phase `dedicated` needs
+  80+96+80+272 = 528 KiB in MT[2] (>512) and still needs a per-dispatch lock
+  reset. The WIP host op/sequence and layer-stack wiring are behind
+  `FLM_Q38_PROJ8` and off by default; production keeps M=512.
+
+  **Chosen path: a fused M=8 + prefill-core bitstream.** Keep the verify
+  layer's projections/MLP and the x replay as one on-device layer (the phase
+  cycle stays intact), and replace the 16-key decode attention column with
+  `gated_attention_prefill`'s long-context core in the same xclbin. The host
+  only sends x/weights and reads h2; the prefill core reaches 100k with its
+  128-key blocks. Key design question: CT floorplan -- the prefill core's
+  `attn_aie.py` uses 32 CTs (4x8), the M=8 proj engine 16 (cols 0,1,6,7), the
+  rms/rope/gate cols 2,3, the decode attention cols 4,5; the prefill core
+  overlaps the proj CTs, so the fused unit needs either a per-CT mode
+  (proj_main + attn.o) or a prefill re-tile onto the free CTs.
 - **KV-parallel core** (the 1345 ms softmax/mask): the 8 CTs split the key
   range instead of query rows, with an online-softmax reduction. Larger
   redesign, the only way to cut the dominant 62%; potential +100–170%.
