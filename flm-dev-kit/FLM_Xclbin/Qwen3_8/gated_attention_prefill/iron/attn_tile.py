@@ -30,6 +30,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     L_begin_buffer = mctx.buffers[f"L_begin_attn_core_{ct_row}_{ct_col}"]
     L_chunks_buffer = mctx.buffers[f"L_chunks_attn_core_{ct_row}_{ct_col}"]
     window_size_buffer = mctx.buffers[f"window_size_attn_core_{ct_row}_{ct_col}"]
+    L_valid_buffer = mctx.buffers[f"L_valid_attn_core_{ct_row}_{ct_col}"]
 
     q_buffer = aie.buffer(tile = ct, datatype = q_ty, name = f"q_{ct_row}_{ct_col}")
     in_buffer_0 = aie.buffer(tile = ct, datatype = in_ty, name = f"in_0_{ct_row}_{ct_col}")
@@ -50,7 +51,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     @aie.core(ct, link_with = "attn.o", stack_size = 1024*3)
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, ct_row - 2, ct_col & 0x1)
+            attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1)
     
     @aie.mem(ct)
     def mem_body(block):

@@ -1,4 +1,4 @@
-# Project context — checkpoint 2026-12-02
+# Project context — checkpoint 2026-12-04
 
 Resume file for the FastFlowLM / Qwen3.8-27B long-context work and the croft
 editor protocol. Details live in `QWEN38_LONG_CONTEXT.md` (model/kernel
@@ -7,100 +7,167 @@ short state of play.
 
 ## Repository state
 
-- Branch `main`, HEAD `bf1274ea`.
+- Branch `main`, HEAD `6e3188bf`.
 - Working tree clean except the pre-existing untracked `strace.sh`.
 - Recent commits, newest first:
-  - `bf1274ea` docs: freeze the croft edit protocol v1
-  - `358e1cc3` server: log the completion timestamp after `Request done`
-  - `b6368916` spec: label lookup declines and realign a runaway MTP head
-  - `33f74f51` docs: clean 100k A/B isolates bcol+top_k as the production win
-  - `9edee6e8` docs: 4-bit TurboQuant passes the 100k quality gate
-  - `c0da3e6b` verify: host TurboQuant KV probe (WHT + Lloyd-Max)
-  - `08b934e3` dflash: allow `selector_top_k` override
-  - `7e1b7e34` verify: fix commit-prefix guard for tiled delta windows
-  - `d71068e7` docs: delta b_col win and L=16 limits
-  - `5db71300` delta: drop the unused b_col cache on the mmul path
+  - `6e3188bf` delta: add a stream-only build for the host harness
+  - `3f7da823` dflash: add a q8nx drafter build path
+- The DFlash2 drafter-context save/restore (D1) was implemented, measured
+  neutral and reverted; it is not committed.
 
-## Artifacts
+## Measured 2026-12-04
 
-`/home/opencode/patched/`:
+### DFlash2 drafter: Q4_K vs Q8 (q8nx)
 
-| file | sha256 | note |
+The Q8 path is opt-in (`FLM_DFLASH_Q8=1`, `dflash_weight.q8nx`,
+`dflash_mm.xclbin`). Q4_K stays the default.
+
+| run | Q4_K | Q8 |
 |---|---|---|
-| `deltanet_layer.xclbin` | `21245c0e6ca6ff233ee0e7192b3ac36d78e341fecf95d966cd258a7e2ff15d90` | bcol delta kernel, 305 770 B |
-| `libqwen3_8mtp_npu.so` | `d5f17d06cebbba345f79747c6aa26a715eafe50b11b185bb241249f6439efd31` | selector env + can_commit_prefix + decline diagnostics + dormant TQ probe |
-| `install_bcol_top8.sh` | — | backs up `.stock-20261201`, copies both, prints systemd/env notes |
+| 17k fix, accept / decode | 4.29 / 2.93 t/s | 4.29 / 2.88 t/s |
+| 100k warm, accept / decode | 3.60 / 2.19–2.21 t/s | 3.50 / 2.29 t/s |
+| drafter size | 1.21 GB | 2.06 GB |
 
-The clean 100k A/B used the pre-diagnostics engine `9bd709b8...`; the staged
-engine is the same paths plus stats/realign changes. `/opt/fastflowlm` is
-read-only in the sandbox and there is no sudo here — the install script must be
-run on the host.
+Q8 does not raise acceptance on either task; the ±5% decode difference is
+noise. The drafter's precision is not the limit. The isolated Q8 kernel check
+(host, 512x512) passes at cos 0.999832.
 
-## Measured results (100k, Qwen3.8-27B, DFlash2, 14 GiB / 1 slot)
+### D1: drafter context in the prefix slot — closed
 
-`cr100`, 98 381-token document, 128 / 86 generated:
+Saving/restoring the DFlash2 context in the prefix slot (220 MB) restores the
+cold acceptance (5.0 vs 4.84 on 17k) but the 2047-row context attention costs
+the same, so t/s is flat (3.62 vs 3.69 on 17k; 2.19 vs 2.21 on 100k warm).
+The engine's cold-start choice is already near optimal.
 
-| run | cold prefill | cold decode | cold accept | warm prefill | warm decode | warm t/s | warm accept |
-|---|---|---|---|---|---|---|---|
-| shipped bf16 | 1326.6 s | 104.8 s | 2.74 | 4.91 s | 44.7 s | 1.968 | 3.39 |
-| **clean bf16 (bcol+top8)** | 1353.1 s | 103.0 s | 2.85 | 5.00 s | **39.8 s** | **2.212** | 3.60 |
-| 4-bit TQ probe | 1456.6 s | 102.9 s | 2.85 | 5.04 s | 37.2 s | 2.313 | 3.63 |
+### Delta verify: stream vs full (layer 0, 8 rows)
 
-- Production win is **bcol + `selector_top_k=8`**: +12.4% warm, same answer.
-- 4-bit TurboQuant passed the 100k quality gate (same diagnosis/fix), but the
-  probe adds host work and does not shrink the KV bytes; its 2.313 is not a TQ
-  speed result. 4-bit is the safe target; 3-bit has only a 17k gate.
-- TQ MSE cosine (CPU): 4-bit 0.9954, 3-bit 0.9828.
-- MTP head is off above its 16k layout cap. At 130k, a `qwen3.8-mtp:27b` request
-  runs **lookup**, not MTP; the old stats line called it "MTP". The diagnostic
-  engine now labels it `lookup` and counts `lookup_miss`.
-- Same 8k summary prompt: lookup 229.3 s / 1.12 t/s / 251 declines vs DFlash2
-  117.9 s / 2.17 t/s / 0 declines. Server **and request body** must both be
-  `qwen3.8-dflash2:27b` for long-context free-form.
-- The croft run (DFlash2, 8010 prompt, 2015 generated): accept 1.46, 1.87 t/s.
-  `FLM_DFLASH_SELECTOR_TOPK=8` is always on; the low accept is task-specific,
-  not a missing knob.
+| build | time | note |
+|---|---|---|
+| staged bcol (`21245c0e`, production) | 13 ms | A/B 3x, stable |
+| source clean build (`fe4adc48`, same 305 770 B) | 13 ms | bytes differ, speed identical |
+| stream-only (weights DMA, no dequant/mmul) | 9 ms | ~35 GB/s |
+| full 8-row verify, 48 layers (`DECODE_PROFILE=1`) | 502 ms | 10.46 ms/layer, 30.8 GB/s |
+
+The delta layer is stream-bound and already at 88% of the stream-only ceiling.
+Compute is ~4 ms of the 13; the compile-flag split (DEQUANT_ONLY/MMUL_ONLY) is
+not usable (it perturbs the pipeline: 293/40 ms). Kernel/compute work on delta
+is closed.
+
+### 8-row verify profile (17k, `DECODE_PROFILE=1`)
+
+| part | time | share |
+|---|---|---|
+| delta.dispatch (48 layers) | 502 ms | 32% |
+| lm_head_8 | 32 ms | 2% |
+| delta host (write_x/state/read/widen/carry/join) | 14 ms | 0.9% |
+| unattributed (16 attention + commit) | ~1040 ms | 65% |
+| TOTAL verify pass | ~1590 ms | |
+| DFlash2 drafter (outside the pass) | ~360 ms | |
+
+`attn.dispatch` is 0: above 16 384 rows the verify replay cannot use the
+decode attention (`npu_attn_layer`), and the engine substitutes the 512-row
+prefill attention core (`long_context_attn`) for the 16 full-attention layers.
+That is the ~1.0 s inside the unattributed block. Host/launch is 0.9%, not a
+lever.
 
 ## Decisions
 
-- **L=16 verified block: deferred.** q4 tiling compiles at L=16, but the full
-  layer is blocked by rms residency (16 banks vs 12 reachable) and down's
-  544 KiB x replay vs 512 KiB memtile. L=12 is the largest that fits; revisit
-  only with a dataflow redesign.
-- **TurboQuant AIE kernel: deferred.** 4-bit quality gate passes, but memory /
-  slots are not constrained at 64 GB and no reliable speed win is measured.
-  Prototype 4-bit first if the 8.2 GiB slot becomes a limit.
-- **DFlash2 selector top_k=8: on.** +4–7% on free-form code prompts; output
-  identical (verifier decides every token).
-- **MTP head windowing: rejected for free-form.** 2.61/7 vs DFlash2 4.15/7.
-- **Review mode (file in system): deferred** pending maintainer approval.
-- **Edit coordinates:** turn-start snapshot per file; editor maps with
-  `C_R`/`C_L`; overlap/stale rejected whole; same-position insertions ordered.
-  This is frozen in `CROFT_EDIT_PROTOCOL.md` v1.
+- **D2 (int8/Q8 drafter): closed.** Neutral acceptance, 2x weights; kept as an
+  opt-in path with the neutral result recorded in `3f7da823`.
+- **D1 (drafter context restore): closed.** Neutral speed; reverted.
+- **GPU route: dropped.** The 860M also drives the desktop; a model on it makes
+  the machine unusable.
+- **Host/launch: closed.** 0.9% of the pass.
+- **Delta kernel/compute: closed.** Stream-bound at 30.8/35 GB/s.
+- **Croft protocol v1 frozen** in `CROFT_EDIT_PROTOCOL.md`; review mode
+  deferred pending maintainer approval.
+- Q8/Q4 and the stream-only harness are the only new dev-kit pieces; the
+  production NPU config is unchanged: Q4_K drafter, bcol, `top_k=8`,
+  2.212 t/s / accept 3.60 at 100k warm.
 
-## Open items
+## Long-context decode attention: 17k win, 100k map (2026-12-04, session 2)
 
-1. Rebuild `flm`/`flm-real` so the completion `Time stamp` appears (source
-   patch is `358e1cc3`; engine `.so` unaffected).
-2. Install `bcol` xclbin + diagnostic engine on the host via
-   `/home/opencode/patched/install_bcol_top8.sh`; run with
-   `FLM_DFLASH_SELECTOR_TOPK=8`.
-3. Croft: implement the protocol prompt (section 10 of
-   `CROFT_EDIT_PROTOCOL.md`), the per-file snapshot map, and the history note
-   for rejected fences. Review mode waits for maintainer approval.
-4. DFlash acceptance 1.46 on the croft fence/review task has no config lever;
-   a protocol-trained drafter is the real fix.
-5. Prefix cache in the croft run covered only 1134/8006 tokens because the
-   buffer was in `user`; review mode/file-in-system would cache the document.
+### 17k: host-only replay split (committed)
+
+The 10-bit chunk limit is per **descriptor**, not per pass. `_replay_kv_cache`
+now splits a pass above 1023 chunks into token-major ranges of at most 1023,
+reuses four BD pairs, and waits for both MM2S channels before reusing one. The
+wait is a TCT wait, so only the **last** descriptor of a channel emits a token;
+`issue_token=false` on the replay was the first hang. The <=16k path is
+byte-identical to the old single descriptor.
+
+`decode_window()` = 32768 is the measured path crossover: the decode replay is
+~0.022 ms/token + ~173 ms fixed across the 16 layers; the prefill hybrid is
+~1.04 s at 17k and ~1.0–1.2 s at 100k. Above 32768 the verifier keeps the
+prefill core, so the 100k production path is unchanged.
+
+17k `c_review128.json`, `DECODE_PROFILE=1`, same prof build:
+
+| path | pass | attn | 128 tok | t/s |
+|---|---|---|---|---|
+| old, prefill core | 1600 ms | ~1046 ms (unattributed) | 56.6 s | 2.26 |
+| new, decode + split | **1097 ms** | **544.5 ms** | **42.4 s** | **3.02** |
+
+-503 ms/pass, +33.6% t/s. The split is exact: on a 228-token prompt the
+cap=4 split and the single descriptor returned byte-identical text. 100k warm
+on the new engine is 2.188 t/s vs production 2.211 (profile overhead).
+
+### 100k: where the attention time goes
+
+Warm 100k, `PREFILL_PROFILE=1`, hybrid at L=8 (attention = 2154 ms/pass):
+
+| stage | ms/layer | ms/pass |
+|---|---|---|
+| `attn:gate` — attention core + gate | 84.1 | **1345.6** |
+| `attn:mlp` — M=512 up/gate/down | 32.7 | 523.9 |
+| `attn:append_rows` — M=512 qkv_z + RoPE/append | 11.2 | 179.8 |
+| `attn:o` — M=512 | 6.5 | 104.6 |
+
+The core scales nearly linearly (16.7 ms/layer at 17k → 84.1 at 100k, 5.8x
+context), and is **not mmul-bound**: it is softmax/mask/stream-bound.
+
+### Row-bound: implemented, correct, small
+
+`L_valid` RTP + 8-row `_attn_qk8`/`_attn_fv8`: the kernel skips the padded
+8-row block and the fully-padded CTs while still draining the KV locks. RTP
+`l_valid = 11936`; the 17k forced-hybrid answer is **byte-identical** to the
+old hybrid (427/427 chars). Measured only 16.66 → 16.21 ms/layer in
+`attn:gate` (pass 1600 → 1578 ms, −1.4%): the skipped work is ~1 ms of the
+16 ms softmax/mask. Expected 100k gain ~2–3%, not the hoped 2x. Kept as a
+correct small win; the xclbin/RTP must ship together (protocol change).
+
+### Next: two dedicated kernel projects
+
+- **M=8 projections** (the 808 ms of M=512 qkv/o/MLP at 100k): expected
+  +31% (2.19 → ~2.87 t/s). The verify layer's M=8 projection/MLP is fused
+  into one `attention_layer.xclbin`, so this is either a standalone M=8
+  projection bitstream extracted from `gated_attention_verify/iron`, or a
+  split fused layer with a q readback (RoPE q is CT-local today). Multi-week.
+- **KV-parallel core** (the 1345 ms softmax/mask): the 8 CTs split the key
+  range instead of query rows, with an online-softmax reduction. Larger
+  redesign, the only way to cut the dominant 62%; potential +100–170%.
+
+Do M=8 first, then KV-parallel. Neither is a host-only continuation.
+
+## Artifacts
+
+`/home/opencode/patched/`: bcol xclbin `21245c0e…`, diagnostic engine
+`d5f17d06…`, `install_bcol_top8.sh`, `gguf_tensor_names.py`.
+
+Q8: `~/models/models/Qwen3.8-27B-DFlash2-NPU2/dflash_weight.q8nx`,
+`/tmp/opencode/flm_d1/xclbins/Qwen3.8-27B-NPU2/dflash_mm.xclbin`; the source
+build is `3f7da823`.
+
+`/tmp/opencode/flm_d1`: portable tree with the Q8 + stream-only-capable engine.
 
 ## Environment / toolchain
 
 - Kernel toolchain: `~/flm-toolchain` (pinned mlir-aie, Peano 22, Python 3.12);
-  `xclbinutil` extracted at `/tmp/opencode/xrt/root`.
-- Portable test tree: `/tmp/opencode/flmtest` (engine, xclbins, models).
+  `xclbinutil` at `/tmp/opencode/xrt/root/usr/bin`; XRT runtime at
+  `/tmp/opencode/xrt/root/usr` (`lib/x86_64-linux-gnu`).
+- `make` does not track `MODEL_TYPE`/flag changes: `make clean_all` between
+  kernel variants (`DECODE_PROFILE`, `STREAM_ONLY`, `WEIGHT_Q8`).
 - Delta kernel source: `flm-dev-kit/FLM_Xclbin/Qwen3_8/gate_delta_net_verify`.
 - Engine source: `flm-dev-kit/FLM_DLL/detail/qwen3_8mtp_npu`.
-- Kernel build recipe and 100k numbers: `QWEN38_LONG_CONTEXT.md` §§4.5–4.12,
-  §5.
-- Protocol: `CROFT_EDIT_PROTOCOL.md` (v1, 531 lines).
+- Protocol: `CROFT_EDIT_PROTOCOL.md` (v1).
 - Host `/opt/fastflowlm` is read-only in this sandbox; install on the host.

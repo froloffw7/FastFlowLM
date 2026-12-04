@@ -150,10 +150,12 @@ public:
                         DQ_ * sizeof(bf16));
         q_.sync_to_device();
 
-        if (!have_seq_ || L_begin != seq_begin_ || L_pad != seq_rows_) {
-            gen_prefill_attn_seq(app_.seq(), t_, L_begin, L_pad, rtp_);
+        if (!have_seq_ || L_begin != seq_begin_ || L_pad != seq_rows_ ||
+            L != seq_valid_) {
+            gen_prefill_attn_seq(app_.seq(), t_, L_begin, L_pad, L, rtp_);
             seq_begin_ = L_begin;
             seq_rows_  = L_pad;
+            seq_valid_ = L;
             have_seq_  = true;
         }
 
@@ -202,6 +204,7 @@ private:
     int                        bo_rows_   = 0;
     int                        seq_begin_ = -1;
     int                        seq_rows_  = -1;
+    int                        seq_valid_ = -1;   ///< real L baked into L_valid
     bool                       have_seq_  = false;
 };
 

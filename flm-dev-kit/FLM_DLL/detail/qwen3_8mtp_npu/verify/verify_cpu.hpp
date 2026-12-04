@@ -129,17 +129,28 @@ public:
         DPROF_RESET();
         DPROF_B(pass);
 
-        // **Hybrid attention past the replay cap.** The fused bitstream's KV
-        // replay is 16-row chunks in a 10-bit dimension, so it cannot walk a
-        // context above replay_context(). The prefill attention core uses
-        // 128-row blocks and can. The 48 delta-net layers are context-free and
-        // stay on their fused bitstream either way -- they are 75% of the
-        // weight stream and the reason this hybrid is worth having at all.
+        // **Hybrid attention past the decode window.** The fused bitstream's KV
+        // replay is 16-row chunks and stays the faster path up to
+        // decode_window(); above it the prefill core's 128-row blocks are.
+        // Past 100k the numbers cross the other way: the decode replay is
+        // linear in context and the prefill hybrid is nearly flat, so this
+        // threshold is a measured crossover, not the replay's own capacity.
+        // The 48 delta-net layers are context-free and stay on their fused
+        // bitstream either way -- they are 75% of the weight stream and the
+        // reason this hybrid is worth having at all.
+        // Diagnostic only: run the hybrid below its measured crossover so a
+        // 17k prompt can profile the prefill-core stages at L=8 without a
+        // 100k cold prefill. No effect unless the env var is set.
+        static const bool force_hybrid = [] {
+            const char* e = std::getenv("FLM_Q38_FORCE_HYBRID_ATTN");
+            return e && e[0] && e[0] != '0';
+        }();
         const int attn_ctx = stack_->attention_cache_len();
         const bool hybrid =
-            attn_ctx >= 0 &&
-            attn_ctx + (int)q38npu::npu_lm_head_8::ROWS >
-                (int)q38npu::attn_cache::replay_context();
+            force_hybrid ||
+            (attn_ctx >= 0 &&
+             attn_ctx + (int)q38npu::npu_lm_head_8::ROWS >
+                 (int)q38npu::attn_cache::decode_window());
 
         float* x = bufs_.x.data();
         float* y = bufs_.y.data();

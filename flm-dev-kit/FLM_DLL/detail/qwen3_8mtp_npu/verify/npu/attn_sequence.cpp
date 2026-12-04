@@ -10,6 +10,7 @@
 #include "verify/npu/attn_sequence.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace q38npu {
@@ -259,13 +260,11 @@ void _receive_h2(npu_sequence* seq, const attn_layout& t) {
 /// puts k and v on separate channels, so no descriptor anywhere carries a
 /// MAX_L-scaled stride; see _receive_kv_cache.
 ///
-/// What *does* bound a verify pass is right here: dim1 counts whole L_CHUNKs and
-/// a BD size field is 10 bits, so a pass can replay at most 1023 chunks (1024
-/// does not fit). That is attn_cache::CHUNKS_LIMIT - 1 (replay_context() rows),
-/// enforced by
-/// gen_attn_layer_seq against context_offset + L_TOKENS. The cache itself may
-/// be taller -- the prefill path holds 130944 rows -- but that path never
-/// emits this descriptor.
+/// What bounds ONE descriptor is right here: dim1 counts whole L_CHUNKs and a
+/// BD size field is 10 bits, so one BD walks at most 1023 chunks (1024 does not
+/// fit). A longer pass is split below into token-major ranges, so the replay
+/// reaches the cache's own 130944-row cap -- attn_cache::replay_capacity(),
+/// enforced by gen_attn_layer_seq against MAX_L.
 void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offset) {
     const int      L_CHUNK = attn_layout::L_CHUNK;
     const uint32_t width   = (uint32_t)(t.kv_heads_per_column * t.DH);
@@ -281,7 +280,7 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
     // because context_offset + L_TOKENS <= MAX_L (gen_attn_layer_seq checks it)
     // and MAX_L is a whole number of chunks, so the round-up lands ON the top.
     assert(rows <= (uint32_t)t.plane_rows());
-    assert(chunks < 1024);       // dim1 is 10 bits, 1024 wraps to 0
+    assert((size_t)chunks * L_CHUNK <= (size_t)attn_cache::replay_capacity());
     assert(width <= 1023 * 2);   // 10-bit dims, doubled for bf16
 
     // **One pass over the whole context per token; the repeat covers the
@@ -295,20 +294,105 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
     assert(t.L_TOKENS < 64 && "the queue's repeat count is 6 bits");
     assert(width * L_CHUNK <= 1023 * 2 * 1024 && "dim sizes are 10 bits");
 
-    // Every token gets the SAME `chunks`, because the repeat is the iteration
-    // dimension and that replays one descriptor -- a per-token length is not
-    // expressible here, and issuing eight separate BDs instead deadlocks the
-    // channel against the cores. So the surplus is the kernels' to absorb, and
-    // this is the assert iron/attn.py's attn_memtile refers to: both sides
-    // derive the count from the same number. A kernel that stopped at its own
-    // ceil(L[t] / L_CHUNK) would leave its unread chunks queued for the next
-    // token -- that was the bug fixed on 2026-09-17, invisible to prefill,
-    // which only ever dispatches at ctx % 16 in {0, 8}, and fatal to
-    // speculation, which resumes wherever acceptance left the cursor.
+    // Every token gets the SAME `chunks`, because the kernel derives one count
+    // from `L[0]` and masks past its own keys. A per-token length is not
+    // expressible in one descriptor, and eight BDs sized to each token's own
+    // L[t] deadlock the cores on the longer tokens -- the surplus is the
+    // kernels' to absorb, and this is the assert iron/attn.py's attn_memtile
+    // refers to: both sides derive the count from the same number. A kernel
+    // that stopped at its own ceil(L[t] / L_CHUNK) would leave its unread
+    // chunks queued for the next token -- that was the bug fixed on 2026-09-17,
+    // invisible to prefill, which only ever dispatches at ctx % 16 in {0, 8},
+    // and fatal to speculation, which resumes wherever acceptance left the
+    // cursor.
     const uint32_t kernel_chunks =
         ((uint32_t)(context_offset + t.L_TOKENS) + L_CHUNK - 1) / L_CHUNK;
     assert(chunks == kernel_chunks && "sent != consumed; see kernels/attn_qk.cc");
     (void)kernel_chunks;
+
+    // **One descriptor cannot walk more than 1023 chunks** (10-bit dim1,
+    // 1024 wraps to zero). Above that the pass is split at a chunk boundary,
+    // token-major: the kernel consumes one token's whole context before the
+    // next, so a range-major split (all tokens' range 0, then range 1) is not
+    // the order it walks. Each descriptor is still one token's contiguous
+    // range, and all of them carry the same chunk count.
+    //
+    // The split uses four BD pairs, then waits for both channels before
+    // reusing them for the next group or token. That wait is what keeps a
+    // still-pending BD from being overwritten; it costs one pipeline drain per
+    // token, not per chunk. BDs 8..13 are free on the attention shims (the
+    // append owns 3/4; the projection BDs are on the mvm shims).
+    uint32_t max_chunks_per_bd = (uint32_t)(attn_cache::CHUNKS_LIMIT - 1);
+    // Diagnostic only: force the split at a smaller context so a short prompt
+    // can exercise it without a 17k prefill. Never set in production.
+    if (const char* e = std::getenv("FLM_Q38_REPLAY_BD_CHUNKS")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v > 0 && v < (long)max_chunks_per_bd)
+            max_chunks_per_bd = (uint32_t)v;
+    }
+    if (chunks > max_chunks_per_bd) {
+        static const npu_bd_id k_bd[4] = {bd_0, bd_8, bd_10, bd_12};
+        static const npu_bd_id v_bd[4] = {bd_1, bd_9, bd_11, bd_13};
+        for (uint32_t tok = 0; tok < (uint32_t)t.L_TOKENS; tok++) {
+            for (uint32_t c0 = 0; c0 < chunks; c0 += 4 * max_chunks_per_bd) {
+                const uint32_t group_end =
+                    (chunks - c0 < 4 * max_chunks_per_bd)
+                        ? chunks
+                        : c0 + 4 * max_chunks_per_bd;
+                uint32_t r = 0;
+                for (uint32_t at = c0;
+                     at < group_end && r < 4;
+                     at += max_chunks_per_bd, r++) {
+                    const uint32_t n =
+                        (chunks - at < max_chunks_per_bd)
+                            ? chunks - at
+                            : max_chunks_per_bd;
+                    // One token per channel per group, on its LAST descriptor:
+                    // npu_dma_wait is a TCT wait, and a token from an earlier
+                    // descriptor would satisfy it before this group's transfer
+                    // finished. For the same reason the replay's ordinary
+                    // descriptors leave issue_token false -- nothing waits on
+                    // them.
+                    const bool last = (at + max_chunks_per_bd >= group_end);
+                    for (int c = 0; c < 2; c++) {
+                        const uint32_t head_off =
+                            (uint32_t)(c * t.kv_heads_per_column * t.DH);
+                        seq->npu_dma_memcpy_nd(
+                            sizeof(bf16),
+                            kv_cache_arg_id,
+                            MM2S,
+                            attn_col_tiles[c],
+                            k_bd[r],
+                            it_channel_0,
+                            {0, 0, 0, (uint32_t)t.k_at(0) + head_off +
+                                          at * k_chunk_stride},
+                            {1, n, (uint32_t)L_CHUNK, width},
+                            {0, k_chunk_stride, k_row_stride, 1},
+                            -1, 0, last, no_cache
+                        );
+                        seq->npu_dma_memcpy_nd(
+                            sizeof(bf16),
+                            kv_cache_arg_id,
+                            MM2S,
+                            attn_col_tiles[c],
+                            v_bd[r],
+                            it_channel_1,
+                            {0, 0, 0, (uint32_t)t.v_at(0) + head_off +
+                                          at * v_chunk_stride},
+                            {1, n, (uint32_t)L_CHUNK, width},
+                            {0, v_chunk_stride, v_row_stride, 1},
+                            -1, 0, last, no_cache
+                        );
+                    }
+                }
+                for (int c = 0; c < 2; c++) {
+                    seq->npu_dma_wait(attn_col_tiles[c], MM2S, it_channel_0);
+                    seq->npu_dma_wait(attn_col_tiles[c], MM2S, it_channel_1);
+                }
+            }
+        }
+        return;
+    }
 
     for (int c = 0; c < 2; c++) {
         const uint32_t head_off = (uint32_t)(c * t.kv_heads_per_column * t.DH);
@@ -417,23 +501,24 @@ void gen_attn_layer_seq(npu_sequence* seq, const attn_layout& t,
             std::to_string(context_offset) + " appends through " +
             std::to_string(context_offset + t.L_TOKENS) +
             ", outside a cache of MAX_L " + std::to_string(t.MAX_L));
-    // **The replay's own cap, which is smaller than the buffer's.** The chunk
-    // count is a 10-bit field, so a pass can walk at most 1023 chunks -- 1024
-    // wraps to zero and scores against the wrong history, silently. The cache
-    // may be taller (the prefill path holds far more), but the verify/MTP
-    // replay must never be emitted at 1024 chunks. The engine routes decode to
-    // the prefill core above the cap; this guard catches a caller that did not.
+    // **The replay's capacity, which is the cache's.** The chunk count is a
+    // 10-bit field per descriptor, so one BD walks at most 1023 chunks -- 1024
+    // wraps to zero and scores against the wrong history, silently. Longer
+    // passes are split, token-major, by _replay_kv_cache; what is left is the
+    // buffer itself, so this guard rejects only a pass that does not fit MAX_L.
+    // A caller above decode_window() is routed to the prefill core by the
+    // verifier; this catches one that emitted a replay anyway.
     const int reach_chunks =
         (context_offset + t.L_TOKENS + t.L_CHUNK - 1) / t.L_CHUNK;
-    if (reach_chunks >= attn_cache::CHUNKS_LIMIT)
+    if ((int64_t)reach_chunks * t.L_CHUNK >
+        (int64_t)attn_cache::replay_capacity())
         throw std::runtime_error(
             "gen_attn_layer_seq: a pass at context_offset " +
             std::to_string(context_offset) + " reaches " +
-            std::to_string(reach_chunks) + " chunks, past the " +
-            std::to_string(attn_cache::CHUNKS_LIMIT - 1) +
-            " its 10-bit replay dimension can walk. Contexts above " +
-            std::to_string(attn_cache::replay_context()) +
-            " must run through the prefill attention core.");
+            std::to_string(reach_chunks) + " chunks (" +
+            std::to_string((int64_t)reach_chunks * t.L_CHUNK) + " rows), past " +
+            std::to_string(attn_cache::replay_capacity()) +
+            " the replay can walk. Run it through the prefill attention core.");
     if (rtp.qk == 0 || rtp.kv == 0)
         throw std::runtime_error("gen_attn_layer_seq: RTP addresses are unset");
 

@@ -104,13 +104,12 @@ constexpr int PREFILL_BLOCKS_LIMIT = (1 << 10) - 1;
 /// above 8192, adds the PREFILL_CHUNK first and rounds up to a 4096-row page,
 /// clamped to max_context().
 
-/// **The longest context the verify replay can walk: 16368 tokens.**
+/// **The longest context ONE replay descriptor can walk: 16368 tokens.**
 ///
 /// Its chunk dimension is the same 10-bit field: 1023 chunks of L_CHUNK rows,
-/// not 1024 (which wraps to zero). A pass at `context_offset` replays
-/// `round_up(context_offset + L_TOKENS, L_CHUNK)` rows, so the largest legal
-/// `context_offset + L_TOKENS` is 16368. Above it the engine switches to the
-/// prefill attention core -- see qwen3_8mtp_npu.cpp's forward().
+/// not 1024 (which wraps to zero). A longer pass is split into token-major
+/// descriptors by _replay_kv_cache, so this is a per-descriptor bound, not the
+/// replay's cap -- see replay_capacity().
 constexpr int replay_context() { return (CHUNKS_LIMIT - 1) * L_CHUNK; }
 
 /// **The largest `MAX_L` build() accepts: 130944.**
@@ -124,11 +123,31 @@ constexpr int replay_context() { return (CHUNKS_LIMIT - 1) * L_CHUNK; }
 /// BD whose only stride is one row. See _receive_kv_cache.
 ///
 /// What is left is the prefill kv broadcast: a block is PREFILL_CHUNK rows, so
-/// the buffer can hold PREFILL_BLOCKS_LIMIT x PREFILL_CHUNK = 130944 rows. The
-/// verify replay's smaller bound is replay_context(), enforced at runtime by
-/// gen_attn_layer_seq rather than here: a layout may describe a bigger cache
-/// than one path can walk, as long as that path is never used above its cap.
+/// the buffer can hold PREFILL_BLOCKS_LIMIT x PREFILL_CHUNK = 130944 rows. Both
+/// attention paths share it: the prefill core walks it directly, and the verify
+/// replay reaches it through replay_capacity()'s token-major descriptor split.
 constexpr int max_context() { return PREFILL_BLOCKS_LIMIT * PREFILL_CHUNK; }
+
+/// **The longest context the verify replay can walk: the whole cache.**
+///
+/// The 10-bit chunk field limits one descriptor to replay_context() rows;
+/// _replay_kv_cache splits a longer pass into token-major descriptors of at
+/// most 1023 chunks each. The split is host-side and does not change what the
+/// kernels consume: they still derive one chunk count from `L[0]` and mask
+/// past each token's own keys, so the stream is the same bytes in the same
+/// order, only described by more BDs.
+constexpr int replay_capacity() { return max_context(); }
+
+/// **Where the decode replay stops being the faster path: 32768 tokens.**
+///
+/// Measured on the real engine (`DECODE_PROFILE=1`, 16 full-attention layers,
+/// 8-row verify): 264 ms at 4.2k, 355 ms at 8.4k, 508 ms at 15.5k -- linear at
+/// ~0.022 ms/token plus ~173 ms fixed. The prefill hybrid's 16 layers cost
+/// ~1.04 s at 17k, and the 100k warm cycle puts them at ~1.0-1.2 s. Decode at
+/// 100k extrapolates to ~2.3 s, so the crossover is below it. 32768 keeps a
+/// margin below where the two lines meet (~40k); above it the hybrid verifier
+/// substitutes the prefill core (verify_cpu::run).
+constexpr int decode_window() { return 32768; }
 
 } // namespace attn_cache
 

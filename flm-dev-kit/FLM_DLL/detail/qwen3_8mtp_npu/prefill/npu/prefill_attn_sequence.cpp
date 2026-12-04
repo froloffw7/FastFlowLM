@@ -19,7 +19,7 @@ using namespace prefill_attn_tiles;
 
 template <class Layout>
 void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
-                          int L_begin, int L_wanted,
+                          int L_begin, int L_wanted, int L_valid,
                           const prefill_attn_rtp_addresses& rtp) {
     const int DH       = t.DH;                    // 256
     const int Heads    = t.DQ / t.DH;             // 24 q heads
@@ -44,6 +44,10 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
             "gen_prefill_attn_seq: L_wanted " + std::to_string(L_wanted) +
             " is not a positive multiple of " + std::to_string(Q_CHUNK) +
             " -- the caller pads the window, the kernel cannot");
+    if (L_valid <= 0 || L_valid > L_wanted)
+        throw std::runtime_error(
+            "gen_prefill_attn_seq: L_valid " + std::to_string(L_valid) +
+            " is outside 1..L_wanted (" + std::to_string(L_wanted) + ")");
     if (L_begin < 0)
         throw std::runtime_error("gen_prefill_attn_seq: L_begin is negative");
     if (Heads % num_cu || KV_Heads % 2 || gqa_group % 2 ||
@@ -81,6 +85,7 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
             seq->rtp_write(tile, rtp.l_begin,     (uint32_t)L_begin);
             seq->rtp_write(tile, rtp.l_chunks,    (uint32_t)Q_chunks);
             seq->rtp_write(tile, rtp.window_size, (uint32_t)using_window_size);
+            seq->rtp_write(tile, rtp.l_valid,     (uint32_t)L_valid);
         }
     }
 
@@ -240,10 +245,10 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
 // and that is the moment to check that it agrees with `attn_layout` on
 // every field the generator reads.
 template void gen_prefill_attn_seq<attn_layout>(npu_sequence*, const attn_layout&,
-                                                int, int,
+                                                int, int, int,
                                                 const prefill_attn_rtp_addresses&);
 template void gen_prefill_attn_seq<mtp_layout>(npu_sequence*, const mtp_layout&,
-                                               int, int,
+                                               int, int, int,
                                                const prefill_attn_rtp_addresses&);
 
 } // namespace q38npu

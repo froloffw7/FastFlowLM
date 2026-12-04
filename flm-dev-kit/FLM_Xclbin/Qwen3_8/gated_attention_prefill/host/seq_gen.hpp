@@ -53,7 +53,8 @@ void gen_seq_1_4(
     bool is_sliding_window = false,
     const int l_begin_mha_address = 61568,
     const int l_end_mha_address   = 11904,
-    const int window_size_address = 61600
+    const int window_size_address = 61600,
+    const int l_valid_mha_address = 11936
 ){
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     // the two kv broadcast sources, indexed by column group (0 -> cols 0..3)
@@ -84,6 +85,9 @@ void gen_seq_1_4(
             seq->rtp_write(tile, l_begin_mha_address, L_begin);
             seq->rtp_write(tile, l_end_mha_address, Q_chunks);
             seq->rtp_write(tile, window_size_address, using_window_size);
+            // The host test passes a whole window, so every row is real. The
+            // engine's short verify batch is what passes a smaller value.
+            seq->rtp_write(tile, l_valid_mha_address, L_wanted);
         }
     }
 

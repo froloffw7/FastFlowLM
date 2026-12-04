@@ -93,9 +93,10 @@ constexpr int TOKENS_PER_CT = Q_CHUNK / 8;           // 16
 ///
 /// **These are per-build.** They come out of the bitstream's
 /// `build/bitstream/from_iron/attn.mlir.prj/input_with_addresses.mlir` as
-/// `L_begin_attn_core_2_0`, `L_chunks_attn_core_2_0` and
-/// `window_size_attn_core_2_0`. A stale value does not fault -- it writes into
-/// some other buffer and the dispatch hangs in `qds_device::wait()`.
+/// `L_begin_attn_core_2_0`, `L_chunks_attn_core_2_0`,
+/// `window_size_attn_core_2_0` and `L_valid_attn_core_2_0`. A stale value does
+/// not fault -- it writes into some other buffer and the dispatch hangs in
+/// `qds_device::wait()`.
 ///
 /// Whenever the xclbin is rebuilt, diff them against these. The N4 driver
 /// prints them for exactly that reason.
@@ -104,6 +105,8 @@ struct prefill_attn_rtp_addresses {
     uint32_t l_chunks    = 11904;   ///< how many 128-token rounds to walk
     uint32_t window_size = 61600;   ///< sliding window; the full-attention
                                     ///< layers pass the plane pitch, i.e. off
+    uint32_t l_valid     = 11936;   ///< real query rows in the window; the
+                                    ///< kernel skips its padded 8-row mmuls
 };
 
 // ==========================================================================
@@ -132,10 +135,13 @@ struct prefill_attn_rtp_addresses {
 /// \param L_begin   absolute position of q row 0. Unconstrained: attn.cc masks
 ///                  on absolute position, so a ragged cursor is legal.
 /// \param L_wanted  query rows, a multiple of Q_CHUNK. The caller pads.
+/// \param L_valid   real query rows, 1..L_wanted. The kernel skips the padded
+///                  rows above it; a short verify batch passes 8 and pays for
+///                  one 8-row mmul block instead of the padded 128-row tile.
 /// \param rtp       the per-build core RTP addresses
 template <class Layout>
 void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
-                          int L_begin, int L_wanted,
+                          int L_begin, int L_wanted, int L_valid,
                           const prefill_attn_rtp_addresses& rtp);
 
 } // namespace q38npu

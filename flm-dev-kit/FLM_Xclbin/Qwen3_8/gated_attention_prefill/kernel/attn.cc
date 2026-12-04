@@ -25,6 +25,7 @@ extern "C" {
         int * L_begin_buffer,
         int * L_chunks_buffer,
         int * window_size_buffer,
+        int * L_valid_buffer,
         const int row, 
         const int col
     ){
@@ -76,6 +77,16 @@ extern "C" {
             // determine lq
             pointer_block_q = L_begin_buffer[0] + i * 128;
             pointer_block_inner_q = pointer_block_q + col * 16 + row * 32;
+            // **How many of this CT's 16 query rows are real.** The host pads
+            // the window to 128 rows; on a short verify batch (L=8) only the
+            // first CT has any, and it has 8 of its 16. Everything above
+            // `valid_rows` is padding whose output the host drops, so its two
+            // 8-row mmuls are skipped. The KV broadcast still has to be
+            // consumed: the locks below are what paces the memtile, and a CT
+            // that skipped them would hang the round.
+            const int q_row_base = i * 128 + col * 16 + row * 32;
+            int valid_rows = L_valid_buffer[0] - q_row_base;
+            valid_rows = valid_rows < 0 ? 0 : (valid_rows > lq ? lq : valid_rows);
             // determine lk
             int window_size = window_size_buffer[0];
             pointer_block_k = pointer_block_q - window_size;
@@ -95,7 +106,19 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
-                    _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
+                    if (valid_rows > 8) {
+                        _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
+                    } else if (valid_rows > 0) {
+                        _attn_qk8<bf16, bf16, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
+                        // The second 8-row block is padding; zero its scores
+                        // so the 16-lane softmax stays finite. Its y/o are
+                        // written and dropped by the host.
+                        for (int z = 8; z < lq; z++)
+                            zero_vectorized<bf16, lk>(s + j * lq * lk + z * lk);
+                    } else {
+                        for (int z = 0; z < lq; z++)
+                            zero_vectorized<bf16, lk>(s + j * lq * lk + z * lk);
+                    }
                     _lock_release(in_prod_lock);
                     apply_mask_and_get_max(s + j * lq * lk, m, pointer_block_inner_k, pointer_block_inner_q, pointer_block_inner_k_current);
                 }
@@ -113,7 +136,10 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
-                    _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
+                    if (valid_rows > 8)
+                        _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
+                    else if (valid_rows > 0)
+                        _attn_fv8<bf16, float, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
                     _lock_release(in_prod_lock);
                 }
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);

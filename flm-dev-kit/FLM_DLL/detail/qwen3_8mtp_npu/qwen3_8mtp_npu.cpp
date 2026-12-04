@@ -781,15 +781,15 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
         const bool verify_safe =
             verify_mod != nullptr &&
             current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
-                (int)q38npu::attn_cache::replay_context();
+                (int)q38npu::attn_cache::replay_capacity();
         if (!verify_safe)
             throw std::runtime_error(
                 "prefill: " + std::to_string(L_in) + " tokens at context " +
                 std::to_string(current_context_length) + " leave no room for a " +
                 std::to_string(C) + "-row prefill window in MAX_L " +
                 std::to_string(MAX_L) + ", and the context is past the verify "
-                "path's " + std::to_string(q38npu::attn_cache::replay_context()) +
-                "-token replay window");
+                "path's " + std::to_string(q38npu::attn_cache::replay_capacity()) +
+                "-token replay capacity");
         if (payload)
             throw std::runtime_error("prefill: a prompt with images has to end at least " +
                                      std::to_string(C) + " tokens below the context limit");
@@ -1412,15 +1412,16 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
         return {};
     };
     if (max_draft <= 0) return decline(0);
-    // Both learned drafters verify through the 16-row replay, which cannot walk
-    // a context past replay_context(). Below that line they run as before; above
-    // it the host lookup drafter takes over. The verifier itself can cross the
-    // line when it can substitute the prefill attention core (long_context_attn),
-    // in which case the same lookup batch is verified by the hybrid module
-    // rather than by the full prefill core.
+    // Both learned drafters are verified through the 16-row replay. That replay
+    // now splits above one descriptor's 10-bit window, so the cells themselves
+    // are not capped at replay_context(); the verifier switches to the prefill
+    // core above decode_window() instead (long_context_attn). The lookup
+    // drafter is still armed when MAX_L exceeds the old single-descriptor
+    // window: it costs nothing to try and is what carries a long buffer when a
+    // learned drafter is absent.
     const bool verify_can_run =
         current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
-            (int)q38npu::attn_cache::replay_context() ||
+            (int)q38npu::attn_cache::replay_capacity() ||
         (verify_mod && verify_mod->long_context_attn());
     const bool lookup_armed =
         (int)MAX_L > (int)q38npu::attn_cache::replay_context();
@@ -1657,16 +1658,17 @@ buffer<bf16> qwen3_8mtp_npu::Impl::forward(int ids) {
         const char* e = std::getenv("FLM_Q38_DECODE_VIA_PREFILL");
         return e && e[0] && std::strcmp(e, "0") != 0;
     }();
-    // **The verify replay stops at 16384 rows**, unless the verifier can
-    // substitute the prefill attention core for its 16 full-attention layers
-    // (long_context_attn). The delta-net layers are context-free, so that
-    // hybrid keeps the fast 48-layer path and pays the prefill core only for
-    // the 16 attention layers -- far cheaper than the whole-stack prefill path.
+    // **The verify replay splits above 16368 rows**, and the verifier can
+    // substitute the prefill attention core above decode_window() for its 16
+    // full-attention layers (long_context_attn). The delta-net layers are
+    // context-free, so that hybrid keeps the fast 48-layer path and pays the
+    // prefill core only for the 16 attention layers -- far cheaper than the
+    // whole-stack prefill path.
     const bool verify_fits =
         verify_mod != nullptr &&
         (verify_mod->long_context_attn() ||
          current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
-             (int)q38npu::attn_cache::replay_context());
+             (int)q38npu::attn_cache::replay_capacity());
     if (via_prefill || !verify_fits) return this->_prefill_with_mm(one, nullptr);
     return _verify_window(one);
 }
@@ -1684,19 +1686,18 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
     if (current_context_length + q38npu::npu_lm_head_8::ROWS > (int)MAX_L)
         throw std::runtime_error("a verify pass at " + std::to_string(current_context_length) +
                                  " would exceed MAX_L (" + std::to_string(MAX_L) + ")");
-    // ...and it must stay inside the replay's own 10-bit chunk window, which is
-    // smaller than a long-context buffer. A verifier that substitutes the
-    // prefill attention core crosses that line; the others must use the
-    // whole-stack prefill path instead.
+    // ...and it must stay inside the replay's capacity. A verifier that
+    // substitutes the prefill attention core can also cross decode_window();
+    // the others must use the whole-stack prefill path above the capacity.
     const bool long_ctx = verify_mod && verify_mod->long_context_attn();
     if (!long_ctx &&
         current_context_length + q38npu::npu_lm_head_8::ROWS >
-            (int)q38npu::attn_cache::replay_context())
+            (int)q38npu::attn_cache::replay_capacity())
         throw std::runtime_error(
             "a verify pass at " + std::to_string(current_context_length) +
             " is past the " +
-            std::to_string(q38npu::attn_cache::replay_context()) +
-            "-token replay window -- use the prefill path");
+            std::to_string(q38npu::attn_cache::replay_capacity()) +
+            "-token replay capacity -- use the prefill path");
     // The hybrid attention pads its window to a whole PREFILL_CHUNK, so the
     // same headroom the prefill path needs applies here.
     if (long_ctx &&

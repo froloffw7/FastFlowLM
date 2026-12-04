@@ -298,6 +298,106 @@ void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK) {
     }
 }
 
+/// q . k^T for ONE 8-row block: the first half of `_attn_qk`'s 16-row tile.
+/// Used when the CT's real rows are at most 8 (a short verify batch); the
+/// second 8-row block's scores are zeroed by the caller, and its output is
+/// dropped, so it must not be computed.
+template <typename T_in, typename T_out, unsigned colA, unsigned colB,
+          unsigned r, unsigned s, unsigned t>
+void _attn_qk8(T_out *__restrict pS, T_in *__restrict pQ,
+               T_in *__restrict pK) {
+    using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
+
+    for (unsigned j = 0; j < colB; j += 2) {
+        T_out *__restrict pS1 = pS + (0 * colB + 0) * MMUL::size_C;
+        const T_in *__restrict pQ1 = pQ;
+        const T_in *__restrict pK1 = pK + (0 * colB + j) * MMUL::size_B;
+        const T_in *__restrict pK2 = pK + (0 * colB + (j + 1)) * MMUL::size_B;
+
+        aie::vector<T_in, MMUL::size_A> Q0 = aie::load_v<MMUL::size_A>(pQ1);
+        pQ1 += MMUL::size_A;
+        aie::vector<T_in, MMUL::size_B> K00 = aie::load_v<MMUL::size_B>(pK1);
+        aie::vector<T_in, MMUL::size_B> K0 = aie::transpose(K00, 8, 8);
+        pK1 += MMUL::size_B * colB;
+        aie::vector<T_in, MMUL::size_B> K01 = aie::load_v<MMUL::size_B>(pK2);
+        aie::vector<T_in, MMUL::size_B> K1 = aie::transpose(K01, 8, 8);
+        pK2 += MMUL::size_B * colB;
+
+        aie::vector<T_out, MMUL::size_C> acc_C00 = aie::zeros<T_out, MMUL::size_C>();
+        aie::vector<T_out, MMUL::size_C> acc_C01 = aie::zeros<T_out, MMUL::size_C>();
+        MMUL C00(acc_C00);
+        MMUL C01(acc_C01);
+        C00.mac(Q0, K0);
+        C01.mac(Q0, K1);
+
+        for (unsigned i = 1; i < colA; ++i) {
+            Q0 = aie::load_v<MMUL::size_A>(pQ1);
+            pQ1 += MMUL::size_A;
+            K00 = aie::load_v<MMUL::size_B>(pK1);
+            K0 = aie::transpose(K00, 8, 8);
+            pK1 += MMUL::size_B * colB;
+            K01 = aie::load_v<MMUL::size_B>(pK2);
+            K1 = aie::transpose(K01, 8, 8);
+            pK2 += MMUL::size_B * colB;
+            C00.mac(Q0, K0);
+            C01.mac(Q0, K1);
+        }
+
+        auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(),
+                                         C01.template to_vector<T_out>(), 8);
+        auto mout2 = aie::mul(mout0.first, (T_out)scale).template to_vector<T_out>(0);
+        auto mout3 = aie::mul(mout0.second, (T_out)scale).template to_vector<T_out>(0);
+        aie::store_v(pS1, mout2);
+        pS1 += MMUL::size_C;
+        aie::store_v(pS1, mout3);
+        pS1 += MMUL::size_C;
+    }
+}
+
+/// s . v for ONE 8-row block: the first half of `_attn_fv`.
+template <typename T_in, typename T_out, unsigned colA, unsigned colB,
+          unsigned r, unsigned s, unsigned t>
+void _attn_fv8(T_out *__restrict pY, T_in *__restrict pS,
+               T_in *__restrict pV) {
+    using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
+
+    aie::vector<T_in, 64> S0 = aie::load_v<64>(pS);
+    aie::vector<T_in, 64> S1 = aie::load_v<64>(pS + 64);
+
+    T_out *__restrict pY1 = pY;
+    for (unsigned j = 0; j < colB; j += 2) {
+        T_in *__restrict pV1 = pV + j * MMUL::size_B * colA;
+        T_in *__restrict pV2 = pV + (j + 1) * MMUL::size_B * colA;
+
+        aie::vector<T_in, MMUL::size_B> V0 = aie::load_v<MMUL::size_B>(pV1);
+        pV1 += MMUL::size_B;
+        aie::vector<T_in, MMUL::size_B> V1 = aie::load_v<MMUL::size_B>(pV2);
+        pV2 += MMUL::size_B;
+
+        aie::vector<T_out, MMUL::size_C> acc_Y00 = aie::load_v<MMUL::size_C>(pY1);
+        aie::vector<T_out, MMUL::size_C> acc_Y01 = aie::load_v<MMUL::size_C>(pY1 + MMUL::size_C);
+
+        MMUL Y00(acc_Y00);
+        MMUL Y01(acc_Y01);
+
+        Y00.mac(S0, V0);
+        Y01.mac(S0, V1);
+
+        V0 = aie::load_v<MMUL::size_B>(pV1);
+        pV1 += MMUL::size_B;
+        V1 = aie::load_v<MMUL::size_B>(pV2);
+        pV2 += MMUL::size_B;
+
+        Y00.mac(S1, V0);
+        Y01.mac(S1, V1);
+
+        aie::store_v(pY1, Y00.template to_vector<T_out>());
+        pY1 += MMUL::size_C;
+        aie::store_v(pY1, Y01.template to_vector<T_out>());
+        pY1 += MMUL::size_C;
+    }
+}
+
 void scale_div_aie(bf16* o, bf16 *l, float *y) {
     constexpr int vec_factor = 64;
 

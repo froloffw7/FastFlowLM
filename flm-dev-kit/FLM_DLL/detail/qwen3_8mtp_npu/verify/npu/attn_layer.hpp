@@ -79,12 +79,12 @@ struct attn_engine {
         max_len = (max_len + chunk - 1) / chunk * chunk;
         if (max_len <= t.MAX_L) return;
         t = attn_layout::build(max_len, t.L_TOKENS);
-        // The verify sequence is only legal while its replay fits the 10-bit
-        // chunk window. A grow that happens above that line (a conversation
-        // already longer than replay_context() being extended) must not emit
-        // one; set_ctx() will regenerate it if the verify path is ever entered
-        // again from a legal cursor.
-        if (ctx + t.L_TOKENS <= attn_cache::replay_context())
+        // The verify sequence is legal while the pass fits the cache. A single
+        // descriptor walks at most replay_context() rows, so _replay_kv_cache
+        // splits anything longer; above replay_capacity() there is no legal
+        // sequence at all. set_ctx() will regenerate it if the verify path is
+        // ever entered again from a legal cursor.
+        if (ctx + t.L_TOKENS <= attn_cache::replay_capacity())
             gen_attn_layer_seq(app.seq(), t, ctx, rtp);
     }
 };
