@@ -663,6 +663,12 @@
         "xclbins-Qwen3_8_gate_delta_net_verify"
       ]
     },
+    "Qwen3_8/gated_attention_prefill_lq8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_8_gated_attention_prefill_lq8"
+      ]
+    },
     "Qwen3_8/gated_attention_prefill": {
       "model_types": [],
       "artifacts": [

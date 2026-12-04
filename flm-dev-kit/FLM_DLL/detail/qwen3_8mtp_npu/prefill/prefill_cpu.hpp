@@ -18,6 +18,7 @@
 
 #include "utils/utils.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -74,10 +75,11 @@ struct prefill_attn_block {
 
     void forward(int idx, const float* x, int L, float* y) {
         PREFILL8_PROF_INIT();
-        q38npu::prefill_attn_op*  op   = stack->prefill_attn();
-        q38npu::prefill_proj*     proj = stack->prefill_proj();
-        q38npu::npu_attn_layer*   dev  = stack->npu_attn(idx);
-        cpu_ref::attention_layer* half = stack->attn_half(idx);
+        q38npu::prefill_attn_op*  op    = stack->prefill_attn();
+        q38npu::prefill_attn_op_lq8* op8 = stack->prefill8();
+        q38npu::prefill_proj*     proj  = stack->prefill_proj();
+        q38npu::npu_attn_layer*   dev   = stack->npu_attn(idx);
+        cpu_ref::attention_layer* half  = stack->attn_half(idx);
 
         const size_t D  = (size_t)cpu_ref::q38::MODEL_DIM;
         const size_t DQ = (size_t)cpu_ref::q38::DQ;
@@ -105,7 +107,14 @@ struct prefill_attn_block {
         PREFILL8_PROF_TICK("attn:append_rows");
 
         attn_.resize((size_t)L * DQ);          // run() writes every row
-        op->run(qh_.data(), L, base, dev->cache(), attn_.data());
+        static const bool lq8_on = [] {
+            const char* e = std::getenv("FLM_Q38_LQ8");
+            return e && e[0] && e[0] != '0';
+        }();
+        if (lq8_on && op8 != nullptr && L <= 8)
+            op8->run(qh_.data(), L, base, dev->cache(), attn_.data());
+        else
+            op->run(qh_.data(), L, base, dev->cache(), attn_.data());
 
         // ---- the gate, o_proj and the attention residual ---------------------
         half->apply_gate(qg_.data(), attn_.data(), L);

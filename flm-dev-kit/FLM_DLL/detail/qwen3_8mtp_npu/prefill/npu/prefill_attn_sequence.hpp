@@ -83,6 +83,9 @@ constexpr int kv_arg_id = 2;   ///< | k plane | v plane |, attn_layout's
 /// Query rows per round, `lc * 8` upstream: 8 CTs of 16 tokens each. Baked
 /// into the bitstream and into attn.cc's `pointer_block_q = L_begin + i*128`.
 constexpr int Q_CHUNK = attn_cache::PREFILL_CHUNK;   // 128
+/// Keys per KV broadcast block. Independent of the query chunk: the lq=8
+/// variant cuts the query tile to 64 rows but keeps the 128-key block.
+constexpr int KV_CHUNK = attn_cache::PREFILL_CHUNK;  // 128
 /// Tokens per CT, `lc` upstream.
 constexpr int TOKENS_PER_CT = Q_CHUNK / 8;           // 16
 
@@ -134,12 +137,14 @@ struct prefill_attn_rtp_addresses {
 ///                  it.
 /// \param L_begin   absolute position of q row 0. Unconstrained: attn.cc masks
 ///                  on absolute position, so a ragged cursor is legal.
-/// \param L_wanted  query rows, a multiple of Q_CHUNK. The caller pads.
+/// \param L_wanted  query rows, a multiple of QChunk. The caller pads.
 /// \param L_valid   real query rows, 1..L_wanted. The kernel skips the padded
 ///                  rows above it; a short verify batch passes 8 and pays for
 ///                  one 8-row mmul block instead of the padded 128-row tile.
 /// \param rtp       the per-build core RTP addresses
-template <class Layout>
+/// \tparam QChunk   query rows per round: 128 for lq=16, 64 for lq=8. The KV
+///                  block stays KV_CHUNK either way.
+template <class Layout, int QChunk = prefill_attn_tiles::Q_CHUNK>
 void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
                           int L_begin, int L_wanted, int L_valid,
                           const prefill_attn_rtp_addresses& rtp);

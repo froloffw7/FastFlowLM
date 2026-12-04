@@ -42,7 +42,7 @@ namespace q38npu {
 /// base stack's `attn_layout` and the draft head's `mtp_layout` describe the
 /// same cache geometry, so one bitstream serves both. The two aliases below are
 /// the only instantiations; see the note on the sequence generator.
-template <class Layout>
+template <class Layout, int QChunk = prefill_attn_tiles::Q_CHUNK>
 class prefill_attn_op_t {
 public:
     /// \param a  an app over attn.xclbin
@@ -61,7 +61,7 @@ public:
     /// window costs a longer sequence and nothing else. `qwen3_5vl_prefill.hpp`
     /// drives its attention the same way -- one dispatch for the whole padded
     /// prompt, per layer.
-    static constexpr int CHUNK = prefill_attn_tiles::Q_CHUNK;   // 128
+    static constexpr int CHUNK = QChunk;   // 128 (lq=16), 64 (lq=8)
 
     const Layout& layout() const { return t_; }
     const prefill_attn_rtp_addresses& rtp() const { return rtp_; }
@@ -152,7 +152,8 @@ public:
 
         if (!have_seq_ || L_begin != seq_begin_ || L_pad != seq_rows_ ||
             L != seq_valid_) {
-            gen_prefill_attn_seq(app_.seq(), t_, L_begin, L_pad, L, rtp_);
+            gen_prefill_attn_seq<Layout, QChunk>(app_.seq(), t_, L_begin,
+                                                 L_pad, L, rtp_);
             seq_begin_ = L_begin;
             seq_rows_  = L_pad;
             seq_valid_ = L;
@@ -210,6 +211,8 @@ private:
 
 /// Module 1: the 16 base full-attention layers, over `npu_attn_layer`'s caches.
 using prefill_attn_op = prefill_attn_op_t<attn_layout>;
+/// The lq=8 core: 64-query rounds over 8-row CTs, same 128-key broadcast.
+using prefill_attn_op_lq8 = prefill_attn_op_t<attn_layout, 64>;
 /// Module 2: the MTP draft head's step 0, over `npu_mtp_layer`'s single cache.
 using mtp_prefill_attn_op = prefill_attn_op_t<mtp_layout>;
 

@@ -17,10 +17,11 @@ namespace q38npu {
 
 using namespace prefill_attn_tiles;
 
-template <class Layout>
+template <class Layout, int QChunk>
 void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
                           int L_begin, int L_wanted, int L_valid,
                           const prefill_attn_rtp_addresses& rtp) {
+    constexpr int TOKENS_PER_CT = QChunk / 8;
     const int DH       = t.DH;                    // 256
     const int Heads    = t.DQ / t.DH;             // 24 q heads
     const int KV_Heads = t.num_kv_heads;          // 4
@@ -39,10 +40,10 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
     const size_t kv_row  = (size_t)DH * KV_Heads;         // DK == DV
     const size_t v_plane = t.plane_rows() * kv_row;       // v_at(0)
 
-    if (L_wanted <= 0 || L_wanted % Q_CHUNK != 0)
+    if (L_wanted <= 0 || L_wanted % QChunk != 0)
         throw std::runtime_error(
             "gen_prefill_attn_seq: L_wanted " + std::to_string(L_wanted) +
-            " is not a positive multiple of " + std::to_string(Q_CHUNK) +
+            " is not a positive multiple of " + std::to_string(QChunk) +
             " -- the caller pads the window, the kernel cannot");
     if (L_valid <= 0 || L_valid > L_wanted)
         throw std::runtime_error(
@@ -65,8 +66,8 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
     // pass replays from the start of the cache.
     const int using_window_size = (int)t.plane_rows();
 
-    const int Q_chunks        = L_wanted / Q_CHUNK;
-    const int data_per_round  = Q_CHUNK;
+    const int Q_chunks        = L_wanted / QChunk;
+    const int data_per_round  = QChunk;
     const int passes          = Heads / num_cu;       // 6
     const int passes_per_pair = gqa_group / 2;        // 3
 
@@ -100,19 +101,19 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
             // One whole block past the query chunk, then rounded up: the CTs
             // of a round cover tokens [Lq, Lq+128), so the deepest key any of
             // them needs is Lq+127, and the broadcast is in 128-row blocks.
-            const int kv_end    = (Lq_current + 2 * data_per_round - 1)
-                                / data_per_round * data_per_round;
+            const int kv_end    = (Lq_current + QChunk + KV_CHUNK - 1)
+                                / KV_CHUNK * KV_CHUNK;
             const int kv_length = kv_end - kv_begin;
             // **The 10-bit block count, and 1023 is the real cap.** The BD size
             // field is written directly, so 1024 wraps to zero and the kernels
             // would stream the wrong history -- silently, because a DDR read
             // past a block does not fault. max_context() stops the buffer one
             // block short; this is the backstop for a layout that did not.
-            if (kv_length / Q_CHUNK > attn_cache::PREFILL_BLOCKS_LIMIT)
+            if (kv_length / KV_CHUNK > attn_cache::PREFILL_BLOCKS_LIMIT)
                 throw std::runtime_error(
                     "gen_prefill_attn_seq: a round at " +
                     std::to_string(Lq_current) + " broadcasts " +
-                    std::to_string(kv_length / Q_CHUNK) + " kv blocks, past the " +
+                    std::to_string(kv_length / KV_CHUNK) + " kv blocks, past the " +
                     std::to_string(attn_cache::PREFILL_BLOCKS_LIMIT) +
                     " a 10-bit BD size field can carry");
 
@@ -200,9 +201,9 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
                     MM2S, kv_tiles[grp],
                     (npu_bd_id)(bd_offset + 3), it_channel_0,
                     {0, 0, 0, (uint32_t)k_offset},
-                    {1, (uint32_t)(kv_length / Q_CHUNK), (uint32_t)Q_CHUNK,
+                    {1, (uint32_t)(kv_length / KV_CHUNK), (uint32_t)KV_CHUNK,
                      (uint32_t)DH},
-                    {0, (uint32_t)(Q_CHUNK * kv_row), (uint32_t)kv_row, 1},
+                    {0, (uint32_t)(KV_CHUNK * kv_row), (uint32_t)kv_row, 1},
                     -1, 0, false);
                 // The whole k plane in, not half the cache: that form assumed
                 // DK == DV, which is true for this model and is not a property
@@ -213,9 +214,9 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
                     MM2S, kv_tiles[grp],
                     (npu_bd_id)(bd_offset + 4), it_channel_1,
                     {0, 0, 0, (uint32_t)v_offset},
-                    {1, (uint32_t)(kv_length / Q_CHUNK), (uint32_t)Q_CHUNK,
+                    {1, (uint32_t)(kv_length / KV_CHUNK), (uint32_t)KV_CHUNK,
                      (uint32_t)DH},
-                    {0, (uint32_t)(Q_CHUNK * kv_row), (uint32_t)kv_row, 1},
+                    {0, (uint32_t)(KV_CHUNK * kv_row), (uint32_t)kv_row, 1},
                     -1, 0, false);
             } // grp
 
@@ -244,11 +245,14 @@ void gen_prefill_attn_seq(npu_sequence* seq, const Layout& t,
 // instantiate by accident -- a third layout has to be added here deliberately,
 // and that is the moment to check that it agrees with `attn_layout` on
 // every field the generator reads.
-template void gen_prefill_attn_seq<attn_layout>(npu_sequence*, const attn_layout&,
-                                                int, int, int,
-                                                const prefill_attn_rtp_addresses&);
-template void gen_prefill_attn_seq<mtp_layout>(npu_sequence*, const mtp_layout&,
-                                               int, int, int,
-                                               const prefill_attn_rtp_addresses&);
+template void gen_prefill_attn_seq<attn_layout, prefill_attn_tiles::Q_CHUNK>(
+    npu_sequence*, const attn_layout&, int, int, int,
+    const prefill_attn_rtp_addresses&);
+template void gen_prefill_attn_seq<mtp_layout, prefill_attn_tiles::Q_CHUNK>(
+    npu_sequence*, const mtp_layout&, int, int, int,
+    const prefill_attn_rtp_addresses&);
+template void gen_prefill_attn_seq<attn_layout, 64>(
+    npu_sequence*, const attn_layout&, int, int, int,
+    const prefill_attn_rtp_addresses&);
 
 } // namespace q38npu

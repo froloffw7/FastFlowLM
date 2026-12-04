@@ -208,3 +208,28 @@ build is `3f7da823`.
 - Engine source: `flm-dev-kit/FLM_DLL/detail/qwen3_8mtp_npu`.
 - Protocol: `CROFT_EDIT_PROTOCOL.md` (v1).
 - Host `/opt/fastflowlm` is read-only in this sandbox; install on the host.
+
+## lq=8 prefill core (2026-12-04, session 3)
+
+`Qwen3_8/gated_attention_prefill_lq8` is a second prefill bitstream: 64-query
+rounds (`QChunk=64`), 8-row CTs (`lq=8`), same 128-key broadcast (`KV_CHUNK`).
+The host template is `gen_prefill_attn_seq<Layout,QChunk>` /
+`prefill_attn_op_t<Layout,QChunk>`; `prefill_attn_block` uses it for `L <= 8`
+under `FLM_Q38_LQ8`, prompts keep lq=16.
+
+100k warm: **2.19 → 2.53 t/s (+15.8%)**; core `attn:gate` 84.1 → 63.2 ms/layer
+(−24.7%), pass 2679 → 2339 ms. The warm 88-token answer is **byte-identical**
+to the lq16 run (235/235 chars). Cold 100k: 1345 s prefill, 1.414 t/s
+(lq16 1.234). RSS 26.4 GiB, available 20.5 GiB.
+
+The standalone M=8 projection path was **closed and reverted**: `proj_x_replay_mt`
+is one closed per-layer phase cycle, so a three-dispatch host split hangs;
+all-dedicated phases are 528 KiB > MT[2]'s 512. The fused M=8 + prefill-core
+idea was also dropped: the prefill and verify use the eight MTs for
+incompatible roles (per-column q/KV/o vs per-function proj/x-replay/qkv),
+so it is a new array floorplan, not a merge. `proj8_*` is deleted.
+
+Next lever: **KV-parallel prefill core** — split the 100k keys across the
+columns and combine partial softmax (max/sum/y), instead of one CT walking the
+whole context. Core is 63.2 ms/layer; the projection/MLP path is now the
+smaller share.

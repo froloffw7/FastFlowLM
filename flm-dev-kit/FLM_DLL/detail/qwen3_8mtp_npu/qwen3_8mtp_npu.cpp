@@ -184,6 +184,8 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     // staged under its own name; the draft head resolves the same file below
     // and register_xclbin dedupes by name, so the two share one hw_context and
     // take separate apps from it. Required, like the core above.
+    const std::string prefill_lq8_xclbin = utils::path_join(xclbin_dir,
+                                                 "attention_prefill_lq8.xclbin");
     const std::string proj_xclbin =
         utils::path_join(xclbin_dir, "dequant_mm.xclbin");
     // The q8nx build of the same design, used only by the DFlash2 drafter.
@@ -210,8 +212,8 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
         utils::path_join(xclbin_dir, "deltanet_layer.xclbin");
 
     stack.build(*weights, desc, (int)MAX_L, npu, attn_xclbin,
-                prefill_attn_xclbin, proj_xclbin, deltanet_xclbin, conv_xclbin,
-                delta_verify_xclbin);
+                prefill_attn_xclbin, prefill_lq8_xclbin, proj_xclbin,
+                deltanet_xclbin, conv_xclbin, delta_verify_xclbin);
 
     embedding = std::make_unique<cpu_ref::embedding_table>(*weights);
     // Kept for ONE caller: module 3's shape guard, for a verify batch wider
