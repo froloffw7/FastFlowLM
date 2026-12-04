@@ -155,6 +155,10 @@ correct small win; the xclbin/RTP must ship together (protocol change).
   The rms/RoPE/gate/attn tiles are removed; the xclbin keeps proj/x_replay/
   qkv_stage/glu. Prototype + exact port list: `/tmp/opencode/m8_proj/`
   (`PLAN_M8.md`). Prompts keep the M=512 `dequant_mm`.
+  **Status: the prototype builds `proj.xclbin` (306426 B, 2376-line MLIR);
+  the M=8 `proj_main` uses the same weight BO the hybrid already passes
+  (`dev->weights()`), and its bcol RTPs are at 16384/32768.** Next is the
+  host `proj8_op` (arg ids x/weights/qkv/z/o, three dispatches).
 - **KV-parallel core** (the 1345 ms softmax/mask): the 8 CTs split the key
   range instead of query rows, with an online-softmax reduction. Larger
   redesign, the only way to cut the dominant 62%; potential +100–170%.
