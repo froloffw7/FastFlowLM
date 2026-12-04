@@ -140,9 +140,21 @@ correct small win; the xclbin/RTP must ship together (protocol change).
 
 - **M=8 projections** (the 808 ms of M=512 qkv/o/MLP at 100k): expected
   +31% (2.19 → ~2.87 t/s). The verify layer's M=8 projection/MLP is fused
-  into one `attention_layer.xclbin`, so this is either a standalone M=8
-  projection bitstream extracted from `gated_attention_verify/iron`, or a
-  split fused layer with a q readback (RoPE q is CT-local today). Multi-week.
+  into one `attention_layer.xclbin`, so this is a standalone projection
+  bitstream extracted from `gated_attention_verify/iron`. The extraction is
+  cheaper than it first looked: `qkv_stage.O_out` already writes the o y to
+  DDR, and `QKV_out`/`Z_out` are ports that can be redirected to a shim
+  instead of RoPE/gate. Dataflow per layer, three host dispatches:
+  1. qkv/z: x (post-input-norm) → `x_replay_mt.x_in(0)`; qkv_stage QKV_out
+     (pre-RoPE |k|v|q|) and Z_out halves → shims; weights qkv/z.
+  2. host: qkv_post_rope, append k/v, prefill core, apply_gate → gated row.
+  3. o: gated → `x_in(1)`; qkv_stage O_out (h1) → DDR; weights o.
+  4. host: post_norm(h1) → hn.
+  5. up/gate/down: hn → `x_in(2)`; glu keeps `x_in(3)`; down y → O_out;
+     h2 = h1 + down on the host; weights up/gate/down.
+  The rms/RoPE/gate/attn tiles are removed; the xclbin keeps proj/x_replay/
+  qkv_stage/glu. Prototype + exact port list: `/tmp/opencode/m8_proj/`
+  (`PLAN_M8.md`). Prompts keep the M=512 `dequant_mm`.
 - **KV-parallel core** (the 1345 ms softmax/mask): the 8 CTs split the key
   range instead of query rows, with an online-softmax reduction. Larger
   redesign, the only way to cut the dominant 62%; potential +100–170%.
