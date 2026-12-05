@@ -430,3 +430,13 @@ needs the proxy (`/tmp/opencode/greedy_proxy.py <listen> <upstream>`) or a
 client-side temperature before any A/B is meaningful. Separately, the server
 ignores a top-level `"system"` field: Croft's dflash2 body carries the system
 prompt there, so those turns lose it while the mtp body keeps it in `messages`.
+
+### TODO: top-level `system` shim -> 400
+
+`src/server/rest_handler.cpp` now adopts an Anthropic-style top-level `system`
+(string or `{type:"text"}` blocks) when the OpenAI chat request has no leading
+system/developer message, and logs a `[WARN]`. Verified: the Croft Anthropic
+body and the OpenAI body now give byte-identical answers (8 044 prompt tokens,
+temperature 0). **TODO: once Croft pins the OpenAI wire (system in `messages`),
+replace the shim with a 400** ("Unrecognized request argument: system; use
+messages[role=system]"). The shim is marked with that TODO in the source.

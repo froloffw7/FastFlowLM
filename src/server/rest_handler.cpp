@@ -1519,6 +1519,54 @@ void RestHandler::handle_openai_responses(const json& request,
     }
 }
 
+/// \brief Adopt an Anthropic-style top-level `system` on the OpenAI wire.
+///
+/// The OpenAI Chat Completions shape carries the system prompt as the first
+/// `messages` entry with `role: "system"` (or `"developer"`); Anthropic's
+/// Messages shape puts it in a top-level `system` string or an array of
+/// `{type:"text", text:...}` blocks. A client that mixes the two (Croft's
+/// local-model OpenAI path did) would otherwise have its system prompt silently
+/// dropped by an OpenAI-compatible server.
+///
+/// **TODO: temporary compatibility shim.** Once the clients send the OpenAI
+/// shape, reject a top-level `system` with 400 ("Unrecognized request argument:
+/// system; use messages[role=system]") instead of adopting it.
+static json adopt_legacy_top_level_system(const json& request, json messages) {
+    const auto it = request.find("system");
+    if (it == request.end() || it->is_null()) return messages;
+    // A real system/developer message already leads the conversation: it wins,
+    // and the duplicate is not inserted.
+    if (!messages.empty()) {
+        const std::string role = messages.front().value("role", std::string());
+        if (role == "system" || role == "developer") {
+            header_print("WARN", "non-standard top-level \"system\" ignored: "
+                                 "messages already start with role \"" + role + "\"");
+            return messages;
+        }
+    }
+    std::string text;
+    if (it->is_string()) {
+        text = it->get<std::string>();
+    } else if (it->is_array()) {
+        for (const auto& block : *it) {
+            if (block.is_object() &&
+                block.value("type", std::string()) == "text" &&
+                block.contains("text") && block["text"].is_string()) {
+                text += block["text"].get<std::string>();
+            }
+        }
+    }
+    if (text.empty()) {
+        header_print("WARN", "non-standard top-level \"system\" has no text; ignored");
+        return messages;
+    }
+    header_print("WARN", "non-standard top-level \"system\" (Anthropic shape); use "
+                         "messages[role=system]. Accepted for now; this will become "
+                         "a 400 once clients pin the OpenAI wire.");
+    messages.insert(messages.begin(), json{{"role", "system"}, {"content", text}});
+    return messages;
+}
+
 ///@brief Run one chat turn and report it to a sink
 ///@note The one place a chat request is validated, the model loaded and configured, the prompt
 ///      inserted and the answer generated. What the client gets, and in which protocol's shape,
@@ -1537,7 +1585,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& sink,
             bad_request("'messages' is required and must be a non-empty array", "messages");
             return;
         }
-        json current_messages = request.at("messages");
+        json current_messages = adopt_legacy_top_level_system(request, request.at("messages"));
         std::string model = value_or(request, "model", current_model_tag);
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
