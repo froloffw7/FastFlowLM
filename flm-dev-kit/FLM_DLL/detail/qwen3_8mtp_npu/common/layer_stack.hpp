@@ -8,6 +8,7 @@
 #include "prefill/npu/delta_net_op.hpp"
 #include "prefill/npu/delta_proj.hpp"
 #include "prefill/npu/prefill_attn_op.hpp"
+#include "prefill/npu/prefill_attn_headpar_op.hpp"
 #include "prefill/npu/prefill_proj.hpp"
 #include "qwen3_8mtp_model_def.hpp"
 #include "verify/npu/attn_layer.hpp"
@@ -67,6 +68,7 @@ public:
                const std::string& xclbin_path,
                const std::string& prefill_xclbin_path,
                const std::string& prefill8_xclbin_path,
+               const std::string& prefill_headpar_xclbin_path,
                const std::string& proj_xclbin_path,
                const std::string& deltanet_xclbin_path,
                const std::string& conv_xclbin_path,
@@ -121,6 +123,7 @@ public:
 
         _build_prefill_attn(w, npu, prefill_xclbin_path);
         _build_prefill8(npu, prefill8_xclbin_path);
+        _build_prefill_headpar(npu, prefill_headpar_xclbin_path);
         _build_prefill_proj(npu, proj_xclbin_path);
         _build_delta_net(desc, npu, deltanet_xclbin_path, conv_xclbin_path);
     }
@@ -137,6 +140,10 @@ public:
     /// The lq=8 attention core (64-query rounds, 8-row CTs). Null unless the
     /// bitstream is staged; `prefill_attn_block` gates on FLM_Q38_LQ8.
     q38npu::prefill_attn_op_lq8* prefill8() { return prefill8_op_.get(); }
+
+    /// The head-parallel core (24 heads over 24 CTs, two q hubs). Null unless
+    /// the bitstream is staged; `prefill_attn_block` gates on FLM_Q38_HEADPAR.
+    q38npu::prefill_attn_op_headpar* prefill_headpar() { return prefill_headpar_op_.get(); }
 
     /// The NPU attention layer at `i`, or null if layer `i` is a delta-net
     /// block. Non-owning -- `layers_` owns it.
@@ -212,6 +219,7 @@ public:
         for (auto& l : layers_) l->set_max_length(n);
         if (prefill_op_ && attn_eng_) prefill_op_->set_layout(attn_eng_->t);
         if (prefill8_op_ && attn_eng_) prefill8_op_->set_layout(attn_eng_->t);
+        if (prefill_headpar_op_ && attn_eng_) prefill_headpar_op_->set_layout(attn_eng_->t);
     }
 
     void save_state(state_slot s)    { for (auto& l : layers_) l->save_state(s); }
@@ -320,6 +328,29 @@ private:
         );
     }
 
+
+    /// Register the head-parallel attention core
+    /// (attention_prefill_headpar.xclbin). Optional on the same terms as lq=8;
+    /// gated by FLM_Q38_HEADPAR at the call site.
+    void _build_prefill_headpar(npu_xclbin_manager* npu, const std::string& path) {
+        static const bool on = [] {
+            const char* e = std::getenv("FLM_Q38_HEADPAR");
+            return e && e[0] && e[0] != '0';
+        }();
+        if (!std::filesystem::exists(path)) {
+            if (on)
+                throw std::runtime_error("layer_stack: no attention_prefill_headpar.xclbin (" +
+                                         path + ") but FLM_Q38_HEADPAR is set");
+            return;
+        }
+        npu_app_manager* mgr = npu->register_xclbin(path);
+        prefill_headpar_op_ = std::make_unique<q38npu::prefill_attn_op_headpar>(
+            mgr->create_app(), attn_eng_->t, q38npu::headpar_attn::rtp_addresses{});
+        DEBUG_BLOCK(2,
+            header_print("FLM", "head-parallel attention core "
+                                "(attention_prefill_headpar.xclbin, 24 heads)");
+        );
+    }
 
     /// Register dequant_mm.xclbin and build the four projection ops.
     ///
@@ -515,6 +546,8 @@ private:
     std::unique_ptr<q38npu::prefill_proj>       prefill_proj_;
     /// The lq=8 core for the L <= 8 window; optional.
     std::unique_ptr<q38npu::prefill_attn_op_lq8> prefill8_op_;
+    /// The head-parallel core for the same window; optional, FLM_Q38_HEADPAR.
+    std::unique_ptr<q38npu::prefill_attn_op_headpar> prefill_headpar_op_;
     /// Non-owning, parallel to layers_; null wherever the layer is not an NPU
     /// attention block.
     std::vector<q38npu::npu_attn_layer*>        npu_attn_;

@@ -77,6 +77,7 @@ struct prefill_attn_block {
         PREFILL8_PROF_INIT();
         q38npu::prefill_attn_op*  op    = stack->prefill_attn();
         q38npu::prefill_attn_op_lq8* op8 = stack->prefill8();
+        q38npu::prefill_attn_op_headpar* oph = stack->prefill_headpar();
         q38npu::prefill_proj*     proj  = stack->prefill_proj();
         q38npu::npu_attn_layer*   dev   = stack->npu_attn(idx);
         cpu_ref::attention_layer* half  = stack->attn_half(idx);
@@ -111,7 +112,16 @@ struct prefill_attn_block {
             const char* e = std::getenv("FLM_Q38_LQ8");
             return e && e[0] && e[0] != '0';
         }();
-        if (lq8_on && op8 != nullptr && L <= 8)
+        static const bool headpar_on = [] {
+            const char* e = std::getenv("FLM_Q38_HEADPAR");
+            return e && e[0] && e[0] != '0';
+        }();
+        // The head-parallel core wins when both are set: it is the same lq=8
+        // arithmetic split by q head, so the drafter's acceptance is unchanged,
+        // and it is the one under test.
+        if (headpar_on && oph != nullptr && L <= 8)
+            oph->run(qh_.data(), L, base, dev->cache(), attn_.data());
+        else if (lq8_on && op8 != nullptr && L <= 8)
             op8->run(qh_.data(), L, base, dev->cache(), attn_.data());
         else
             op->run(qh_.data(), L, base, dev->cache(), attn_.data());

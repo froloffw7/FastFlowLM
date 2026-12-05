@@ -186,6 +186,10 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     // take separate apps from it. Required, like the core above.
     const std::string prefill_lq8_xclbin = utils::path_join(xclbin_dir,
                                                  "attention_prefill_lq8.xclbin");
+    // The head-parallel core: 24 q heads over 24 CTs for the same 8-row
+    // verify batch. Optional, gated by FLM_Q38_HEADPAR.
+    const std::string prefill_headpar_xclbin = utils::path_join(xclbin_dir,
+                                                 "attention_prefill_headpar.xclbin");
     const std::string proj_xclbin =
         utils::path_join(xclbin_dir, "dequant_mm.xclbin");
     // The q8nx build of the same design, used only by the DFlash2 drafter.
@@ -212,7 +216,8 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
         utils::path_join(xclbin_dir, "deltanet_layer.xclbin");
 
     stack.build(*weights, desc, (int)MAX_L, npu, attn_xclbin,
-                prefill_attn_xclbin, prefill_lq8_xclbin, proj_xclbin,
+                prefill_attn_xclbin, prefill_lq8_xclbin,
+                prefill_headpar_xclbin, proj_xclbin,
                 deltanet_xclbin, conv_xclbin, delta_verify_xclbin);
 
     embedding = std::make_unique<cpu_ref::embedding_table>(*weights);

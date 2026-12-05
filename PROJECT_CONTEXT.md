@@ -333,3 +333,35 @@ and the answer byte-identical to lq8. A stronger unit gate: run the lq8
 xclbin and the head-parallel xclbin on the same synthetic q/KV/L_begin and
 compare `o` bit for bit (the harness already has the synthetic generator and
 the CPU reference).
+
+### Head-parallel implemented (2026-12-05) — bit-exact, 17k gate passed
+
+`Qwen3_8/gated_attention_prefill_headpar` + `FLM_Q38_HEADPAR=1`. Six compute
+columns x four CT rows, one q head per CT, hubs at 3/7 relay four-head q blocks;
+two-head sub-passes on columns 1 and 5 drain their idle rows. No partial, no
+combine.
+
+The standalone driver runs this bitstream and the production lq=8 bitstream on
+the same synthetic q/K/V and compares every bf16 of `o`: **0 mismatches** at
+`L_begin` 0, 7, 63, 127, 128, 129, 500, 1000, 2048, 4096, 8192, 17000 and at
+`L` 1, 5, 7, 8. The one real design trap was the CT q layout: the lq=8 q
+broadcast stores dim-tile major, so a row-major hub relay gives cosine 0.9997
+(close enough to look right) but not bit equality; the hub now applies the same
+permutation.
+
+17k, `FLM_Q38_FORCE_HYBRID_ATTN=1`, `c_review128.json`:
+
+| core | verify attn core | verify pass (TOTAL) | decode t/s | DFlash acceptance |
+|---|---|---|---|---|
+| lq=8 | 18.5-20.5 ms/layer | 1622 ms | 2.20 | 3.38 |
+| headpar | **10.0-10.4 ms/layer** | **1477 ms** | **2.43** | **3.38** |
+
+The answer is byte-identical to the lq=8 run. At 2k: acceptance 2.33, identical
+answer, 2.99 t/s. So the core is 1.8-2x faster **with the drafter's arithmetic
+unchanged**, which is what the key split could not do. The speed is below the
+design estimate (~1.5x on the whole pass, not 3x on the core) because the
+column's K/V shim still streams all L keys per sub-pass and the 2L critical
+path per column dominates; the aggregate traffic is 8L against 12L.
+
+Next: the 100k A/B (expected core 63.2 -> ~30-40 ms/layer, ~3.1 t/s, acceptance
+unchanged), then decide whether this replaces lq=8 for the test tree.
