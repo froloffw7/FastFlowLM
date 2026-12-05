@@ -55,6 +55,16 @@ production paths are untouched.
 
 At 2k the same: acceptance 2.33, identical answer, 2.99 t/s.
 
+100k A/B (98381-token prompt, `cr100_a` cold then `cr100_b` warm, fresh
+server per core):
+
+| phase | lq=8 | headpar |
+|---|---|---|
+| verify core, warm | 61.5-62.0 ms/layer | **24.8-27.0 ms/layer** (2.45x) |
+| warm decode | 2.539 t/s | **3.333 t/s** (+31%) |
+| acceptance, cold / warm | 2.85 / 3.60 | 2.85 / 3.60 |
+| answer, cold / warm | baseline | byte-identical |
+
 ## RTP addresses (per build)
 
 `attn.mlir.prj/input_with_addresses.mlir`: `L_begin=57600`, `L_chunks=11392`,

@@ -356,12 +356,22 @@ permutation.
 | lq=8 | 18.5-20.5 ms/layer | 1622 ms | 2.20 | 3.38 |
 | headpar | **10.0-10.4 ms/layer** | **1477 ms** | **2.43** | **3.38** |
 
-The answer is byte-identical to the lq=8 run. At 2k: acceptance 2.33, identical
-answer, 2.99 t/s. So the core is 1.8-2x faster **with the drafter's arithmetic
-unchanged**, which is what the key split could not do. The speed is below the
-design estimate (~1.5x on the whole pass, not 3x on the core) because the
-column's K/V shim still streams all L keys per sub-pass and the 2L critical
-path per column dominates; the aggregate traffic is 8L against 12L.
+100k A/B, same 98381-token request, fresh server, `cr100_a` then warm
+`cr100_b` (`FLM_TQ_SIM_BITS=0`, selector top-8):
 
-Next: the 100k A/B (expected core 63.2 -> ~30-40 ms/layer, ~3.1 t/s, acceptance
-unchanged), then decide whether this replaces lq=8 for the test tree.
+| phase | lq=8 | headpar |
+|---|---|---|
+| verify core, warm | 61.5-62.0 ms/layer | **24.8-27.0 ms/layer** (2.45x) |
+| warm decode | 2.539 t/s | **3.333 t/s** (+31%) |
+| acceptance, cold / warm | 2.85 / 3.60 | 2.85 / 3.60 |
+| answer, cold / warm | baseline | byte-identical |
+
+At 2k: acceptance 2.33, identical answer, 2.99 t/s. So the core is 1.8-2.45x
+faster **with the drafter's arithmetic unchanged**, which is what the key split
+could not do. The 100k warm decode beats the "~3.1 t/s" estimate; the remaining
+pass time is now dominated by the 48 delta-net layers (about 10500 us each)
+and the CPU projections, not by attention.
+
+Decision point: the opt-in core is gate-clean and faster at both ends. Whether
+it replaces lq=8 in the shipped/test tree is a separate step (stage the xclbin
+and flip the default; `main` is still lq=16 with lq=8 opt-in).
