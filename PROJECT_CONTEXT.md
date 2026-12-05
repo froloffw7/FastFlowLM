@@ -389,3 +389,22 @@ head-parallel regression. The long-context path already carries `9731632a`
 (split replay, skip padded prefill rows) in the engine .so and the Dec 4
 prefill xclbin, but the released 0.14 `flm-real` frontend is not rebuilt from
 this tree -- worth checking before blaming the verifier.
+
+### Croft MTP tool-call: request `tools`, not the frontend or head-par (2026-12-05)
+
+Rebuilt `flm-real` from `src/` (HRX, portable, 1.0.15) and replayed the exact
+Croft system prompt + task from `deadpar(mtp-16k).croft-pair-session.log`
+(8 044 prompt tokens, messages only). Result: a review, not a tool call, on
+
+  * our headpar engine with `FLM_Q38_HEADPAR=1` and with it off (byte-identical),
+  * the 0.14 frontend and the rebuilt frontend (byte-identical),
+  * the profiling and clean engine builds (byte-identical),
+  * the stock 0.14 engine with its own `.0.14` xclbins.
+
+Adding the `Read` tool that Croft advertises (`--tools Read,Grep,Glob`) to the
+same request reproduces the failure on **every** stack, including stock 0.14:
+`finish_reason: tool_calls`, `Read({"file_path":"word-switcher.cpp"})`. So the
+MTP "срыв" is the request's tool schema, not the frontend rebuild and not the
+head-parallel core; the `.croft-pair-session.log` records only the messages, not
+`tools`. To compare engines fairly, run the Croft session with
+`FLM_LOG_CONTENT=1` so the exact body is logged, then replay it.
