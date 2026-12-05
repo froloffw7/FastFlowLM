@@ -274,3 +274,62 @@ Next if this is revisited: the only way to keep acceptance is to make the
 reduction reproduce the single-walk accumulation, i.e. no key split at all, or
 a different contract with the drafter. The per-layer speed is there; the
 numerics are the wall.
+
+## Next: head-parallel verify core (design frozen 2026-12-05)
+
+The KV-parallel gate failed on acceptance because any key split changes the
+bf16 rounding away from the lq8/lq16 single walk. Head-parallel avoids the
+problem by construction: do not split keys at all, split the **24 q heads**
+across the 24 computing CTs.
+
+**Arithmetic.** Each CT runs the lq8 block loop verbatim for exactly one head:
+8 rows, 128-key blocks in increasing order, the same mask, bf16 exp against a
+global running max, bf16 V, fp32 l/y. No partial and no combine, so every
+head's `o` is the lq8 computation bit for bit; acceptance must come back at
+3.38 (17k) unchanged. This is the whole point and the gate.
+
+**Floorplan.** Six compute columns (0,1,2,4,5,6) x 4 CT rows; hubs stay at 3
+and 7 (q relay, their CTs idle). Heads are 4-head contiguous chunks so every
+sub-pass uses all four rows where possible:
+
+    c0 [0-3]   kv0          c3 [12-15] kv2
+    c1 [4,5 | 6,7] kv0+kv1  c4 [16,17 | 18,19] kv2+kv3
+    c2 [8-11]  kv1          c5 [20-23] kv3
+
+c1 and c4 have two sub-passes, the rest one -> 8 sub-passes, critical path 2L
+key-walks per CT against lq8's 6L (3x), traffic 8L against 12L (1.5x less
+aggregate, ~4.5x less per shim).
+
+**q.** Per sub-pass a column needs its 3-4 heads: 12-16 KiB. The half's hub
+(IT3 for 0-2, IT7 for 4-6) receives one block per (column, sub-pass) from DDR
+on its ch0, keeps them in q_mem, and forwards each column's block on its own
+MM2S channel (0..2) to that column's four CTs; a CT reads its slice at
+`row * 4 KiB`. The per-column sub-pass counts are compile-time (1,2,1,1,2,1),
+so the hub's per-channel BD chains are static. CT q buffer 16 KiB.
+
+**K/V.** Per column per sub-pass one K and one V descriptor over that column's
+KV head (no range split). The two double columns stream two KV heads in
+sequence on the same two channels.
+
+**o.** No combine. Per sub-pass the CT writes its head's 8x256 bf16 (mmul
+dim-tile order) to the MT, whose o BD (the lq8 transpose dims) writes
+`[row][head][dim]` rows into the engine's `o_rows` BO at the head offsets.
+For 2-3-head sub-passes the idle rows write nothing.
+
+**Engine.** A new op shaped like `prefill_attn_op` (no partial BO, no combine;
+`run()` writes `o_rows` straight through) behind `FLM_Q38_HEADPAR`, `L <= 8`.
+RTPs stay the four lq8-style words; the head/kv table is compile-time in the
+kernel, so no new RTP words.
+
+**Expected (estimates, to be measured).** 17k FORCE_HYBRID: core 18.5 ->
+~6-8 ms/layer, pass 1606 -> ~1430, ~2.5 t/s (kvpar measured 10.3 ms for a
+4L stream; this is 8L, so a little slower than kvpar). 100k: core 63.2 ->
+~30-40 ms (traffic-bound at 8/12 of lq8), pass 2339 -> ~1900, ~3.1 t/s, with
+acceptance unchanged. Modest next to kvpar's 1.8x core, but it is the only
+split that keeps the drafter's arithmetic.
+
+**First gate.** 17k FORCE_HYBRID, same prompt: acceptance must be exactly 3.38
+and the answer byte-identical to lq8. A stronger unit gate: run the lq8
+xclbin and the head-parallel xclbin on the same synthetic q/KV/L_begin and
+compare `o` bit for bit (the harness already has the synthetic generator and
+the CPU reference).
