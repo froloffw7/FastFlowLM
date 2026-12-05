@@ -179,6 +179,9 @@ that do not guarantee determinism.
    model sees the system prompt (assert the recorded body, `prompt_tokens`, or
    an instruction the model cannot ignore).
 7. **No regression**: Anthropic sessions (Claude wire) unchanged.
+8. **History**: each request carries the current buffer exactly once; older
+   copies of the same buffer are trimmed, not resent. A multi-turn session
+   stays inside the server's context (`new prompt + held < MAX_L`).
 
 ---
 
@@ -197,7 +200,37 @@ that do not guarantee determinism.
 
 ---
 
-## 6. Work order
+## 6. Context and history (the OpenAI wire is stateless)
+
+The Chat Completions wire is stateless: every request carries the whole
+conversation. FastFlowLM keeps no server-side session — its `/v1/responses`
+adapter explicitly refuses `previous_response_id` and `conversation` with
+"not supported; send the complete history in input". The engine's prefix cache
+only skips recomputation; it does **not** let the client omit the prompt.
+
+So "do not send the file again" can only mean **do not keep a second copy of
+it**:
+
+- the newest user message carries the current buffer (Croft's `--- CURRENT
+  BUFFER ---` block);
+- older user messages that carried the **same** full buffer are redundant and
+  must be trimmed together with their assistant replies if those add no state;
+- never send only "buffer unchanged" without the buffer unless a stateful API
+  is used and the server supports it (it does not today);
+- trimming must respect the server's context (`context` in Croft = `-c` on the
+  server); the engine rejects `total_tokens + new_tokens >= MAX_L` with a 400.
+
+Observed failure: `system` + `user` (buffer, ~8k) + `assistant` + `user` (the
+same buffer, ~8k) = 16 650 new + 1 089 held > 16 000 (`-c 16000`). Keeping one
+copy (~8.4k) fits; alternatively raise `-c` to 32768 and set Croft's `context`
+to match.
+
+If a turn ever ends in a tool call, the next turn must carry the proper `tool`
+result message (OpenAI wire) rather than a plain assistant message containing
+the `<tool_call>` text; with no tools advertised (the Croft local addendum
+says "You have no tools"), the model should not emit one at all.
+
+## 7. Work order
 
 1. **Wire first**: pure `request_body` + tests 1–4, 6–7 (unblocks the system
    prompt).
