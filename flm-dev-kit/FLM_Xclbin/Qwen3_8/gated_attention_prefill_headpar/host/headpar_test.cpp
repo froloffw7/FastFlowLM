@@ -271,7 +271,12 @@ int main(int argc, char** argv) {
     int L_begin = 505, L_valid = 8;
     if (argc > 1) L_begin = atoi(argv[1]);
     if (argc > 2) L_valid = atoi(argv[2]);
-    const int MAX_L = ((L_begin + Q_CHUNK + KV_CHUNK - 1) / KV_CHUNK) * KV_CHUNK + 128;
+    const int MAX_L = [&] {
+        const char* e = std::getenv("HEADPAR_MAX_L");
+        if (e && *e) return std::max(atoi(e),
+            ((L_begin + Q_CHUNK + KV_CHUNK - 1) / KV_CHUNK) * KV_CHUNK + 128);
+        return ((L_begin + Q_CHUNK + KV_CHUNK - 1) / KV_CHUNK) * KV_CHUNK + 128;
+    }();
 
     std::cout << "L_begin=" << L_begin << " L_valid=" << L_valid
               << " MAX_L=" << MAX_L

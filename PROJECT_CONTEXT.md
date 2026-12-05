@@ -375,3 +375,17 @@ and the CPU projections, not by attention.
 Decision point: the opt-in core is gate-clean and faster at both ends. Whether
 it replaces lq=8 in the shipped/test tree is a separate step (stage the xclbin
 and flip the default; `main` is still lq=16 with lq=8 opt-in).
+
+### Head-parallel vs the cache pitch (2026-12-05)
+
+Forcing the standalone driver's cache pitch (`HEADPAR_MAX_L`) to 20000 and
+128000 at `L_begin` 505 and 17000 still gives **0 mismatches** against the
+production lq=8 bitstream, so the head-parallel core is exact at the pitches a
+128k context uses. Engine level, the same 17k request at `-c 20000` and
+`-c 131072` produces **different answers** (acceptance 3.38 both), but
+headpar@20k == lq8@20k and headpar@131k == lq8@131k byte for byte. So the
+cache-size-dependent output is shared by lq=8 and production lq=16; it is not a
+head-parallel regression. The long-context path already carries `9731632a`
+(split replay, skip padded prefill rows) in the engine .so and the Dec 4
+prefill xclbin, but the released 0.14 `flm-real` frontend is not rebuilt from
+this tree -- worth checking before blaming the verifier.
