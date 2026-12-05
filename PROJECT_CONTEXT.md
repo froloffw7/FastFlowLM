@@ -233,3 +233,44 @@ Next lever: **KV-parallel prefill core** — split the 100k keys across the
 columns and combine partial softmax (max/sum/y), instead of one CT walking the
 whole context. Core is 63.2 ms/layer; the projection/MLP path is now the
 smaller share.
+
+## KV-parallel prefill core (2026-12-05, session 4) — implemented, gate FAILED
+
+`Qwen3_8/gated_attention_prefill_kvpar` + `FLM_Q38_KVPAR=1`. Six key-range
+columns (0,1,2,4,5,6), q hubs at 3 and 7 (the lq=8 broadcast span), four
+passes (one KV head each), six q heads per pass as two groups of three, fp32
+partial `(max, sum, y)` per range combined on the host. Default off; lq=8,
+lq=16 and production untouched.
+
+17k, `FLM_Q38_FORCE_HYBRID_ATTN=1`, `c_review128.json`:
+
+| core | attn:gate | pass (decode-prof) | decode t/s | DFlash acceptance |
+|---|---|---|---|---|
+| lq=8 | 18.5 ms/layer | 1606 ms | 2.20 | 3.38 |
+| kvpar | **10.4 ms/layer** | **1486 ms** | 1.42 | **1.65** |
+
+The core is 1.8x faster and the pass shorter, but draft acceptance halves and
+the end-to-end is worse; 2k FORCE_HYBRID likewise (acceptance 0.73 vs 1.82) and
+the answers diverge. **The gate is acceptance, and it fails.**
+
+The standalone driver (`gated_attention_prefill_kvpar/host/kvpar_test.cpp`)
+shows the device matches a single-walk bf16 emulation to cos 0.9999975, but
+that arithmetic is not the lq=8 core's: the per-range `l` is ~1-2 % off the
+exact fp32 sum (`calculate_l8` sums 128 exp terms through a bf16 mmul) and the
+per-range max/exp quantisation differs from the global running-max walk.
+lq=8 and lq=16 agree byte-for-byte with each other; any split changes the
+rounding enough to move the verify argmax. So the "fp32 partials ~1e-6" hope
+underestimated what the drafter/verifier pair needs.
+
+Kernel/iron lessons worth keeping (see the unit README): shim BD ids are per
+tile (K 0..3, V 4..7, partial 8..11; the 264 KiB whole-dispatch partial
+descriptor is fine -- the hang was the partial BDs being posted *after* the
+group waits, which starved the memtile's output path); the CT `y` is
+dim-tile major; RTPs must be read **after** the q acquire (the cores loop, so a
+read before the lock sees the previous dispatch); a fully masked block needs the
+`-1e30` max seed or `exp2(0)=1` adds 128 phantom keys.
+
+Next if this is revisited: the only way to keep acceptance is to make the
+reduction reproduce the single-walk accumulation, i.e. no key split at all, or
+a different contract with the drafter. The per-layer speed is there; the
+numerics are the wall.
