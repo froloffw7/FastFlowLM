@@ -408,3 +408,25 @@ MTP "срыв" is the request's tool schema, not the frontend rebuild and not th
 head-parallel core; the `.croft-pair-session.log` records only the messages, not
 `tools`. To compare engines fairly, run the Croft session with
 `FLM_LOG_CONTENT=1` so the exact body is logged, then replay it.
+
+### Croft comparisons: the default sampler, not the engine (2026-12-05)
+
+Croft (the pair-session client) does not send `temperature`; the Qwen3.8 MTP
+engine's loader default is `temperature = 0.7`, `top_k = 20`, `top_p = 0.8`,
+`pre_penalty = 1.5` (`src/common/AutoModel/modeling_qwen3_8mtp.cpp:62`). Every
+Croft turn is therefore a random draw: the tool-call turn, the acceptance
+3.67 vs 2.59, and the "16k answers better than 128k" comparison are different
+samples, not engine differences.
+
+Evidence. The same request **with `temperature: 0`** is byte-identical across
+three runs and across our engine / rebuilt frontend / 0.14 frontend / stock 0.14
+engine, and `FLM_Q38_HEADPAR=1` == off. The same request **without temperature**
+(what Croft sends) differs every run: our engine 1.93 / 1.73 / 1.49 acceptance,
+stock 0.14 1.93 / 1.50. A proxy that injects `temperature: 0, top_k: 1` makes
+two no-temperature requests byte-identical again (2.59 both).
+
+So all head-parallel gates (they run with `temperature: 0`) stay valid; Croft
+needs the proxy (`/tmp/opencode/greedy_proxy.py <listen> <upstream>`) or a
+client-side temperature before any A/B is meaningful. Separately, the server
+ignores a top-level `"system"` field: Croft's dflash2 body carries the system
+prompt there, so those turns lose it while the mtp body keeps it in `messages`.
