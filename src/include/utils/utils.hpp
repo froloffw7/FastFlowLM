@@ -25,13 +25,16 @@
 
 namespace time_utils {
 
-typedef std::chrono::high_resolution_clock::time_point time_point;
+/// Durations use steady_clock, not high_resolution_clock: the latter is
+/// system_clock on libstdc++, so a request that spans a host suspend would
+/// report the sleep as compute (a 6-hour prefill for a 70-second one).
+typedef std::chrono::steady_clock::time_point time_point;
 typedef std::pair<float, std::string> time_with_unit;
 
 /// \brief now
 /// \return the current time
 inline time_point now(){
-    return std::chrono::high_resolution_clock::now();
+    return std::chrono::steady_clock::now();
 }
 
 /// \brief duration in nanoseconds
