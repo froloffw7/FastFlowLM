@@ -182,6 +182,9 @@ that do not guarantee determinism.
 8. **History**: each request carries the current buffer exactly once; older
    copies of the same buffer are trimmed, not resent. A multi-turn session
    stays inside the server's context (`new prompt + held < MAX_L`).
+9. **Language**: when a language directive is configured, the answer is in
+   that language and keeps the NOTE/EDIT protocol; the directive reaches the
+   system prompt (or Croft's `context`/`task` is proven to be applied there).
 
 ---
 
@@ -230,7 +233,56 @@ result message (OpenAI wire) rather than a plain assistant message containing
 the `<tool_call>` text; with no tools advertised (the Croft local addendum
 says "You have no tools"), the model should not emit one at all.
 
-## 7. Work order
+## 7. Answer language
+
+The Croft task is Russian, but the temperature-0 runs answer in English.
+Controlled experiment (`temperature: 0, top_k: 1`, the same 8 044-token
+prompt, `qwen3.8-mtp:27b`):
+
+| prompt | FastFlowLM (rebuilt) | stock 0.14 |
+|---|---|---|
+| short Russian question, no system | Russian | Russian |
+| Croft user message, no system | Russian | Russian |
+| Croft user message + English system | English | English |
+| + system ending with a Russian directive | Russian, NOTE protocol | — |
+
+So:
+
+- the model follows Russian when the prompt is Russian; this is **not** a
+  FastFlowLM regression — stock 0.14 behaves identically;
+- the 4 716-char English system prompt outweighs the single Russian task line
+  and flips the answer to English at temperature 0;
+- dropping the system prompt fixes the language but loses the NOTE/EDIT
+  protocol (the no-system answer was a plain markdown list);
+- an explicit directive at the **end of the system prompt** fixes both:
+
+  ```
+  Отвечай по-русски. Все аннотации NOTE и комментарии — на русском языке.
+  ```
+
+Croft stores the per-session settings in
+`~/.local/state/croft/pair/<hash>.pair.json`. Observed shape:
+
+```json
+{"base_url":"http://127.0.0.1:52625/v1","context":null,"enabled":true,
+ "max_tokens":16384,"model":"qwen3.8-mtp:27b","name":"fastflow",
+ "provider":"local","task":null,"timeout":3600}
+```
+
+`context` is the natural place to carry the directive **if** the current code
+appends it to the system prompt. Verify this before relying on it: Croft's CLI
+help describes `CONTEXT` as the context window in tokens ("what the server was
+started with, e.g. 131072"), so the same-named JSON field may be numeric, not
+free text. If it is numeric, use `task` or the system prompt instead. Until the
+current code's use of `context` is confirmed, treat it as **pending**.
+
+Do not rely on temperature sampling for the language: at temperature 0 the
+model deterministically picks English with the English system prompt. For the
+128k English case, also check whether the pre-existing context-length bug
+dropped or truncated the Russian task (the logged body/`prompt_tokens` shows
+whether it is really there).
+
+## 8. Work order
 
 1. **Wire first**: pure `request_body` + tests 1–4, 6–7 (unblocks the system
    prompt).
