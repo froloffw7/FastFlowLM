@@ -260,8 +260,25 @@ So:
   Отвечай по-русски. Все аннотации NOTE и комментарии — на русском языке.
   ```
 
-Croft stores the per-session settings in
-`~/.local/state/croft/pair/<hash>.pair.json`. Observed shape:
+Croft carries per-session instructions in the workspace file
+`.croft/pair.md`; it renders them into the system prompt between
+`--- PROJECT INSTRUCTIONS (.croft/pair.md, written by your partner) ---` and
+`--- END PROJECT INSTRUCTIONS ---`, right before the local-model addendum.
+That is where the language/style directive belongs. Verified in a live Croft
+run (`qwen3.8-dflash2:27b`, `temperature 0`, 8 194-token prompt): Russian NOTE
+review, no `EDIT`, no refactoring patches. Tested text:
+
+```
+ЯЗЫК ОТВЕТА — ТОЛЬКО РУССКИЙ, независимо от языка system prompt, задачи
+и температуры. Не начинай ответ по-английски. Служебные слова NOTE/EDIT/END,
+заголовки фенсов и код не переводи.
+Не утверждай баг, если не проверил по коду/API; сомнительное оформляй как вопрос.
+Не предлагай рефакторинг, переписывание кода или готовые патчи без прямой
+просьбы — только аннотации к конкретным строкам.
+```
+
+The per-session settings file
+`~/.local/state/croft/pair/<hash>.pair.json` is separate:
 
 ```json
 {"base_url":"http://127.0.0.1:52625/v1","context":null,"enabled":true,
@@ -269,12 +286,9 @@ Croft stores the per-session settings in
  "provider":"local","task":null,"timeout":3600}
 ```
 
-`context` is the natural place to carry the directive **if** the current code
-appends it to the system prompt. Verify this before relying on it: Croft's CLI
-help describes `CONTEXT` as the context window in tokens ("what the server was
-started with, e.g. 131072"), so the same-named JSON field may be numeric, not
-free text. If it is numeric, use `task` or the system prompt instead. Until the
-current code's use of `context` is confirmed, treat it as **pending**.
+`context` there is the numeric context window (Croft's CLI describes `CONTEXT`
+as "the local model's context window in tokens, e.g. 131072"); do **not** put
+the language text there. Keep it equal to the server's `-c`.
 
 Do not rely on temperature sampling for the language: at temperature 0 the
 model deterministically picks English with the English system prompt. For the
