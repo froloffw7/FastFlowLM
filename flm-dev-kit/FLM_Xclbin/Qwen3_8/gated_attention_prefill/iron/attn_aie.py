@@ -45,7 +45,10 @@ def flow_arch():
 
             mctx = mlir_context()
             q_ty = mctx.data_ty('q_ty', (lq_ct, d), q_dtype)
-            in_ty = mctx.data_ty('in_ty', (lk, d), k_dtype) 
+            if TQ4:
+                in_ty = mctx.data_ty('in_ty', (lk, 136), np.dtype[np.uint8])
+            else:
+                in_ty = mctx.data_ty('in_ty', (lk, d), k_dtype)
             q_mem_ty = mctx.data_ty('q_mem_ty', (lq_mt * 2, d), q_dtype)
             in_mem_ty = mctx.data_ty('in_mem_ty', (lk_mt * 2, d), k_dtype)
 
@@ -64,6 +67,7 @@ def flow_arch():
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
             if TQ4:
+                # The CT in chunk is 16 packed rows of 136 B = 2176 B, not 8 KiB.
                 scratch_ty = mctx.data_ty('scratch_ty', (lk, d), k_dtype)
                 mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, scratch_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
             else:

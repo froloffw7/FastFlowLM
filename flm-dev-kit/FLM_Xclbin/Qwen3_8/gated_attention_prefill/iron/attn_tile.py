@@ -367,13 +367,23 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
         
         with block[7]:
             lock_acquire(in_cons_lock, 2)
-            aie.dma_bd(in_buffer_0, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
+            if os.environ.get("ATTN_TQ4"):
+                # 16 chunks of 2176 B, 8 KiB apart; 1088 bf16 elements each,
+                # split 2 x 544 to stay inside the 10-bit dimension field.
+                aie.dma_bd(in_buffer_0, offset = 0, len = 17408,
+                           dimensions = [(16, 4096), (4, 272), (272, 1)])
+            else:
+                aie.dma_bd(in_buffer_0, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
             lock_release(in_prod_lock, 2)
             aie.next_bd(block[8])
             
         with block[8]:
             lock_acquire(in_cons_lock, 2)
-            aie.dma_bd(in_buffer_1, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
+            if os.environ.get("ATTN_TQ4"):
+                aie.dma_bd(in_buffer_1, offset = 0, len = 17408,
+                           dimensions = [(16, 4096), (4, 272), (272, 1)])
+            else:
+                aie.dma_bd(in_buffer_1, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
             lock_release(in_prod_lock, 2)
             aie.next_bd(block[7])
         
