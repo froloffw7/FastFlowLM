@@ -3,7 +3,10 @@
 #include <aie_api/aie.hpp>
 #include "common.h"
 #include <math.h>
-#include "attn_kernel.h"    
+#include "attn_kernel.h"
+#if defined(TQ4_KV)
+#include "tq4_aie.h"
+#endif    
 
 constexpr int q_prod_lock = 0;
 constexpr int q_cons_lock = 1;
@@ -170,6 +173,33 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
+#if defined(TQ4_KV)
+                    // V rows are the same 136-byte format as K. The AV
+                    // accumulator is `y += (p * rms_v) * c_v` in the rotated
+                    // domain; y is rotated back once per block, below.
+                    float rms_v[lk];
+                    {
+                        const float cbv[16] = {
+                            -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+                             0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+                        };
+                        const uint8_t* rows = (const uint8_t*)v;
+                        for (int kk = 0; kk < lk; kk++) {
+                            const uint8_t* row = rows + (size_t)kk * 136;
+                            for (int c = 0; c < dh; c++)
+                                kq_scratch[kk * dh + c] =
+                                    (bf16)cbv[(row[c >> 1] >> (4 * (c & 1))) & 0xF];
+                            float r;
+                            __builtin_memcpy(&r, row + 128, sizeof(r));
+                            rms_v[kk] = r;
+                        }
+                    }
+                    for (int z = 0; z < lq; z++)
+                        for (int kk = 0; kk < lk; kk++)
+                            s[j * lq * lk + z * lk + kk] = (bf16)(
+                                (float)s[j * lq * lk + z * lk + kk] * rms_v[kk]);
+                    v = kq_scratch;
+#endif
                     if (valid_rows > 8)
                         _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
                     else if (valid_rows > 0)
@@ -179,6 +209,11 @@ extern "C" {
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);
                 aie::store_v(prev_m_local, prev_m_local_vec);
             }
+#if defined(TQ4_KV)
+            // Back out of the rotated domain once per block, not per key.
+            for (int r = 0; r < lq; r++)
+                tq4aie::from_domain(y + (size_t)r * dh, dh, 0x1234u);
+#endif
             _lock_release(q_prod_lock);
             aie::vector<float, lq> l_vec = aie::load_v<lq>(l);
             l_vec = aie::inv(l_vec);
