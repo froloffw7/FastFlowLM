@@ -440,3 +440,46 @@ body and the OpenAI body now give byte-identical answers (8 044 prompt tokens,
 temperature 0). **TODO: once Croft pins the OpenAI wire (system in `messages`),
 replace the shim with a 400** ("Unrecognized request argument: system; use
 messages[role=system]"). The shim is marked with that TODO in the source.
+
+### T=0 is deterministic per configuration, not per model (2026-12-07)
+
+Measured with `flm-dev-kit/FLM_DLL/detail/qwen3_8mtp_npu/tools/l1_vs_l8.cpp`
+against the production engine (`/tmp/opencode/flm_src/lib`, the build that ran
+`crt4096_hp`), on real text from `word-switcher.cpp`:
+
+- **Batch width.** The same prefix and the same 8 ids, argmaxed in fp32 inside
+  `verify_cpu`, disagree at `L=8` and `L=2` on **1 of 70 rows**. The row is a
+  true tie: top-2 margin 0.000, `L=8 -> 87`, `L=2 -> 2416`.
+- **Tail.** Different rejected drafts in the same batch do not move rows 0/1:
+  **0 of 70**.
+- **Partial commit.** A forced accept=3 (commit 4) followed by a delta-net
+  fold gives the same next token as a clean sequential decode of the same
+  prefix: **0 of 4**.
+- **Precision.** Plain `forward()` samples the bf16 copy of the row
+  (`_verify_window` writes `(bf16)last[i]` into `logits`), while speculation
+  commits fp32 argmaxes; a declined cycle falls back to `forward()` + `_sample`.
+  So one reply mixes two precisions, and where depends on the drafter (MTP's
+  lookup misses decline more). fp32-vs-bf16 flips: 3 of 280 rows, all at
+  margin <= 0.125.
+
+The width result is the important one: **fp32 everywhere would not fix it**,
+because the batch's fp32 rows themselves depend on `L`. Bit-identical
+`spec == plain` needs per-row lm_head/attention; the engine's own numbers put
+that at ~204 ms against 29 ms per verify dispatch, which is the trade
+speculation exists to avoid.
+
+Consequences, all at T=0, same prompt (8 044 tokens after the fenced request,
+`presence 0`, no thinking):
+
+- plain 6 018 chars / 15 NOTE, DFlash2 8 637 / 19, MTP 6 087 / 15; plain vs
+  DFlash2 share a **432-char** prefix, MTP vs DFlash2 diverge at 190.
+- llama.cpp (`UD-Q4_K_XL`, `prompt_tokens` 8 044, same template) gives a third
+  answer: 3 424 chars / 6 NOTE, and it answers in Russian on the English
+  system prompt.
+- Byte-identical A/Bs therefore hold only **within** one configuration
+  (headpar on/off, lq8 vs lq16, rebuilt vs stock frontend). The drafter and the
+  spec/plain switch are part of the configuration, not a free variable.
+
+Policy: quality runs use plain decoding (`FLM_DISABLE_SPECULATION=1`);
+throughput runs use speculation; A/B only spec-vs-spec, and never compare the
+answer text across drafters, quantizations or the spec/plain switch.
