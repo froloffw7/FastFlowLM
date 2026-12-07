@@ -23,6 +23,9 @@
 #include "metrices.hpp"
 #include "seq_gen.hpp"
 #include "cpu_ref_attention.hpp"
+#if defined(TQ4_KV)
+#include "verify/npu/tq4_plane.hpp"
+#endif
 
 namespace po = boost::program_options;
 
@@ -88,7 +91,11 @@ int main(int argc, char **argv) {
 
     buffer<bf16> o_0  = app_0.create_bo_buffer<bf16>(O_VOLUME);
     buffer<bf16> q_0  = app_0.create_bo_buffer<bf16>(Q_VOLUME);
+#if defined(TQ4_KV)
+    buffer<bf16> kv_0 = app_0.create_bo_buffer<bf16>(2 * (size_t)L_padded * 272);
+#else
     buffer<bf16> kv_0 = app_0.create_bo_buffer<bf16>(K_VOLUME + V_VOLUME);
+#endif
 
     // -------------------------------------------------------------------------
     // Synthesize q / k / v.
@@ -167,19 +174,62 @@ int main(int argc, char **argv) {
 
     header_print("info", "Finished generating inputs");
 
+#if defined(TQ4_KV)
+    // The kernel expects q in the stored (rotated) domain, and the packed KV
+    // planes carry Lloyd-Max centroids; cpu_ref must run on the reconstructions.
+    std::vector<bf16> q_rot = q_host;
+    static const float CB4[16] = {
+        -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+         0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+    };
+    for (int t = 0; t < L_padded; t++)
+        for (int h = 0; h < NUM_ATTN_HEADS; h++) {
+            float vv[256];
+            for (int c = 0; c < 256; c++) vv[c] = (float)q_host[(size_t)t * DQ + (size_t)h * 256 + c];
+            qwen38::tq4::to_domain(vv, 256, 0x1234u);
+            for (int c = 0; c < 256; c++) q_rot[(size_t)t * DQ + (size_t)h * 256 + c] = (bf16)vv[c];
+        }
+
+    std::vector<uint8_t> kp((size_t)L_padded * 544), vp((size_t)L_padded * 544);
+    auto pack_plane = [&](std::vector<bf16>& plane, std::vector<uint8_t>& out) {
+        for (int t = 0; t < L_padded; t++)
+            for (int h = 0; h < NUM_KV_HEADS; h++) {
+                float vv[256], cc[256], rms;
+                bf16* src = plane.data() + (size_t)t * DK + (size_t)h * 256;
+                for (int c = 0; c < 256; c++) vv[c] = (float)src[c];
+                uint8_t* row = out.data() + (size_t)t * 544 + (size_t)h * 136;
+                qwen38::tq4::pack_row(vv, 0x1234u, CB4, row);
+                qwen38::tq4::unpack_row(row, CB4, cc, &rms);
+                qwen38::tq4::from_domain(cc, 256, 0x1234u);
+                for (int c = 0; c < 256; c++) src[c] = (bf16)(cc[c] * rms);
+            }
+    };
+    pack_plane(k_host, kp);
+    pack_plane(v_host, vp);
+
+    q_0.copy_from(q_rot.data() + (size_t)L_begin * DQ, (size_t)L_padded * DQ - (size_t)L_begin * DQ);
+    q_0.sync_to_device();
+#else
     q_0.copy_from(q_host.data() + (size_t)L_begin * DQ, (size_t)L_padded * DQ - (size_t)L_begin * DQ);
     q_0.sync_to_device();
+#endif
 
     // KV cache: two contiguous planes, [L_padded][DK] then [L_padded][DV],
     // token-major with the kv heads side by side inside a row -- so
     // k_at(t) = t*DK and v_at(t) = L_padded*DK + t*DV.  Same layout as
     // ../MTP_decoding, ../gated_attention_verify and the DLL's
     // q38npu::attn_layout; seq_gen.hpp derives every kv descriptor from it.
+#if defined(TQ4_KV)
+    memcpy((uint8_t*)kv_0.data(), kp.data(), kp.size());
+    memcpy((uint8_t*)kv_0.data() + kp.size(), vp.data(), vp.size());
+    kv_0.sync_to_device();
+#else
     const size_t k_at = 0;
     const size_t v_at = (size_t)L_padded * DK;
     memcpy(kv_0.data() + k_at, k_host.data(), (size_t)L_padded * DK * sizeof(bf16));
     memcpy(kv_0.data() + v_at, v_host.data(), (size_t)L_padded * DV * sizeof(bf16));
     kv_0.sync_to_device();
+#endif
 
     time_utils::time_with_unit npu_time = {0.0, "us"};
     header_print("info", "Running kernel with bare call (direct based).");
