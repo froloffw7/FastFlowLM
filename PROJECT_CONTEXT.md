@@ -483,3 +483,26 @@ Consequences, all at T=0, same prompt (8 044 tokens after the fenced request,
 Policy: quality runs use plain decoding (`FLM_DISABLE_SPECULATION=1`);
 throughput runs use speculation; A/B only spec-vs-spec, and never compare the
 answer text across drafters, quantizations or the spec/plain switch.
+
+### L=12/16: the cache side is ready, the drafter is the gate (2026-12-07)
+
+`npu_delta_layer` keeps window 0's arena and conv-out (`6dd6be49`), so a tiled
+verify window lifts an accepted prefix up to one tile instead of re-prefilling
+it through all 64 layers; a wider commit still rolls back. A 12-row verify
+with a forced partial accept lands on the same next token as a clean
+sequential decode -- 9 windows, 0 flips (`tools/l1_vs_l8.cpp`).
+
+It cannot be used end to end: every drafter clamps the depth at 7 --
+`speculate_lookup`'s `spec_mod->max_steps()`, and `npu_lm_head_8::ROWS - 1` for
+the lookup and DFlash2 paths. Probe on 400 tokens of `word-switcher.cpp`,
+16 cycles, greedy:
+
+| drafter | k asked | accepted/cycle | t/s |
+|---|---|---|---|
+| MTP head | 7 | 2.62 | 3.80 |
+| MTP head | 11 | 2.62 (clamped to 7) | 3.81 |
+| DFlash2 | 7 | **3.50** | **4.21** |
+
+So L=12/16 needs an 11-step MTP head or a 12-row DFlash2 block first, and the
+L=12 kernel tile swap after that. Until one exists the lift stays dormant, and
+the measured win is the drafter: DFlash2 over the MTP head.

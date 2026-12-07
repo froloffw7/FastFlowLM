@@ -26,8 +26,10 @@
 #include "lm_config.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <string>
@@ -97,7 +99,6 @@ int main(int argc, char** argv) {
 
     std::vector<int> all = read_ids(argv[3]);
     std::printf("ids: %zu tokens, window %d, step %d\n", all.size(), window, step);
-
     flm_rt::device      npu_dev(0);
     npu_xclbin_manager  npu_mgr(npu_device::device_npu2, &npu_dev, false);
     qwen3_8mtp_npu      engine(config, &npu_mgr, 4096);
@@ -108,11 +109,54 @@ int main(int argc, char** argv) {
     std::printf("weights loaded\n");
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
+    // spec mode: <ids> spec <prefix> <cycles> <k>
+    if (argc > 7 && std::strcmp(argv[4], "spec") == 0) {
+        const int prefix = std::atoi(argv[5]);
+        const int cycles = std::atoi(argv[6]);
+        const int k      = std::atoi(argv[7]);
+        int eos = -1;
+        if (config._json_config.contains("eos_token_id")) {
+            const auto& e = config._json_config["eos_token_id"];
+            if (e.is_number_integer()) eos = e.get<int>();
+            else if (e.is_array() && !e.empty()) eos = e[0].get<int>();
+        }
+
+        std::vector<int> pre(all.begin(), all.begin() + prefix);
+        engine.clear_context();
+        buffer<bf16> lg = engine.prefill(pre, nullptr);
+        int last = argmax_bf16(lg.data(), (int)lg.size(), nullptr);
+
+        int total = 0, accepted = 0, cyc = 0, declined = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < cycles && last != eos; i++) {
+            std::vector<int> ac = engine.speculate(last, k);
+            if (ac.empty()) {
+                buffer<bf16> y = engine.forward(last);
+                last = argmax_bf16(y.data(), (int)y.size(), nullptr);
+                total += 1;
+                declined++;
+            }
+            else {
+                total += (int)ac.size();
+                accepted += (int)ac.size() - 1;
+                cyc++;
+                last = ac.back();
+            }
+        }
+        const double s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::printf("spec k=%d prefix=%d: %d cycles, %.2f accepted/cycle, %d declines, "
+                    "%d tokens, %.2f t/s\n",
+                    k, prefix, cyc, cyc ? (double)accepted / cyc : 0.0, declined, total, total / s);
+        std::printf("engine: %s\n", engine.speculation_stats().c_str());
+        return 0;
+    }
+
     int checked = 0, flips = 0, near = 0, tail_checked = 0, tail_flips = 0;
+    float min_margin = 1e30f;
+    std::map<int, int> margin_buckets;
     int width_checked = 0, width_flips = 0;
     int tiled_checked = 0, tiled_flips = 0;
-    float min_margin = 1e30f;
-    std::map<int, int> margin_buckets;   // bucket index -> count
     for (int start = 0; (size_t)start + window + 8 <= all.size(); start += step) {
         std::vector<int> pre(all.begin() + start, all.begin() + start + window);
         std::vector<int> batch(all.begin() + start + window, all.begin() + start + window + 8);
