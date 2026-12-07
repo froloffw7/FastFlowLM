@@ -337,13 +337,21 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
         
         with block[1]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_0, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            if os.environ.get("ATTN_TQ4"):
+                aie.dma_bd(in_buffer_0, offset = 0, len = 8704,
+                           dimensions = [(128, 68), (68, 1)])
+            else:
+                aie.dma_bd(in_buffer_0, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[2])
         
         with block[2]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_1, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            if os.environ.get("ATTN_TQ4"):
+                aie.dma_bd(in_buffer_1, offset = 0, len = 8704,
+                           dimensions = [(128, 68), (68, 1)])
+            else:
+                aie.dma_bd(in_buffer_1, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[1])
         
@@ -352,13 +360,21 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
         
         with block[4]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_0, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            if os.environ.get("ATTN_TQ4"):
+                aie.dma_bd(in_buffer_0, offset = 8704, len = 8704,
+                           dimensions = [(128, 68), (68, 1)])
+            else:
+                aie.dma_bd(in_buffer_0, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[5])
         
         with block[5]:
             lock_acquire(in_prod_lock, 1)
-            aie.dma_bd(in_buffer_1, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            if os.environ.get("ATTN_TQ4"):
+                aie.dma_bd(in_buffer_1, offset = 8704, len = 8704,
+                           dimensions = [(128, 68), (68, 1)])
+            else:
+                aie.dma_bd(in_buffer_1, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[4])
         
@@ -373,7 +389,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
                 # K and V are two planes 32768 elements apart in the MT; each
                 # holds 8 packed chunks of 16 keys (1088 elements).
                 aie.dma_bd(in_buffer_0, offset = 0, len = 17408,
-                           dimensions = [(2, 32768), (8, 1088), (4, 272), (272, 1)])
+                           dimensions = [(2, 8704), (8, 1088), (4, 272), (272, 1)])
             else:
                 aie.dma_bd(in_buffer_0, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
             lock_release(in_prod_lock, 2)
@@ -383,7 +399,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             lock_acquire(in_cons_lock, 2)
             if os.environ.get("ATTN_TQ4"):
                 aie.dma_bd(in_buffer_1, offset = 0, len = 17408,
-                           dimensions = [(2, 32768), (8, 1088), (4, 272), (272, 1)])
+                           dimensions = [(2, 8704), (8, 1088), (4, 272), (272, 1)])
             else:
                 aie.dma_bd(in_buffer_1, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
             lock_release(in_prod_lock, 2)
