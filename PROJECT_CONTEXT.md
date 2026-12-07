@@ -506,3 +506,23 @@ the lookup and DFlash2 paths. Probe on 400 tokens of `word-switcher.cpp`,
 So L=12/16 needs an 11-step MTP head or a 12-row DFlash2 block first, and the
 L=12 kernel tile swap after that. Until one exists the lift stays dormant, and
 the measured win is the drafter: DFlash2 over the MTP head.
+
+### M=8 fused projections: the CT budget closes both routes (2026-12-07)
+
+The verify layer's M=512 projections cost 773-808 ms of the 2679 ms 100k pass;
+an M=8 engine would cut them to ~173. Two fused designs were checked:
+
+- **Static 16/16 split.** The prefill core is 4 CUs x 8 CTs and splits the 24 q
+  heads over the CUs (`prefill_attn_sequence.cpp`: `Passes = Heads/num_cu = 6`).
+  Two CUs mean 12 passes, so the attention phase doubles: 1345 -> 2690 ms
+  against a 600 ms projection saving -- 1.71 vs 2.19 t/s.
+- **Per-CT mode** (both kernels on every CT, selected by a mode RTP). A
+  dispatcher prototype builds and links (`/tmp/opencode/dispatch_proto`,
+  `proto.xclbin` 7 857 B: two kernels in one core's ELF, `if (mode[0]==0)`).
+  But the buffers do not fit: attn ~52.8 KiB + proj ~25 KiB = **~77.8 KiB
+  against 64 KiB per CT**. Slimming y to bf16 (-8 KiB) and q to 16 rows per CT
+  (-8 KiB) reaches ~61.8 KiB with no headroom, and both cuts change numerics
+  or the pair mapping.
+
+So the fused unit is shelved unless the buffers are redesigned. The measured
+wins stay the drafter (DFlash2), `b_col` and selector top_k=8.
