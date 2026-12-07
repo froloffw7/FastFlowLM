@@ -20,8 +20,6 @@ extern "C" {
         bf16 *__restrict in_ping,
         bf16 *__restrict in_pong,
 #if defined(TQ4_KV)
-        const uint8_t * kq_packed,   ///< 4-bit K, rotated, 2 indices per byte
-        const bf16 * kq_rms,         ///< one RMS per key
         const bf16 * tq4_lut,        ///< 16 centroids
         bf16 * kq_scratch,           ///< lk x dh, dequantised block
 #endif
@@ -113,14 +111,21 @@ extern "C" {
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
 #if defined(TQ4_KV)
-                    // q arrives already in the stored (rotated) domain, so a
-                    // key is a LUT lookup: no WHT per key.
-                    for (int kk = 0; kk < lk; kk++) {
-                        const uint8_t* pk = kq_packed
-                            + (size_t)(block_location * lk + kk) * (dh / 2);
-                        for (int c = 0; c < dh; c++)
-                            kq_scratch[kk * dh + c] =
-                                tq4_lut[(pk[c >> 1] >> (4 * (c & 1))) & 0xF];
+                    // The in payload is `lk` packed rows of 136 B:
+                    // [0..128) 4-bit indices (rotated), [128..132) RMS f32.
+                    // q arrives already rotated, so a key is a LUT lookup.
+                    float rms_local[lk];
+                    {
+                        const uint8_t* rows = (const uint8_t*)k;
+                        for (int kk = 0; kk < lk; kk++) {
+                            const uint8_t* row = rows + (size_t)kk * 136;
+                            for (int c = 0; c < dh; c++)
+                                kq_scratch[kk * dh + c] =
+                                    tq4_lut[(row[c >> 1] >> (4 * (c & 1))) & 0xF];
+                            float r;
+                            __builtin_memcpy(&r, row + 128, sizeof(r));
+                            rms_local[kk] = r;
+                        }
                     }
                     k = kq_scratch;
 #endif
@@ -142,8 +147,7 @@ extern "C" {
                     for (int z = 0; z < lq; z++)
                         for (int kk = 0; kk < lk; kk++)
                             s[j * lq * lk + z * lk + kk] = (bf16)(
-                                (float)s[j * lq * lk + z * lk + kk]
-                                * (float)kq_rms[block_location * lk + kk]);
+                                (float)s[j * lq * lk + z * lk + kk] * rms_local[kk]);
 #endif
                     _lock_release(in_prod_lock);
                     apply_mask_and_get_max(s + j * lq * lk, m, pointer_block_inner_k, pointer_block_inner_q, pointer_block_inner_k_current);
