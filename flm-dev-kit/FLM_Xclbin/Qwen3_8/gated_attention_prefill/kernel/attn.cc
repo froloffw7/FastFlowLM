@@ -20,7 +20,6 @@ extern "C" {
         bf16 *__restrict in_ping,
         bf16 *__restrict in_pong,
 #if defined(TQ4_KV)
-        const bf16 * tq4_lut,        ///< 16 centroids
         bf16 * kq_scratch,           ///< lk x dh, dequantised block
 #endif
         bf16 * s,
@@ -116,12 +115,17 @@ extern "C" {
                     // q arrives already rotated, so a key is a LUT lookup.
                     float rms_local[lk];
                     {
+                        // Lloyd-Max 4-bit codebook, N(0,1); constant per model.
+                        const float cb[16] = {
+                            -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+                             0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+                        };
                         const uint8_t* rows = (const uint8_t*)k;
                         for (int kk = 0; kk < lk; kk++) {
                             const uint8_t* row = rows + (size_t)kk * 136;
                             for (int c = 0; c < dh; c++)
                                 kq_scratch[kk * dh + c] =
-                                    tq4_lut[(row[c >> 1] >> (4 * (c & 1))) & 0xF];
+                                    (bf16)cb[(row[c >> 1] >> (4 * (c & 1))) & 0xF];
                             float r;
                             __builtin_memcpy(&r, row + 128, sizeof(r));
                             rms_local[kk] = r;

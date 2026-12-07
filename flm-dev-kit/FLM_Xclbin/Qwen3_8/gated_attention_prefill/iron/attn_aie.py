@@ -1,6 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 import numpy as np
+import os
 import sys
 
 from ml_dtypes import bfloat16
@@ -19,6 +20,7 @@ from utils import dma_port, connect_port
 from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd
 
 def flow_arch():
+    TQ4 = bool(os.environ.get('ATTN_TQ4'))
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -61,7 +63,11 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
-            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
+            if TQ4:
+                scratch_ty = mctx.data_ty('scratch_ty', (lk, d), k_dtype)
+                mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, scratch_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
+            else:
+                mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_ct * 4 * d, T.bf16()), sym_visibility = "public")
