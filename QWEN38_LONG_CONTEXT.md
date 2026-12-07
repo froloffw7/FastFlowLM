@@ -432,6 +432,30 @@ The diagnostic engine now:
   after a post-draft short return, instead of declining for the rest of the
   turn.
 
+### 4.13 TurboQuant upside: the attention stage is KV-stream-bound (2026-12-07)
+
+4.10 priced a 4x KV cut at "5-10% end to end" because it puts attention at ~20%
+of the warm cycle. The 100k map and the row-bound A/B say otherwise:
+
+- 100k warm, `PREFILL_PROFILE=1`, hybrid at L=8: `attn:gate` is 84.1 ms/layer and
+  the attention stage is 2154 ms of the 2679 ms pass.
+- It is device time: 16.8 device / 0.9 host ms/layer at 17k, ~98% device at
+  100k (`ab100_hp_server.log`).
+- Row-bound (`L_valid`) saved only 16.66 -> 16.21 ms/layer (-1.4%). The skipped
+  CTs still drain the KV locks, so that saving is the q-row compute alone:
+  **~1-2% of the stage. ~99% is the key stream pacing the round.**
+- 17k -> 100k is 16.7 -> 84.1 ms/layer, 5.0x for 5.8x keys: linear in KV bytes.
+
+So a 4x smaller KV row targets the dominant term, not 20% of it: at 100k
+`attn:gate` 1345 ms could fall toward ~350-500 ms even after the LUT dequant,
+i.e. the pass 2679 -> ~1700-1900 ms and 2.19 -> ~3.0-3.4 t/s. The kernel must
+keep the compact row inside the memtile->CT broadcast and dequant per CT;
+dequantising into the shared path first would put the bytes back.
+
+Quality is already gated (4.11). What is left is the kernel: WHT + Lloyd-Max
+LUT on the KV write, dequant/QJL in the score/AV path, a compact KV layout and
+the replay BDs.
+
 ## 5. Operating recipe
 
 ```bash
@@ -557,9 +581,9 @@ delta weight stream is fixed), not about the verify shape:
       DFlash2 **2.17 t/s / 0** with the request model set to
       `qwen3.8-dflash2:27b`. The engine now labels `lookup` and counts the
       reasons; the MTP path realigns/crops a head that ran ahead.
-- [ ] TurboQuant AIE kernel: deferred. Quality gate passes, but the production
-      win is bcol+top8 and memory/slots are not constrained at 64 GB. Revisit
-      only if the 8.2 GiB slot becomes a limit; then prototype 4-bit first.
+- [ ] TurboQuant AIE kernel: **now justified** -- the attention stage is ~99%
+      KV-stream (4.13), so a 4-bit KV row targets the dominant term, not the
+      ~20% 4.10 assumed. Quality is gated (4.11). Prototype 4-bit first.
 - [ ] TurboQuant 3-bit 100k gate: only if the kernel/memory case appears.
 - [ ] Kernel work deferred: lower-bit weights, Qwen3.6-MoE Q8_0.
 
