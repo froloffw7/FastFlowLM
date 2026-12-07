@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
 
     int checked = 0, flips = 0, near = 0, tail_checked = 0, tail_flips = 0;
     int width_checked = 0, width_flips = 0;
+    int tiled_checked = 0, tiled_flips = 0;
     float min_margin = 1e30f;
     std::map<int, int> margin_buckets;   // bucket index -> count
     for (int start = 0; (size_t)start + window + 8 <= all.size(); start += step) {
@@ -187,6 +188,43 @@ int main(int argc, char** argv) {
                             start, i, g8[i], g2[i]);
             }
         }
+
+        // arm F: a 12-row verify (tiled 8 + 4) with a partial accept that fits
+        // the first tile. The lifted state must match a clean sequential decode
+        // of the same prefix -- that is the tiled commit.
+        if ((size_t)start + window + 12 <= all.size()) {
+            std::vector<int> b12(all.begin() + start + window,
+                                 all.begin() + start + window + 12);
+            engine.clear_context();
+            engine.prefill(pre, nullptr);
+            std::vector<int> d11(b12.begin() + 1, b12.end()), gl;
+            engine.prefill_verify(b12, d11, gl);
+            std::vector<int> bad12(b12.begin() + 1, b12.end());
+            for (int i = 0; i < 11; i++) bad12[i] = gl[i];
+            bad12[3] = (bad12[3] + 7) % 1000;
+
+            engine.clear_context();
+            engine.prefill(pre, nullptr);
+            std::vector<int> g12;
+            const int acc12 = engine.prefill_verify(b12, bad12, g12);
+            const int commit12 = std::min(acc12 + 1, 12);
+            const int next2 = all[start + window + 12];
+            buffer<bf16> t1 = engine.forward(next2);
+            const int a2 = argmax_bf16(t1.data(), (int)t1.size(), nullptr);
+
+            engine.clear_context();
+            engine.prefill(pre, nullptr);
+            for (int i = 0; i < commit12; i++) engine.forward(b12[i]);
+            buffer<bf16> t2 = engine.forward(next2);
+            const int b2 = argmax_bf16(t2.data(), (int)t2.size(), nullptr);
+
+            tiled_checked++;
+            if (a2 != b2) {
+                tiled_flips++;
+                std::printf("TILED start %d: commit %d (accepted %d), next %d vs %d\n",
+                            start, commit12, acc12, a2, b2);
+            }
+        }
         if ((start / step) % 10 == 0)
             std::printf("  .. start %d: %d checked, %d flips, min margin %.5f\n",
                         start, checked, flips, min_margin);
@@ -195,6 +233,7 @@ int main(int argc, char** argv) {
                 checked, flips, near);
     std::printf("tail-independence: %d rows, %d flips\n", tail_checked, tail_flips);
     std::printf("width L=8 vs L=2 (fp32 both): %d rows, %d flips\n", width_checked, width_flips);
+    std::printf("tiled L=12 commit vs sequential: %d windows, %d flips\n", tiled_checked, tiled_flips);
     std::printf("margins: <0.02 %d, <0.05 %d, <0.10 %d, <0.25 %d, rest %d; min %.6f\n",
                 margin_buckets[0], margin_buckets[1], margin_buckets[2],
                 margin_buckets[3], margin_buckets[4], min_margin);

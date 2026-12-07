@@ -207,6 +207,14 @@ public:
         kv_.sync_to_device();
 
         arena_stage_.assign((size_t)t.v_heads * t.L_TOKENS * t.arena_block, (bf16)0);
+
+        // A tiled pass (L > L_TOKENS) runs more than one window and the BOs
+        // keep the last one. A partial commit usually lands inside the first
+        // tile, so keep window 0's arena and conv-out as well: one arena plus
+        // one conv-out block per layer (~600 KB) against re-prefilling the
+        // accepted tokens through all 64 layers.
+        arena_first_.assign(arena_stage_.size(), (bf16)0);
+        conv_first_.assign(t.conv_out_words, (bf16)0);
     }
 
     ~npu_delta_layer() override { _join(); }
@@ -257,6 +265,16 @@ public:
 
             DPROF_V(delta_carry_us, _carry_conv(n); _stage_arena(); cpu_.advance(n));
 
+            // Window 0 of a tiled pass: the BOs move on to the next window,
+            // so keep what a partial commit may reach back to. Copied before
+            // the fold is handed off (it reads arena_stage_, not these).
+            if (base == 0 && L > t.L_TOKENS) {
+                std::memcpy(arena_first_.data(), arena_stage_.data(),
+                            arena_stage_.size() * sizeof(bf16));
+                std::memcpy(conv_first_.data(), kv_.data() + t.conv_out_offset,
+                            conv_first_.size() * sizeof(bf16));
+            }
+
             // Everything the fold reads is now off the BOs: the arena is in
             // arena_stage_ and S_0 is cpu_'s own heap. So the next layer may
             // dispatch immediately, and this layer's BOs are not touched again
@@ -268,10 +286,12 @@ public:
                 _replay(n);
         }
 
-        // How far back `commit_prefix()` may reach. `arena_stage_` and the
-        // conv-out block hold the LAST tile only, so a window that tiled has
-        // no recoverable prefix and says so rather than folding the wrong rows.
-        last_window_ = (L <= t.L_TOKENS) ? L : -1;
+        // How far back `commit_prefix()` may reach. A single-window pass keeps
+        // everything. A tiled pass keeps the last tile in the BOs and window 0
+        // in arena_first_ / conv_first_, so any accept length that fits one
+        // tile is recoverable; `prefill_verify` takes this path only then.
+        tiled_        = L > t.L_TOKENS;
+        last_window_  = tiled_ ? t.L_TOKENS : L;
     }
 
     void reset() override { _join(); cpu_.reset(); last_window_ = -1; }
@@ -348,19 +368,27 @@ public:
         cpu_.load_state(shadow_[qwen38::slot_index(slot)].data());
         if (accept_len == 0) return;          // exactly restore_state()
 
-        _carry_conv(accept_len);
+        // A tiled pass keeps window 0 separately (see forward()), so a commit
+        // that fits one tile folds from those bytes; the live BOs hold the last
+        // tile and would be the wrong rows.
+        const bool from_first = tiled_;
+        if (from_first) _carry_conv_from(conv_first_.data(), accept_len);
+        else            _carry_conv(accept_len);
         cpu_.advance(accept_len);
-        if (eng_->overlap)
+        if (eng_->overlap) {
+            const bf16* arena = from_first ? arena_first_.data() : nullptr;
             replay_ = std::async(std::launch::async,
-                                 [this, accept_len] { _replay(accept_len); });
-        else
-            _replay(accept_len);
+                                 [this, accept_len, arena] { _replay(accept_len, arena); });
+        }
+        else {
+            _replay(accept_len, from_first ? arena_first_.data() : nullptr);
+        }
     }
-    // A tiled window (L > L_TOKENS) leaves last_window_ = -1: `arena_stage_`
-    // and the conv-out block hold the last tile only, so there is no staged
-    // arena for the accepted prefix. Report that instead of letting
-    // commit_prefix throw -- the verifier then takes the rollback + re-prefill
-    // path, which is slower but correct. At L <= L_TOKENS this is still true.
+    // A tiled window (L > L_TOKENS) keeps window 0 in arena_first_ /
+    // conv_first_, so commits up to one tile are still recoverable; a wider
+    // one would need every window's arena and takes the rollback +
+    // re-prefill path instead. `prefill_verify` only enters this path when
+    // the commit fits a tile, so the reach is one tile on a tiled pass.
     bool can_commit_prefix() const override { return last_window_ >= 0; }
 
     // ---- accessors ---------------------------------------------------------
@@ -489,8 +517,15 @@ private:
     /// value there and this does not.
     void _carry_conv(int n) {
         const delta_verify_layout& t = eng_->t;
+        _carry_conv_from(kv_.data() + t.conv_out_offset, n);
+    }
+
+    /// Same, from an explicit conv-out block: window 0 of a tiled pass lives
+    /// in `conv_first_` after the loop moved the BOs on.
+    void _carry_conv_from(const bf16* block, int n) {
+        const delta_verify_layout& t = eng_->t;
         const size_t CD = (size_t)t.conv_dim;
-        const bf16* out = kv_.data() + t.conv_out_offset + t.conv_out_at(n);
+        const bf16* out = block + t.conv_out_at(n);
         std::vector<float>& win = cpu_.conv_window_mut();
         std::fill(win.begin(), win.begin() + CD, 0.0f);
         q38simd::bf16_to_f32(win.data() + CD, out,
@@ -515,7 +550,9 @@ private:
     }
 
     /// Fold the staged arena into the CPU layer's state, in place.
-    void _replay(int n) { _fold(cpu_.recurrent_state_mut().data(), n); }
+    void _replay(int n, const bf16* arena = nullptr) {
+        _fold(cpu_.recurrent_state_mut().data(), n, arena);
+    }
 
     /// The delta rule over `n` tokens of the staged arena, for every head.
     ///
@@ -530,11 +567,11 @@ private:
     /// reproduces none of the layer's arithmetic except the fold itself, and a
     /// disagreement with the CPU reference is a fold bug or an arena bug and
     /// cannot be a conv or gate bug.
-    void _fold(float* S_all, int n) const {
+    void _fold(float* S_all, int n, const bf16* arena_override = nullptr) const {
         const delta_verify_layout& t = eng_->t;
         const int dk = t.qk_head_dim, dv = t.v_head_dim;
         const size_t count = (size_t)dk * dv;
-        const bf16* arena = arena_stage_.data();
+        const bf16* arena = arena_override ? arena_override : arena_stage_.data();
 
 #pragma omp parallel
         {
@@ -588,6 +625,11 @@ private:
 
     /// The arena, off the BO. Sized once; `_fold()` is the only reader.
     std::vector<bf16>     arena_stage_;
+    /// Window 0 of a tiled pass, kept for `commit_prefix()`: the live BOs hold
+    /// the last window, and a partial accept usually lands inside the first.
+    std::vector<bf16>     arena_first_;
+    std::vector<bf16>     conv_first_;
+    bool                  tiled_ = false;   ///< forward() ran more than one window
     mutable std::future<void> replay_;
 
     /// Tokens the last `forward()` window ran, or -1 if it tiled. The ceiling

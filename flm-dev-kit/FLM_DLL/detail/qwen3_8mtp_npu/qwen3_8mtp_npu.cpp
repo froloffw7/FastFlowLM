@@ -1028,7 +1028,11 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
     spec_last_replay_us = 0;
     if (commit < L) {
         const time_utils::time_point t_replay0 = time_utils::now();
-        if (verify_mod->can_commit_prefix()) {
+        // A tiled verify window (L > ROWS) keeps window 0 separately, so a
+        // commit that fits one tile lifts from it. A wider commit has no
+        // per-window arena and takes the rollback path below.
+        if (verify_mod->can_commit_prefix() &&
+            commit <= (int)q38npu::npu_lm_head_8::ROWS) {
             // Keep the accepted rows where the batch already put them. The
             // attention caches need only their cursor moved; the delta-net
             // conv windows and recurrent states are re-derived from the
