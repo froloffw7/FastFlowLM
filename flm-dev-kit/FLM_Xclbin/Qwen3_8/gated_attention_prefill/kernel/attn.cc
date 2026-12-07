@@ -19,6 +19,12 @@ extern "C" {
         bf16 *__restrict q,
         bf16 *__restrict in_ping,
         bf16 *__restrict in_pong,
+#if defined(TQ4_KV)
+        const uint8_t * kq_packed,   ///< 4-bit K, rotated, 2 indices per byte
+        const bf16 * kq_rms,         ///< one RMS per key
+        const bf16 * tq4_lut,        ///< 16 centroids
+        bf16 * kq_scratch,           ///< lk x dh, dequantised block
+#endif
         bf16 * s,
         bf16 * m,
         float * y,
@@ -106,6 +112,18 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
+#if defined(TQ4_KV)
+                    // q arrives already in the stored (rotated) domain, so a
+                    // key is a LUT lookup: no WHT per key.
+                    for (int kk = 0; kk < lk; kk++) {
+                        const uint8_t* pk = kq_packed
+                            + (size_t)(block_location * lk + kk) * (dh / 2);
+                        for (int c = 0; c < dh; c++)
+                            kq_scratch[kk * dh + c] =
+                                tq4_lut[(pk[c >> 1] >> (4 * (c & 1))) & 0xF];
+                    }
+                    k = kq_scratch;
+#endif
                     if (valid_rows > 8) {
                         _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
                     } else if (valid_rows > 0) {
@@ -119,6 +137,14 @@ extern "C" {
                         for (int z = 0; z < lq; z++)
                             zero_vectorized<bf16, lk>(s + j * lq * lk + z * lk);
                     }
+#if defined(TQ4_KV)
+                    // q.k in the rotated domain is `dot * rms_k`.
+                    for (int z = 0; z < lq; z++)
+                        for (int kk = 0; kk < lk; kk++)
+                            s[j * lq * lk + z * lk + kk] = (bf16)(
+                                (float)s[j * lq * lk + z * lk + kk]
+                                * (float)kq_rms[block_location * lk + kk]);
+#endif
                     _lock_release(in_prod_lock);
                     apply_mask_and_get_max(s + j * lq * lk, m, pointer_block_inner_k, pointer_block_inner_q, pointer_block_inner_k_current);
                 }
