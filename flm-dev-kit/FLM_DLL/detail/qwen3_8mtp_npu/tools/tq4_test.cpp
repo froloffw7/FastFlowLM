@@ -11,6 +11,7 @@
 ///       -o /tmp/tq4_test
 
 #include "verify/npu/tq4.hpp"
+#include "verify/npu/tq4_plane.hpp"
 #include "verify/npu/tq_sim.hpp"
 #include "typedef.hpp"
 
@@ -48,13 +49,14 @@ int main() {
         qwen38::tq_sim::quantize_vector(vref, n, 4, seed);
 
         // ---- rotated path: pack, LUT dequant, q rotated once ---------------
-        uint8_t kp[n / 2], vp[n / 2];
-        const float rms_k = qwen38::tq4::pack(k, n, 4, seed, cb, kp);
-        const float rms_v = qwen38::tq4::pack(v, n, 4, seed, cb, vp);
+        uint8_t krow[qwen38::tq4::ROW_BYTES], vrow[qwen38::tq4::ROW_BYTES];
+        const float rms_k = qwen38::tq4::pack_row(k, seed, cb, krow);
+        const float rms_v = qwen38::tq4::pack_row(v, seed, cb, vrow);
 
-        float ck[n], cv[n], qd[n];
-        qwen38::tq4::unpack(kp, n, 4, cb, ck);
-        qwen38::tq4::unpack(vp, n, 4, cb, cv);
+        float ck[n], cv[n], qd[n], rk_stored = 0.0f;
+        qwen38::tq4::unpack_row(krow, cb, ck, &rk_stored);
+        qwen38::tq4::unpack_row(vrow, cb, cv, nullptr);
+        if (rk_stored != rms_k) { std::printf("rms header mismatch\n"); return 2; }
         qwen38::tq4::q_to_domain(q, n, seed, qd);
 
         double s_ref = 0.0, s_rot = 0.0, ny_ref = 0.0, ny_rot = 0.0;
