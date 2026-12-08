@@ -322,7 +322,8 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
     o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
 
-    in_prod_lock = aie.lock(mt, lock_id = 0, init = 4)
+    in_prod_lock = aie.lock(mt, lock_id = 0,
+                            init = 2 if os.environ.get("ATTN_TQ4") else 4)
     in_cons_lock = aie.lock(mt, lock_id = 1, init = 0)
 
     o_prod_lock_0 = aie.lock(mt, lock_id = 2, init = 2)
@@ -382,7 +383,7 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
             s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
         
         with block[7]:
-            lock_acquire(in_cons_lock, 2)
+            lock_acquire(in_cons_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
             if os.environ.get("ATTN_TQ4"):
                 # 16 chunks of 2176 B, 8 KiB apart; 1088 bf16 elements each,
                 # split 2 x 544 to stay inside the 10-bit dimension field.
@@ -392,17 +393,17 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
                            dimensions = [(2, 8704), (8, 1088), (4, 272), (272, 1)])
             else:
                 aie.dma_bd(in_buffer_0, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
-            lock_release(in_prod_lock, 2)
+            lock_release(in_prod_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
             aie.next_bd(block[8])
             
         with block[8]:
-            lock_acquire(in_cons_lock, 2)
+            lock_acquire(in_cons_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
             if os.environ.get("ATTN_TQ4"):
                 aie.dma_bd(in_buffer_1, offset = 0, len = 17408,
                            dimensions = [(2, 8704), (8, 1088), (4, 272), (272, 1)])
             else:
                 aie.dma_bd(in_buffer_1, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
-            lock_release(in_prod_lock, 2)
+            lock_release(in_prod_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
             aie.next_bd(block[7])
         
         with block[9]:
