@@ -526,3 +526,41 @@ an M=8 engine would cut them to ~173. Two fused designs were checked:
 
 So the fused unit is shelved unless the buffers are redesigned. The measured
 wins stay the drafter (DFlash2), `b_col` and selector top_k=8.
+
+## TurboQuant 4-bit KV: kernel complete, MT layout open (2026-12-08)
+
+The kernel side is done and gated; the unit's DMA layout is the only open
+item. Branch `tq4-kv`.
+
+**Proven.**
+
+- Rotated-domain arithmetic (`verify/npu/tq4.hpp`): q.k = (g q).c * rms and
+  y = f(sum p rms c), with g = W D / sqrt(n). Host gate against `tq_sim`:
+  worst 3.3e-4 of |q||k|, AV within bf16.
+- `tq4_aie.h` and the attention kernel's K and V paths compile for aie2p;
+  core text 13 088 B with TQ4.
+- A standalone unit (`/tmp/opencode/tq4_block`) runs the dequant on hardware:
+  **2.9e-7** against the CPU on real packed data.
+- Packed row format (`tq4_plane.hpp`): 136 B key row = 128 B indices + f32
+  rms + pad; 2176 B per 16-key chunk. The CT in buffers drop 16 KiB -> 4.3 KiB.
+- The TQ4 attention bitstream builds and fits: 468 762 B (base 298 778 B).
+- On the real unit the first K and V chunks match the host exactly
+  (0.1611 vs 0.1619, 0.4766 vs 0.4773).
+
+**Open: the MT -> CT window layout.** One merged [K|V] shim BD, one MT
+receiver per buffer and the lock counts recomputed (`e3096717`) make the run
+12 ms instead of a 62 s deadlock, but only the first 2176-byte chunk is
+non-zero; every later chunk's RMS reads 0, so the softmax denominator hits 0
+and the output is NaN. The MT write pattern `(128,136)` and the CT read
+pattern `(16,1088)` disagree beyond chunk 0.
+
+Next: dump the MT in-buffer (a debug BD or a kernel probe that reads raw
+addresses), compare with the expected 128 x 136 layout, and fix whichever side
+is wrong. Then the V path, cpu_ref A/B, and the 17k/100k measurement.
+
+**AIE/DMA gotchas paid for here.** A BD whose inner dimension is not a multiple
+of 8 bytes never completes (646 hung, 648 worked); the BD inner dimension is
+limited in bytes (544 bf16 elements = 1088 B rejected, 272 accepted); an
+`external_func` argument type must be the exact memref the CT buffers use; the
+kernel Makefile does not track `-D` flags, so switching KERNEL_ARGS needs
+`rm -rf build`; AIE C++ has no `sqrtf` and no calls (everything inlined).
