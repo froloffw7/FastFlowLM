@@ -391,7 +391,19 @@ Prefill TTFT ~3.7 s (same as stock), decode ~0.6 s/token (bf16 verify after the
 repack).  The TQ4 path is therefore active and coherent; the 4-bit prefill
 perturbs borderline tokens (17*23), as expected from the 0.9985 attention cos.
 
-**Environment caveat:** running the TQ tree and the stock tree at the same time
-(2 x 17 GB) got both OOM-killed, and the `amdxdna` device node (`/dev/accel`)
-did not come back; with no sudo/CAP_MKNOD no further NPU run was possible in
-that session.  Always kill the server before starting another one.
+Decisive control (same TQ4 xclbin, packing switched off with `FLM_TQ4=0`, so the
+kernel reads bf16 as slots):
+
+| run | "The secret word is BANANA..." |
+|---|---|
+| TQ4 xclbin, FLM_TQ4=0 | "I cannot provide the secret word." |
+| TQ4 xclbin, FLM_TQ4=1 | BANANA |
+| stock bf16 xclbin | BANANA |
+
+So the packing + q rotation are what make the TQ4 core work, and the quality on
+a context-recall task matches stock.
+
+**Environment note:** running the TQ tree and the stock tree at the same time
+(2 x 17 GB) got both OOM-killed; the `amdxdna` node disappeared and came back
+after a few minutes.  Run one `flm` instance at a time and kill it before the
+next start.
