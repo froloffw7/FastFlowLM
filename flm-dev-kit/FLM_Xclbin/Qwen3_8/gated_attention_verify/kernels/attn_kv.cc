@@ -4,6 +4,9 @@
 #include "lut_based_ops.h"
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
+#if defined(TQ4_KV)
+#include "tq4_aie.h"
+#endif
 
 typedef float y_acc_dtype;
 void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l);
@@ -103,12 +106,20 @@ void attn_kv(
         is_svc_ping = !is_svc_ping;
         bf16 *s = is_svc_ping ? s_ping : s_pong;
         bf16 *v = is_svc_ping ? v_ping : v_pong;
+#if defined(TQ4_KV)
+        tq4aie::dequant_slots(v, 16 * KV_HEADS_PER_CU * DH);
+#endif
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         calculate_l(s, c, l);
         attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c);
         _down_lock_release(s_prod_lock);
         _lock_release(v_prod_lock);
     }
+#if defined(TQ4_KV)
+    // y accumulated the rotated-domain V; one inverse WHT per query row, in
+    // place (y is float, no scratch).  Same 8x8-blocked rows as the prefill.
+    tq4aie::from_domain_rows(y, 8, DH, 0x1234u);
+#endif
 #if defined(__chess__)
     passThrough_aie<y_acc_dtype, bf16, 8*DH>(y, y_bf16);
 #else

@@ -37,6 +37,16 @@ inline bool enabled() {
     return on;
 }
 
+/// FLM_TQ4_VERIFY=1: the attention_layer.xclbin is also the TQ4 build, so the
+/// verify/decode path reads slots and the cache must stay packed (no repack).
+inline bool verify_tq4() {
+    static const bool on = [] {
+        const char* e = std::getenv("FLM_TQ4_VERIFY");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on;
+}
+
 constexpr int ROW_BYTES = 512;   ///< 256 slots x 2 B, the bf16 row width
 // The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the
 // 12-bit field covers [0, 16]: step 0.0039, relative error <= 0.4% at rms 0.5.

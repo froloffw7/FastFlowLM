@@ -1733,8 +1733,10 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
             std::to_string(MAX_L) + ")");
     const int ctx_before = current_context_length;
     const std::vector<int32_t> input_idx = get_input_idx(ids, nullptr);
-    // The verify/decode kernels read bf16 K/V; the prefill core leaves slots.
-    if (qwen38::tq4::enabled()) stack.to_bf16_attn_caches();
+    // A bf16 verify core needs the cache repacked; the TQ4 verify core reads
+    // the slots directly, so the cache stays packed.
+    if (qwen38::tq4::enabled() && !qwen38::tq4::verify_tq4())
+        stack.to_bf16_attn_caches();
     verify_mod->run(ids, input_idx.data());
     last_hidden     = verify_mod->hidden();
     last_window_len = n;

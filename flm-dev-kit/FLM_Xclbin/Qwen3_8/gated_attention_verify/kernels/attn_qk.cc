@@ -3,6 +3,9 @@
 #include "lut_based_ops.h"
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
+#if defined(TQ4_KV)
+#include "tq4_aie.h"
+#endif
 
 
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first);
@@ -101,6 +104,9 @@ void attn_qk(
         is_ksc_ping = !is_ksc_ping;
         bf16 *k = is_ksc_ping ? k_ping : k_pong;
         bf16 *s = is_ksc_ping ? s_ping : s_pong;
+#if defined(TQ4_KV)
+        tq4aie::dequant_slots(k, 16 * KV_HEADS_PER_CU * DH);
+#endif
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         bool is_first = (j == 0);
         // 0 for a chunk entirely past this token's keys: aie::le against idx

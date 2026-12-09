@@ -5,6 +5,9 @@
 #include "aie_kernel_utils.h"
 #include "typedef.hpp"
 #include "flm_rsqrt.h"
+#if defined(TQ4_KV)
+#include "tq4_aie.h"
+#endif
 
 #ifdef HAS_QK_NORM
 ///@brief pseduo rms norm: y = x * w
@@ -158,6 +161,11 @@ void pseduo_rope_kv(
         it_k += DH;
         it_qkv += DH;
     }
+#if defined(TQ4_KV)
+    // The cache stores packed slots; this is where the decode path writes its
+    // new rows.  Same layout the prefill host packer produces.
+    for (int h = 0; h < NUM_KV_HEADS; h++) tq4aie::pack_row_f32(k + h * DH);
+#endif
 
     // move v from qkv to v, N
     for (int i = 0; i < DV / 32; i++) {
@@ -166,6 +174,9 @@ void pseduo_rope_kv(
         it_v += 32;
         it_qkv += 32;
     }
+#if defined(TQ4_KV)
+    for (int h = 0; h < NUM_KV_HEADS; h++) tq4aie::pack_row_f32(v + h * DH);
+#endif
 }
 
 ///@brief q for one token: q_norm + rotate, per head, with the GQA padding zeroed.
@@ -198,6 +209,9 @@ void pseduo_rope_q(
             qk_norm(it_qkv, q_norm_weight);
             #endif
             apply_rope(it_q, it_qkv, cos_val, sin_val);
+#if defined(TQ4_KV)
+            tq4aie::rotate_row_f32(it_q);
+#endif
             it_q += DH;
             it_qkv += DH;
         }

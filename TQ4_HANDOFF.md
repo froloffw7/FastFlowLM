@@ -416,3 +416,28 @@ a context-recall task matches stock.
 (2 x 17 GB) got both OOM-killed; the `amdxdna` node disappeared and came back
 after a few minutes.  Run one `flm` instance at a time and kill it before the
 next start.
+
+### Verify/decode TQ4 port: implemented, opt-in, quality regression
+
+`gated_attention_verify` now has a TQ4 build (`-DTQ4_KV`, kernel changes only;
+the IRON and the RTP addresses 57344/36864 are unchanged):
+
+- `kernels/rope.cc`: packs the new K/V rows into slots (float scratch, one
+  rounding) and rotates each real q head into the stored domain.
+- `kernels/attn_qk.cc`: dequantises the K chunk in place.
+- `kernels/attn_kv.cc`: dequantises the V chunk and applies the blocked inverse
+  WHT to `y` (8 q-head rows, same 8x8 layout as the prefill).
+- Engine: `FLM_TQ4_VERIFY=1` keeps the cache packed and skips the repack;
+  without it the prefill-only path still runs (base verify xclbin + repack).
+
+Result with the full TQ4 decode path (`FLM_TQ4_VERIFY=1`): coherent, Paris
+correct, but **17*23 = 390** (stock/prefill-only 391) and BANANA -> BANANAS.
+A float q rotation did not change it, so the cause is not WHT precision: it is
+the 4-bit cache in decode itself (the prefill-only path decodes from bf16
+reconstructions and keeps 391).  Fixing it needs a better decode quantiser
+(codebook fitted to the real rotated distribution, more bits for V, or mixed
+bit-widths), not more rotation precision.  MTP_decoding would inherit the same
+regression, so its port is intentionally left until that is solved.
+
+The portable tree at `/tmp/opencode/flm_tq` is restored to the validated
+prefill-only configuration (base attention_layer.xclbin; 7/7 A/B).
