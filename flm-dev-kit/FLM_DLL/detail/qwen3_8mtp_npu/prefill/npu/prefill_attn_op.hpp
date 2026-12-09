@@ -24,6 +24,7 @@
 #define __QWEN3_8MTP_NPU_PREFILL_ATTN_OP_HPP__
 
 #include "prefill/npu/prefill_attn_sequence.hpp"
+#include "verify/npu/tq4_plane.hpp"
 #include "speculate/npu/mtp_weights.hpp"    // q38npu::mtp_layout
 #include "speculate/npu/proj_op.hpp"   // PROF8_DEV, host_par_min
 #include "common/cpu_simd.hpp"         // the vectorised fp32 <-> bf16 marshalling
@@ -140,10 +141,26 @@ public:
             // layers x L x 6144 per window, and it was the fpclassify
             // constructor one element at a time.
             const size_t n = (size_t)L * DQ_;
+            if (qwen38::tq4::enabled()) {
+                // The TQ4 core expects q in the stored (rotated) domain; the
+                // centroids live in that domain, so q is rotated head by head.
+                const int heads = (int)(DQ_ / 256);
 #pragma omp parallel for schedule(static) if (n >= q38npu::host_par_min())
-            for (int r = 0; r < L; r++)
-                q38simd::f32_to_bf16(qd + (size_t)r * DQ_,
-                                     q_rows + (size_t)r * DQ_, DQ_);
+                for (int r = 0; r < L; r++)
+                    for (int h = 0; h < heads; h++) {
+                        float vv[256];
+                        for (int c = 0; c < 256; c++)
+                            vv[c] = q_rows[(size_t)r * DQ_ + (size_t)h * 256 + c];
+                        qwen38::tq4::to_domain(vv, 256, 0x1234u);
+                        q38simd::f32_to_bf16(qd + (size_t)r * DQ_ +
+                                                 (size_t)h * 256, vv, 256);
+                    }
+            } else {
+#pragma omp parallel for schedule(static) if (n >= q38npu::host_par_min())
+                for (int r = 0; r < L; r++)
+                    q38simd::f32_to_bf16(qd + (size_t)r * DQ_,
+                                         q_rows + (size_t)r * DQ_, DQ_);
+            }
         }
         for (int r = L; r < L_pad; r++)
             std::memcpy(qd + (size_t)r * DQ_, qd + (size_t)(L - 1) * DQ_,

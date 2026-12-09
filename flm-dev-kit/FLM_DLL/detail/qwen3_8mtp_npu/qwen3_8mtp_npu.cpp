@@ -856,7 +856,16 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
     }
 
     time_utils::time_point start = time_utils::now();
+    const bool tq4 = qwen38::tq4::enabled();
+    if (tq4) {
+        // The prefill core reads packed slots. Repack anything a verify pass
+        // left in bf16 first (a rollback or a chunked insert can get here
+        // after decode), then let the 16 attention layers append packed rows.
+        stack.to_packed_attn_caches();
+        stack.set_tq4_write(true);
+    }
     prefill_mod->run(L_in);
+    if (tq4) stack.set_tq4_write(false);
     DEBUG_BLOCK(1,
         time_utils::time_with_unit d =
             time_utils::re_unit(time_utils::duration_us(start, time_utils::now()));
@@ -1330,6 +1339,10 @@ std::vector<int> qwen3_8mtp_npu::Impl::mtp_catch_up_window(int last_token,
 }
 
 std::vector<int> qwen3_8mtp_npu::Impl::speculate(int last_token, int max_draft) {
+    if (qwen38::tq4::enabled())
+        throw std::runtime_error(
+            "FLM_TQ4=1 currently covers prefill only: the MTP draft and decode "
+            "cores read bf16 K/V. Run with FLM_DISABLE_SPECULATION=1.");
     std::vector<int> committed = speculate_inner(last_token, max_draft);
     if (committed.empty()) spec_declines++;
     return committed;
@@ -1720,6 +1733,8 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
             std::to_string(MAX_L) + ")");
     const int ctx_before = current_context_length;
     const std::vector<int32_t> input_idx = get_input_idx(ids, nullptr);
+    // The verify/decode kernels read bf16 K/V; the prefill core leaves slots.
+    if (qwen38::tq4::enabled()) stack.to_bf16_attn_caches();
     verify_mod->run(ids, input_idx.data());
     last_hidden     = verify_mod->hidden();
     last_window_len = n;

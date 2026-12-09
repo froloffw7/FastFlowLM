@@ -338,3 +338,60 @@ saved base one, and the run passes (cos 0.998517, 8.5-9.5 ms over two runs).
 
 Always build with `rm -rf build` after touching IRON: an incremental build can
 silently keep a stale dataflow that no longer matches the sources.
+
+---
+
+## Session 4 (2026-12-09): TQ4 inside `flm` (prefill-only package)
+
+A portable HRX tree with the TQ4 prefill core was built and run on the real
+Qwen3.8-27B model.  Engine integration (all gated by `FLM_TQ4`, off by default):
+
+- `verify/npu/attn_layer.hpp`: `append_rows()` packs each K/V head into slots
+  when the prefill module is writing; `to_packed()` / `to_bf16()` switch the 16
+  attention caches between slots and bf16 at phase changes; `set_tq4_write()`.
+- `prefill/npu/prefill_attn_op.hpp`: q is rotated per head (`to_domain`,
+  seed 0x1234) before the dispatch, matching the kernel's inverse transform.
+- `common/layer_stack.hpp`: the three helpers over the 16 layers.
+- `qwen3_8mtp_npu.cpp`: prefill packs + writes packed; `_verify_window` unpacks
+  before the bf16 verify/decode kernel; `speculate()` refuses to run (the MTP
+  draft cores read bf16 K/V).
+
+Run recipe (one instance at a time -- the model is 17 GB, two instances OOM):
+
+```
+# 1) TQ4 xclbin (423706 B)
+cd flm-dev-kit/FLM_Xclbin/Qwen3_8/gated_attention_prefill
+ATTN_TQ4=1 make bitstream MODEL_TYPE=QWEN3_8_27B \
+  KERNEL_ARGS="-DMODEL_TYPE=QWEN3_8_27B -DTQ4_KV"
+
+# 2) HRX engine libs
+cd flm-dev-kit/FLM_DLL && FLM_USE_HRX=1 bash build.sh
+
+# 3) portable tree
+cmake --install ../src/build --prefix /tmp/opencode/flm_tq
+cd /tmp/opencode/flm_tq
+mv flm flm-real; cp flm-wrapper.sh flm; chmod +x flm
+cp <attn.xclbin> xclbins/Qwen3.8-27B-NPU2/attention_prefill.xclbin
+cp <FLM_DLL/build/lib/libqwen3_8mtp_npu.so> lib/
+# wrapper: export FLM_TQ4=1 and FLM_DISABLE_SPECULATION=1
+
+FLM_MODEL_PATH=/home/opencode/models ./flm serve qwen3.8-mtp:27b -p 52630
+```
+
+Results (greedy, temperature 0, `FLM_DISABLE_SPECULATION=1`):
+
+| prompt | TQ4 | stock |
+|---|---|---|
+| capital of France | Paris | Paris |
+| 2+2 | 4 | 4 |
+| 17*23 | 390 | 391 |
+| four-line autumn poem | coherent, different text | coherent |
+
+Prefill TTFT ~3.7 s (same as stock), decode ~0.6 s/token (bf16 verify after the
+repack).  The TQ4 path is therefore active and coherent; the 4-bit prefill
+perturbs borderline tokens (17*23), as expected from the 0.9985 attention cos.
+
+**Environment caveat:** running the TQ tree and the stock tree at the same time
+(2 x 17 GB) got both OOM-killed, and the `amdxdna` device node (`/dev/accel`)
+did not come back; with no sudo/CAP_MKNOD no further NPU run was possible in
+that session.  Always kill the server before starting another one.

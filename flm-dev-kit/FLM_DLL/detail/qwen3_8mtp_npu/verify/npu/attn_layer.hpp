@@ -19,6 +19,7 @@
 #include "common/npu/decode_prof.hpp"   // DPROF_*, no-ops without DECODE_PROFILE=1
 #include "verify/npu/attn_sequence.hpp"
 #include "verify/npu/tq_sim.hpp"
+#include "verify/npu/tq4_plane.hpp"
 
 #include "npu_utils/npu_utils.hpp"
 #include "buffer.hpp"
@@ -32,6 +33,15 @@
 #include <vector>
 
 namespace q38npu {
+
+/// TQ4 codebook and rotation seed, shared with kernel/tq4_aie.h and the host
+/// packing helper (verify/npu/tq4_plane.hpp). One seed for every head/layer:
+/// the kernel's inverse transform uses the same constant.
+inline constexpr float    tq4_cb[16] = {
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+};
+inline constexpr uint32_t tq4_seed = 0x1234u;
 
 // ==========================================================================
 /// What the 16 attention layers share: the app, its sequence, and the x BO.
@@ -377,14 +387,84 @@ public:
         // The prefill path calls this once per layer per window with n = L, so
         // it is 16 x L x 2048 conversions and wants the vectorised loop; the
         // verify path's n is 1..4 and takes the same code harmlessly.
-        for (int r = 0; r < n; r++) {
-            q38simd::f32_to_bf16(cache_.data() + t.k_at(seen_ + r),
-                                 k + (size_t)r * DKV, DKV);
-            q38simd::f32_to_bf16(cache_.data() + t.v_at(seen_ + r),
-                                 v + (size_t)r * DKV, DKV);
+        //
+        // TQ4: the prefill kernel reads packed slots, the verify/decode kernel
+        // reads bf16. Only the prefill module sets tq4_write_ (see
+        // layer_stack::set_tq4_write), so a verify append stays bf16.
+        if (tq4_write_ && qwen38::tq4::enabled()) {
+            const int H = (int)(DKV / (size_t)t.DH);
+            for (int r = 0; r < n; r++)
+                for (int h = 0; h < H; h++) {
+                    qwen38::tq4::pack_row(
+                        k + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
+                        (uint8_t*)(cache_.data() + t.k_at(seen_ + r) +
+                                   (size_t)h * t.DH));
+                    qwen38::tq4::pack_row(
+                        v + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
+                        (uint8_t*)(cache_.data() + t.v_at(seen_ + r) +
+                                   (size_t)h * t.DH));
+                }
+            packed_ = true;
+        } else {
+            for (int r = 0; r < n; r++) {
+                q38simd::f32_to_bf16(cache_.data() + t.k_at(seen_ + r),
+                                     k + (size_t)r * DKV, DKV);
+                q38simd::f32_to_bf16(cache_.data() + t.v_at(seen_ + r),
+                                     v + (size_t)r * DKV, DKV);
+            }
         }
         cache_.sync_to_device();
         seen_ += n;
+    }
+
+    /// TQ4 phase switches. The prefill core reads slots, the verify/decode
+    /// kernels read bf16; both transitions are idempotent and cost O(seen_),
+    /// so they only run when the phase actually changes.
+    void set_tq4_write(bool on) { tq4_write_ = on; }
+
+    /// Repack the bf16 cache rows into TQ4 slots (before a prefill dispatch).
+    void to_packed() {
+        if (!qwen38::tq4::enabled() || packed_ || seen_ == 0) return;
+        const attn_layout& t = eng_->t;
+        const size_t DKV = (size_t)t.DK;
+        const int H = (int)(DKV / (size_t)t.DH);
+        cache_.sync_from_device();
+        for (int r = 0; r < seen_; r++)
+            for (int plane = 0; plane < 2; plane++) {
+                bf16* row = cache_.data() + (plane ? t.v_at(r) : t.k_at(r));
+                for (int h = 0; h < H; h++) {
+                    float vv[256];
+                    for (int c = 0; c < t.DH; c++)
+                        vv[c] = (float)row[(size_t)h * t.DH + c];
+                    qwen38::tq4::pack_row(vv, tq4_seed, tq4_cb,
+                                          (uint8_t*)(row + (size_t)h * t.DH));
+                }
+            }
+        cache_.sync_to_device();
+        packed_ = true;
+    }
+
+    /// Dequantise the packed cache back to bf16 (before a verify dispatch).
+    void to_bf16() {
+        if (!packed_ || seen_ == 0) return;
+        const attn_layout& t = eng_->t;
+        const size_t DKV = (size_t)t.DK;
+        const int H = (int)(DKV / (size_t)t.DH);
+        cache_.sync_from_device();
+        for (int r = 0; r < seen_; r++)
+            for (int plane = 0; plane < 2; plane++) {
+                bf16* row = cache_.data() + (plane ? t.v_at(r) : t.k_at(r));
+                for (int h = 0; h < H; h++) {
+                    float cc[256], rms = 0.0f;
+                    qwen38::tq4::unpack_row(
+                        (const uint8_t*)(row + (size_t)h * t.DH), tq4_cb, cc, &rms);
+                    qwen38::tq4::from_domain(cc, t.DH, tq4_seed);
+                    for (int c = 0; c < t.DH; c++)
+                        row[(size_t)h * t.DH + c] = (bf16)(cc[c] * rms);
+                }
+            }
+        cache_.sync_to_device();
+        packed_ = false;
     }
 
     /// Host-side TurboQuant quality probe: quantize K/V rows [base, base+n)
@@ -478,6 +558,8 @@ private:
     buffer<bf16> cache_;
     int          layer_ = 0;
     int          seen_  = 0;
+    bool         tq4_write_ = false;   ///< the next appends feed the TQ4 core
+    bool         packed_    = false;   ///< cache_ currently holds TQ4 slots
     std::array<int, qwen38::NUM_STATE_SLOTS> cursor_{};
 };
 

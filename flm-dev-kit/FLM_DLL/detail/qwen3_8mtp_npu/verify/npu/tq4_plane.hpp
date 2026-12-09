@@ -18,12 +18,24 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "typedef.hpp"
 #include "verify/npu/tq4.hpp"
 
 namespace qwen38::tq4 {
+
+/// FLM_TQ4=1: the loaded attention_prefill.xclbin is the TQ4 build. The engine
+/// then packs K/V on write, rotates q before the dispatch, and repacks the
+/// cache to bf16 before any kernel that reads bf16 (verify/decode).
+inline bool enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("FLM_TQ4");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on;
+}
 
 constexpr int ROW_BYTES = 512;   ///< 256 slots x 2 B, the bf16 row width
 constexpr float RMS_MIN  = 0.02f;

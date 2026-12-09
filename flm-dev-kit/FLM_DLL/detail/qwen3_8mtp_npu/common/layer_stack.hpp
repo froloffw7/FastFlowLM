@@ -151,6 +151,19 @@ public:
         return (size_t)i < npu_attn_.size() ? npu_attn_[(size_t)i] : nullptr;
     }
 
+    /// TQ4 phase control over the 16 full-attention caches: the prefill core
+    /// reads packed slots, the verify/decode kernels read bf16. All three are
+    /// no-ops when FLM_TQ4 is off.
+    void set_tq4_write(bool on) {
+        for (auto* l : npu_attn_) if (l) l->set_tq4_write(on);
+    }
+    void to_packed_attn_caches() {
+        for (auto* l : npu_attn_) if (l) l->to_packed();
+    }
+    void to_bf16_attn_caches() {
+        for (auto* l : npu_attn_) if (l) l->to_bf16();
+    }
+
     /// The CPU half of a prefill attention layer: a `cpu_ref::attention_layer`
     /// built with **max_len = 0**, so it carries the weights and none of the
     /// 32 MB of cache. Only the four stage helpers module 1 still runs on the
