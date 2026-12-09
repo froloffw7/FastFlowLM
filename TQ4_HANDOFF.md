@@ -441,3 +441,21 @@ regression, so its port is intentionally left until that is solved.
 
 The portable tree at `/tmp/opencode/flm_tq` is restored to the validated
 prefill-only configuration (base attention_layer.xclbin; 7/7 A/B).
+
+### 5-bit code attempt: register-limited, reverted
+
+Tried `[11-bit rms][5-bit code]` with a 32-level Lloyd-Max table (generated
+here), updating the host packer, both kernel headers and the engine.  The
+prefill kernel then **hangs deterministically** (60 s timeout) with both a
+5-level select tree and two independent 4-level trees: 32 broadcast leaves do
+not fit the AIE vector register file, and Peano's spills/miscompile wedge the
+core (the 4-bit 15-select version compiles to a 2.3 KB frame and runs).
+
+Reverted to the committed 4-bit `[12-bit rms][4-bit code]` state:
+unit test cos 0.998521, 8.0 ms; model 17*23 = 391, BANANA.  Tree restored to
+the validated prefill-only package.
+
+The way to get more code bits is to drop the select tree: the intended fast
+path is the AIE2 LUT16 hardware (`aie::lut` + `aie::parallel_lookup`), which
+does the 16/32-entry lookup in one instruction and frees the registers.  That
+is also the prerequisite for a V-only 5-bit format and for the MTP port.
