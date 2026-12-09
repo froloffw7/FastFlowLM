@@ -459,3 +459,16 @@ The way to get more code bits is to drop the select tree: the intended fast
 path is the AIE2 LUT16 hardware (`aie::lut` + `aie::parallel_lookup`), which
 does the 16/32-entry lookup in one instruction and frees the registers.  That
 is also the prerequisite for a V-only 5-bit format and for the MTP port.
+
+### 5-bit code, second attempt: fits the registers, not the model
+
+Two noinline 16-entry select trees (low/high CB5 + bit-4 select) avoid the
+32-leaf register blow-up: prefill unit test cos **0.998598**, 11 ms, frame
+2560 B.  The verify qk/kv tiles needed a 2 KB stack (1 KB overflowed and the
+first decode timed out).  The full path then runs but produces truncated
+outputs (17*23 -> "3", BANANA -> "BAN", Paris correct): the 5-bit decode is
+still not acceptable.  Reverted to the 4-bit prefill-only package (17*23 =
+391, BANANA, 7/7 A/B), which is the validated configuration.
+
+The next step remains the LUT16 hardware (or a decode-specific quantiser);
+only then are a V-only 5-bit format and the MTP_decoding port worth doing.
