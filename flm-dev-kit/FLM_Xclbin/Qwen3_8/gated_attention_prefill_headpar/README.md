@@ -1,3 +1,5 @@
+<!-- Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved. -->
+
 # Head-parallel prefill core — bit-exact with lq=8
 
 `attention_prefill_headpar.xclbin` is a second verify-attention bitstream for
