@@ -16,6 +16,7 @@
 #define __TQ4_AIE_H__
 
 #include <aie_api/aie.hpp>
+#include <aie_api/operators.hpp>
 #include <math.h>
 
 #include "common.h"
@@ -57,12 +58,83 @@ inline void to_domain(float* a, int n, uint32_t seed) {
     for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
 }
 
+/// Lloyd-Max 4-bit codebook, N(0,1); constant per model.
+constexpr float CB4[16] = {
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+};
+
+/// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = 0.02 + rms_q*step.
+constexpr float RMS_MIN  = 0.02f;
+constexpr float RMS_STEP = 0.78f / 4095.0f;
+
+/// Element-wise in-place dequant of `n` slots (n a multiple of 32).
+///
+/// The scalar version (byte loads, uint16 decode, table index per element) was
+/// the whole TQ4 overhead.  This handles 32 slots per iteration: one 512-bit
+/// load, the four code bits as masks, the codebook entry via a 15-select tree
+/// and rms via uint16 -> float + FMA.  Same arithmetic, same bf16 rounding.
+///
+/// Out of line on purpose: inlined into attn() the broadcast leaves spilled
+/// ~2 KB of vectors, the frame reached 4160 B against this core's 3072 B stack
+/// and the kernel hung.  Standalone the frames are 1984 B + 640 B.
+__attribute__((noinline)) void dequant_slots(bf16* buf, int n) {
+    constexpr int V = 32;
+    const aie::vector<uint16_t, V> k1 = aie::broadcast<uint16_t, V>((uint16_t)0x1);
+    const aie::vector<uint16_t, V> k2 = aie::broadcast<uint16_t, V>((uint16_t)0x2);
+    const aie::vector<uint16_t, V> k4 = aie::broadcast<uint16_t, V>((uint16_t)0x4);
+    const aie::vector<uint16_t, V> k8 = aie::broadcast<uint16_t, V>((uint16_t)0x8);
+    const aie::vector<float, V> vstep = aie::broadcast<float, V>(RMS_STEP);
+    const aie::vector<float, V> vmin  = aie::broadcast<float, V>(RMS_MIN);
+
+    const uint16_t* slots = (const uint16_t*)buf;
+    for (int i = 0; i < n; i += V) {
+        const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
+        const aie::vector<uint16_t, V> code =
+            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
+        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 4);
+
+        const aie::mask<V> b0 = aie::eq(aie::bit_and(code, k1), k1);
+        const aie::mask<V> b1 = aie::eq(aie::bit_and(code, k2), k2);
+        const aie::mask<V> b2 = aie::eq(aie::bit_and(code, k4), k4);
+        const aie::mask<V> b3 = aie::eq(aie::bit_and(code, k8), k8);
+
+        // Nested so only a few broadcast leaves are live at once: Peano
+        // otherwise keeps all 16 and spills ~1 KB of vectors to the stack,
+        // which overflows this core's stack budget.
+        auto bc = [](int z) {
+            return aie::broadcast<bf16, V>((bf16)CB4[z]);
+        };
+        const aie::vector<bf16, V> r0 = aie::select(
+            aie::select(aie::select(bc(0), bc(1), b0),
+                        aie::select(bc(2), bc(3), b0), b1),
+            aie::select(aie::select(bc(4), bc(5), b0),
+                        aie::select(bc(6), bc(7), b0), b1), b2);
+        const aie::vector<bf16, V> r1 = aie::select(
+            aie::select(aie::select(bc(8), bc(9), b0),
+                        aie::select(bc(10), bc(11), b0), b1),
+            aie::select(aie::select(bc(12), bc(13), b0),
+                        aie::select(bc(14), bc(15), b0), b1), b2);
+        const aie::vector<bf16, V> cb = aie::select(r0, r1, b3);
+
+        aie::accum<accfloat, V> cb_acc;
+        cb_acc.from_vector(cb);
+        const aie::vector<float, V> cb_f = cb_acc.to_vector<float>();
+
+        const aie::vector<float, V> rms_f = aie::to_float(rmsq);
+        const aie::vector<float, V> rms =
+            aie::add(aie::mul(rms_f, vstep).to_vector<float>(), vmin);
+
+        const aie::accum<accfloat, V> val = aie::mul(cb_f, rms);
+        aie::store_v(buf + i, val.to_vector<bf16>());
+    }
+}
+
 /// f = g^-1 = (WHT, 1/sqrt(n), signs).
 ///
-/// Kept out of line on purpose: Peano miscompiles this butterfly when it is
-/// inlined inside a loop over rows (the inlined copy produces a wrong vector
-/// although the identical standalone call is correct), and fully unrolling
-/// 16 copies also blows up the core's code size (60 s timeout).
+/// Standalone reference; the kernel's row-wise inverse is from_domain_rows()
+/// below, which maps the transform through the blocked y/o layout instead of
+/// assuming contiguous 256-float rows.
 __attribute__((noinline)) void from_domain(float* a, int n, uint32_t seed) {
     wht(a, n);
     for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;

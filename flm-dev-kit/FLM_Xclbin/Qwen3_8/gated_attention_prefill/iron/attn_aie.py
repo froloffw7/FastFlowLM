@@ -20,7 +20,6 @@ from utils import dma_port, connect_port
 from attn_tile import attn_cttile, attn_memtile_even, attn_memtile_odd
 
 def flow_arch():
-    TQ4 = bool(os.environ.get('ATTN_TQ4'))
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -103,24 +102,17 @@ def flow_arch():
             # sharing k and v between 2 CUs
             # k_in & v_in
             for j in range(2):
-                if TQ4:
-                    # Bypass: the per-16-key shim BD chain feeds the CT's in
-                    # channel directly, one BD per CT arm, so the toolchain
-                    # pacing is a sequence of short BDs rather than one long
-                    # plane write.
-                    for i in range(total_rows):
-                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j], 0, 1)
-                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
-                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
-                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
-                else:
-                    connect_dma(IT[4 * j + 3], MT[4 * j + 3], 0, 0)
-                    connect_dma(IT[4 * j + 3], MT[4 * j + 3], 1, 1)
-                    for i in range(total_rows):
-                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j], 0, 1)
-                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
-                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
-                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
+                # The shim cannot broadcast one in-stream to the four CTs, so
+                # both the bf16 and the TQ4 plane go through the memtile relay
+                # (IT -> MT -> CT).  The TQ4 packed plane has the bf16 shape,
+                # so the same wiring serves it.
+                connect_dma(IT[4 * j + 3], MT[4 * j + 3], 0, 0)
+                connect_dma(IT[4 * j + 3], MT[4 * j + 3], 1, 1)
+                for i in range(total_rows):
+                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j], 0, 1)
+                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
+                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
+                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
     
             # o_out
             for j in range(4):

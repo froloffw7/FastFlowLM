@@ -113,23 +113,7 @@ extern "C" {
                     // Each bf16 slot is [12-bit rms][4-bit code]; the dequant
                     // is element-wise and in place, so the buffer the memtile
                     // wrote ends up exactly the layout _attn_qk expects.
-                    {
-                        const float cb[16] = {
-                            -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-                             0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
-                        };
-                        bf16* inbuf = k;
-                        for (int kk = 0; kk < lk; kk++) {
-                            const uint8_t* row = (const uint8_t*)inbuf + (size_t)kk * 512;
-                            for (int c = 0; c < dh; c++) {
-                                const uint8_t* sp = row + (size_t)c * 2;
-                                const uint16_t slot = (uint16_t)(sp[0] | (sp[1] << 8));
-                                const float rms =
-                                    0.02f + (float)(slot >> 4) * (0.78f / 4095.0f);
-                                inbuf[kk * dh + c] = (bf16)(cb[slot & 0xF] * rms);
-                            }
-                        }
-                    }
+                    tq4aie::dequant_slots(k, lk * dh);
 #endif
                     if (valid_rows > 8) {
                         _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
@@ -166,23 +150,7 @@ extern "C" {
                     // Same element-wise in-place dequant for V; rms is folded
                     // into the value, so `y += p * v` is the rotated-domain
                     // accumulation and only `from_domain(y)` is left per block.
-                    {
-                        const float cbv[16] = {
-                            -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-                             0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
-                        };
-                        bf16* vinbuf = v;
-                        for (int kk = 0; kk < lk; kk++) {
-                            const uint8_t* row = (const uint8_t*)vinbuf + (size_t)kk * 512;
-                            for (int c = 0; c < dh; c++) {
-                                const uint8_t* sp = row + (size_t)c * 2;
-                                const uint16_t slot = (uint16_t)(sp[0] | (sp[1] << 8));
-                                const float rms =
-                                    0.02f + (float)(slot >> 4) * (0.78f / 4095.0f);
-                                vinbuf[kk * dh + c] = (bf16)(cbv[slot & 0xF] * rms);
-                            }
-                        }
-                    }
+                    tq4aie::dequant_slots(v, lk * dh);
 #endif
                     if (valid_rows > 8)
                         _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);

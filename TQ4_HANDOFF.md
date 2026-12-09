@@ -291,3 +291,50 @@ change was tried while chasing the bug and is harmless (it was not the cause).
 all 24 heads >= 0.9984, control 0.0242, PASSED.  Base remains cos 0.998953.
 The IRON output is byte-identical to the base one, and every kernel change is
 inside `#if defined(TQ4_KV)`.
+
+### Speed (same session): 70.3 ms -> 8.7 ms
+
+The scalar slot dequant (per-element byte loads, table index, float FMA) was
+the entire TQ4 overhead.  It is now `tq4aie::dequant_slots()`:
+
+- 32 slots per iteration (one 512-bit load), code = `slot & 0xF`,
+  rms_q = `slot >> 4`;
+- the codebook entry comes from a 15-`aie::select` tree over the four code
+  bits, the rms from `aie::to_float(rms_q) * step + 0.02`, and the product is
+  rounded to bf16 once (same arithmetic as before);
+- the function is `__attribute__((noinline))`: inlined into `attn` it spilled
+  ~2 KB of vectors and the frame reached 4160 B against the core's 3072 B
+  stack, which hung the kernel.  Out of line the frames are 1984 B (`attn`)
+  + 640 B (`dequant_slots`), which fits.
+
+Measured on `./run_tq4.exe -l 128 -b 0`:
+
+| kernel | NPU | cos |
+|---|---|---|
+| base bf16 | 3.4 ms | 0.998953 |
+| TQ4, scalar dequant | 70.3 ms | 0.998496 |
+| TQ4, 16-lane vector dequant | 9.83 ms | 0.998517 |
+| TQ4, 32-lane vector dequant | **8.73 ms** | **0.998517** |
+
+The inverse WHT is layout-aware and runs once per chunk; the remaining gap to
+the base is the dequant of 524k slots per CT.  A further step would be the
+LUT16 hardware (`aie::lut` + `aie::parallel_lookup`), but the required table
+layout for a 16-entry LUT (4 banks) is not documented in the installed headers
+and was left out.
+
+### Important correction: the TQ4 IRON bypass was still in the tree
+
+The successful Session-2/3 runs were built **incrementally** on top of an MLIR
+generated earlier, which had the shim -> memtile -> CT relay.  `attn_aie.py`
+still carried the `if TQ4:` bypass branch (shim -> CT directly, one BD per CT
+arm); a clean `rm -rf build` therefore regenerated a bypassing dataflow and the
+kernel hung (all-zero output, 60 s timeout).  The bypass cannot work: the shim
+has one connection and cannot broadcast one in-stream to the four CTs.
+
+Fixed by deleting the TQ4 branch: both bf16 and TQ4 now use
+`IT -> MT -> CT` (`connect_dma(IT[4*j+3], MT[4*j+3], 0, 0)` etc.).  With that,
+a clean build produces an `input_with_addresses.mlir` byte-identical to the
+saved base one, and the run passes (cos 0.998517, 8.5-9.5 ms over two runs).
+
+Always build with `rm -rf build` after touching IRON: an incremental build can
+silently keep a stale dataflow that no longer matches the sources.
