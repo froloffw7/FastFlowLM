@@ -384,12 +384,21 @@ Results (greedy, temperature 0, `FLM_DISABLE_SPECULATION=1`):
 |---|---|---|
 | capital of France | Paris | Paris |
 | 2+2 | 4 | 4 |
-| 17*23 | 390 | 391 |
-| four-line autumn poem | coherent, different text | coherent |
+| 17*23 | 391 (lp 0.0 on every digit) | 391 (lp 0.0) |
+| secret word BANANA | BANANA | BANANA |
+| four-line autumn poem | coherent | coherent |
 
-Prefill TTFT ~3.7 s (same as stock), decode ~0.6 s/token (bf16 verify after the
-repack).  The TQ4 path is therefore active and coherent; the 4-bit prefill
-perturbs borderline tokens (17*23), as expected from the 0.9985 attention cos.
+Prefill TTFT ~3.6-4.0 s (same as stock), decode ~0.6-0.9 s/token (bf16 verify
+after the repack).
+
+**RMS range bug (found while chasing 17*23 = 390).** The real model's per-head
+K/V rms is K ~1.1-1.6 and V 0.28-5.8, but the slot field only covered
+[0.02, 0.78]: every K vector and most large V vectors saturated, scaling the
+cache down (V by up to 6x).  That was the whole quality loss: with
+[0, 16] (step 16/4095, relative error <= 0.4% at rms 0.5) the model answers
+17*23 = 391 with logprob 0.0, recalls BANANA, and writes coherent text.  The
+synthetic verify unit still passes (cos 0.998521).  `FLM_TQ4_LOG=1` prints the
+first row's rms per attention layer.
 
 Decisive control (same TQ4 xclbin, packing switched off with `FLM_TQ4=0`, so the
 kernel reads bf16 as slots):

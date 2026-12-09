@@ -26,6 +26,8 @@
 #include "typedef.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <iostream>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -395,14 +397,19 @@ public:
             const int H = (int)(DKV / (size_t)t.DH);
             for (int r = 0; r < n; r++)
                 for (int h = 0; h < H; h++) {
-                    qwen38::tq4::pack_row(
+                    const float rk = qwen38::tq4::pack_row(
                         k + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
                         (uint8_t*)(cache_.data() + t.k_at(seen_ + r) +
                                    (size_t)h * t.DH));
-                    qwen38::tq4::pack_row(
+                    const float rv = qwen38::tq4::pack_row(
                         v + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
                         (uint8_t*)(cache_.data() + t.v_at(seen_ + r) +
                                    (size_t)h * t.DH));
+                    static const bool log_rms =
+                        std::getenv("FLM_TQ4_LOG") != nullptr;
+                    if (log_rms && seen_ == 0 && r == 0 && h == 0)
+                        std::cout << "[tq4] layer " << layer_ << " rms k=" << rk
+                                  << " v=" << rv << "\n";
                 }
             packed_ = true;
         } else {

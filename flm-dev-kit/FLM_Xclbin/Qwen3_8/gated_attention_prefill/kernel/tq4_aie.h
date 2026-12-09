@@ -64,9 +64,12 @@ constexpr float CB4[16] = {
      0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
 };
 
-/// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = 0.02 + rms_q*step.
-constexpr float RMS_MIN  = 0.02f;
-constexpr float RMS_STEP = 0.78f / 4095.0f;
+/// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = RMS_MIN + rms_q*step.
+/// The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the
+/// range is [0, 16]: step 0.0039, relative error <= 0.4% at rms 0.5.  The old
+/// [0.02, 0.8] range saturated every K vector and large V vectors.
+constexpr float RMS_MIN  = 0.0f;
+constexpr float RMS_STEP = 16.0f / 4095.0f;
 
 /// Element-wise in-place dequant of `n` slots (n a multiple of 32).
 ///

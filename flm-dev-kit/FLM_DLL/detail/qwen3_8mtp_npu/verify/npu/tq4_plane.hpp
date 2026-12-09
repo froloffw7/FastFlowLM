@@ -38,8 +38,11 @@ inline bool enabled() {
 }
 
 constexpr int ROW_BYTES = 512;   ///< 256 slots x 2 B, the bf16 row width
-constexpr float RMS_MIN  = 0.02f;
-constexpr float RMS_STEP = 0.78f / 4095.0f;
+// The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the
+// 12-bit field covers [0, 16]: step 0.0039, relative error <= 0.4% at rms 0.5.
+// The old [0.02, 0.8] range saturated every K vector and large V vectors.
+constexpr float RMS_MIN  = 0.0f;
+constexpr float RMS_STEP = 16.0f / 4095.0f;
 
 inline uint16_t rms_to_q(float rms) {
     int q = (int)std::lround((rms - RMS_MIN) / RMS_STEP);
