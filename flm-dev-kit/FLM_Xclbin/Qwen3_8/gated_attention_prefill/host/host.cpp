@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
     buffer<bf16> o_0  = app_0.create_bo_buffer<bf16>(O_VOLUME);
     buffer<bf16> q_0  = app_0.create_bo_buffer<bf16>(Q_VOLUME);
 #if defined(TQ4_KV)
-    buffer<bf16> kv_0 = app_0.create_bo_buffer<bf16>(2 * (size_t)L_padded * 272);
+    buffer<bf16> kv_0 = app_0.create_bo_buffer<bf16>(2 * (size_t)L_padded * 1024);
 #else
     buffer<bf16> kv_0 = app_0.create_bo_buffer<bf16>(K_VOLUME + V_VOLUME);
 #endif
@@ -190,14 +190,14 @@ int main(int argc, char **argv) {
             for (int c = 0; c < 256; c++) q_rot[(size_t)t * DQ + (size_t)h * 256 + c] = (bf16)vv[c];
         }
 
-    std::vector<uint8_t> kp((size_t)L_padded * 544), vp((size_t)L_padded * 544);
+    std::vector<uint8_t> kp((size_t)L_padded * 2048), vp((size_t)L_padded * 2048);
     auto pack_plane = [&](std::vector<bf16>& plane, std::vector<uint8_t>& out) {
         for (int t = 0; t < L_padded; t++)
             for (int h = 0; h < NUM_KV_HEADS; h++) {
                 float vv[256], cc[256], rms;
                 bf16* src = plane.data() + (size_t)t * DK + (size_t)h * 256;
                 for (int c = 0; c < 256; c++) vv[c] = (float)src[c];
-                uint8_t* row = out.data() + (size_t)t * 544 + (size_t)h * 136;
+                uint8_t* row = out.data() + (size_t)t * 2048 + (size_t)h * 512;
                 qwen38::tq4::pack_row(vv, 0x1234u, CB4, row);
                 qwen38::tq4::unpack_row(row, CB4, cc, &rms);
                 qwen38::tq4::from_domain(cc, 256, 0x1234u);
@@ -235,6 +235,7 @@ int main(int argc, char **argv) {
     header_print("info", "Running kernel with bare call (direct based).");
     gen_seq_1_4(app_0.seq(), L_begin, L_wanted_chunked, L_padded, 512, 16,
                 d, NUM_ATTN_HEADS, NUM_KV_HEADS, false);
+    if (getenv("DUMP_SEQ")) app_0.seq()->interpret();
 
     for (int i = 0; i < NT; i++) {
         time_utils::time_point start = time_utils::now();
@@ -273,6 +274,9 @@ int main(int argc, char **argv) {
         o_npu.copy_from(o_0.data(), (size_t)L_wanted * DQ);
         buffer<bf16> o_ref((size_t)L_wanted * DQ);
         for (size_t i = 0; i < ref_f.size(); i++) o_ref[i] = ref_f[i];
+
+
+
 
         header_print("info", "CPU reference");
         utils::print_matrix(o_ref, DQ);

@@ -41,9 +41,6 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     s_buffer = aie.buffer(tile = ct, datatype = s_ty, name = f"s_{ct_row}_{ct_col}")
     m_buffer = aie.buffer(tile = ct, datatype = m_ty, name = f"m_{ct_row}_{ct_col}")
     y_buffer = aie.buffer(tile = ct, datatype = y_ty, name = f"y_{ct_row}_{ct_col}")
-    if os.environ.get("ATTN_TQ4"):
-        kq_scratch = aie.buffer(tile = ct, datatype = mctx.scratch_ty,
-                                name = f"kq_scratch_{ct_row}_{ct_col}")
     
     q_prod_lock = aie.lock(ct, lock_id = 0, init = 1)
     q_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
@@ -55,13 +52,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     @aie.core(ct, link_with = "attn.o", stack_size = 1024*3)
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            if os.environ.get("ATTN_TQ4"):
-                attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1,
-                     kq_scratch, s_buffer, m_buffer, y_buffer,
-                     L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer,
-                     ct_row - 2, ct_col & 0x1)
-            else:
-                attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1)
+            attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1)
     
     @aie.mem(ct)
     def mem_body(block):
@@ -105,6 +96,84 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
         
         with block[8]:
             aie.EndOp()
+
+def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
+    mt = tile.tile
+    mt_row = tile.row
+    mt_col = tile.col
+
+    q_mem_ty = mctx.q_mem_ty
+    o_mem_ty = mctx.o_mem_ty
+
+    lq_mt = mctx.lq_mt
+    lq_ct = mctx.lq_ct
+    lq = mctx.lq
+    d = mctx.d
+
+    q_buffer_0 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_0_{mt_row}_{mt_col}")
+    q_buffer_1 = aie.buffer(tile = mt, datatype = q_mem_ty, name = f"q_1_{mt_row}_{mt_col}")
+    o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
+    o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
+
+    q_prod_lock_0 = aie.lock(mt, lock_id = 0, init = 2)
+    q_cons_lock_0 = aie.lock(mt, lock_id = 1, init = 0)
+    q_cons_lock_1 = aie.lock(mt, lock_id = 3, init = 0)
+    q_prod_lock_1 = aie.lock(mt, lock_id = 4, init = 2)
+    q_cons_lock_2 = aie.lock(mt, lock_id = 5, init = 0)
+    q_cons_lock_3 = aie.lock(mt, lock_id = 6, init = 0)
+    o_prod_lock_0 = aie.lock(mt, lock_id = 7, init = 2)
+    o_prod_lock_1 = aie.lock(mt, lock_id = 8, init = 0)
+    o_prod_lock_2 = aie.lock(mt, lock_id = 9, init = 0)
+    o_prod_lock_3 = aie.lock(mt, lock_id = 10, init = 0)
+    o_cons_lock = aie.lock(mt, lock_id = 11, init = 0)
+
+    @aie.memtile_dma(mt)
+    def memtile_dma_body(block):
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        
+        with block[1]:
+            lock_acquire(q_prod_lock_0, 1)
+            aie.dma_bd(q_buffer_0, offset = 0, len = lq_mt * d)
+            lock_release(q_cons_lock_0, 1)
+            aie.next_bd(block[2])
+        
+        with block[2]:
+            lock_acquire(q_prod_lock_0, 1)
+            aie.dma_bd(q_buffer_1, offset = 0, len = lq_mt * d)
+            lock_release(q_cons_lock_0, 1)
+            aie.next_bd(block[1])
+        
+        with block[3]:
+            s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+        
+        with block[4]:
+            lock_acquire(q_prod_lock_1, 1)
+            aie.dma_bd(q_buffer_0, offset = lq_mt * d, len = lq_mt * d)
+            lock_release(q_cons_lock_2, 1)
+            aie.next_bd(block[5])
+        
+        with block[5]:
+            lock_acquire(q_prod_lock_1, 1)
+            aie.dma_bd(q_buffer_1, offset = lq_mt * d, len = lq_mt * d)
+            lock_release(q_cons_lock_2, 1)
+            aie.next_bd(block[4])
+        
+        with block[6]:
+            s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+        
+        with block[7]:
+            lock_acquire(q_cons_lock_0, 1)
+            aie.dma_bd(q_buffer_0, offset = 0, len = lq_ct * d, dimensions = [(lq_ct // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
+            lock_release(q_cons_lock_1, 1)
+            aie.next_bd(block[8])
+            
+        with block[8]:
+            lock_acquire(q_cons_lock_0, 1)
+            aie.dma_bd(q_buffer_1, offset = 0, len = lq_ct * d, dimensions = [(lq_ct // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
+            lock_release(q_cons_lock_1, 1)
+            aie.next_bd(block[7])
+        
+
 
 def attn_memtile_even(tile: tile_with_location, mctx: mlir_context):
     mt = tile.tile
@@ -322,8 +391,9 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
     o_buffer_0 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_0_{mt_row}_{mt_col}")
     o_buffer_1 = aie.buffer(tile = mt, datatype = o_mem_ty, name = f"o_1_{mt_row}_{mt_col}")
 
-    in_prod_lock = aie.lock(mt, lock_id = 0,
-                            init = 2 if os.environ.get("ATTN_TQ4") else 4)
+    # Object-fifo style pacing on the shared memtile: the producer/consumer
+    # pair lives on the tile that owns the buffers, depth 2 windows = K+V x 2.
+    in_prod_lock = aie.lock(mt, lock_id = 0, init = 4)
     in_cons_lock = aie.lock(mt, lock_id = 1, init = 0)
 
     o_prod_lock_0 = aie.lock(mt, lock_id = 2, init = 2)
@@ -334,152 +404,127 @@ def attn_memtile_odd(tile: tile_with_location, mctx: mlir_context):
 
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
+        TQ4 = bool(os.environ.get("ATTN_TQ4"))
+
+        # One plane is lk_mt keys.  TQ4 rows are 128 bf16 (256 B) and
+        # row-major, so the plane is contiguous; the bf16 path keeps its
+        # transposed layout.
+        in_len = lk_mt * d
+        in_dims = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)]
+        out_len = 2 * in_len
+        out_dims = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)]
+
         s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
-        
         with block[1]:
             lock_acquire(in_prod_lock, 1)
-            if os.environ.get("ATTN_TQ4"):
-                aie.dma_bd(in_buffer_0, offset = 0, len = 8704,
-                           dimensions = [(128, 68), (68, 1)])
-            else:
-                aie.dma_bd(in_buffer_0, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            aie.dma_bd(in_buffer_0, offset = 0, len = in_len, dimensions = in_dims)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[2])
-        
         with block[2]:
             lock_acquire(in_prod_lock, 1)
-            if os.environ.get("ATTN_TQ4"):
-                aie.dma_bd(in_buffer_1, offset = 0, len = 8704,
-                           dimensions = [(128, 68), (68, 1)])
-            else:
-                aie.dma_bd(in_buffer_1, offset = 0, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            aie.dma_bd(in_buffer_1, offset = 0, len = in_len, dimensions = in_dims)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[1])
-        
         with block[3]:
             s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
-        
         with block[4]:
             lock_acquire(in_prod_lock, 1)
-            if os.environ.get("ATTN_TQ4"):
-                aie.dma_bd(in_buffer_0, offset = 8704, len = 8704,
-                           dimensions = [(128, 68), (68, 1)])
-            else:
-                aie.dma_bd(in_buffer_0, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            aie.dma_bd(in_buffer_0, offset = in_len, len = in_len, dimensions = in_dims)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[5])
-        
         with block[5]:
             lock_acquire(in_prod_lock, 1)
-            if os.environ.get("ATTN_TQ4"):
-                aie.dma_bd(in_buffer_1, offset = 8704, len = 8704,
-                           dimensions = [(128, 68), (68, 1)])
-            else:
-                aie.dma_bd(in_buffer_1, offset = lk_mt * d, len = lk_mt * d, dimensions = [(lk_mt // lk, lk * d), (lk, 8), (32, 128), (8, 1)])
+            aie.dma_bd(in_buffer_1, offset = in_len, len = in_len, dimensions = in_dims)
             lock_release(in_cons_lock, 1)
             aie.next_bd(block[4])
-        
         with block[6]:
             s7 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
-        
         with block[7]:
-            lock_acquire(in_cons_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
-            if os.environ.get("ATTN_TQ4"):
-                # 16 chunks of 2176 B, 8 KiB apart; 1088 bf16 elements each,
-                # split 2 x 544 to stay inside the 10-bit dimension field.
-                # K and V are two planes 32768 elements apart in the MT; each
-                # holds 8 packed chunks of 16 keys (1088 elements).
-                aie.dma_bd(in_buffer_0, offset = 0, len = 17408,
-                           dimensions = [(2, 8704), (8, 1088), (4, 272), (272, 1)])
-            else:
-                aie.dma_bd(in_buffer_0, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
-            lock_release(in_prod_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
+            lock_acquire(in_cons_lock, 2)
+            aie.dma_bd(in_buffer_0, offset = 0, len = out_len, dimensions = out_dims)
+            lock_release(in_prod_lock, 2)
             aie.next_bd(block[8])
-            
         with block[8]:
-            lock_acquire(in_cons_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
-            if os.environ.get("ATTN_TQ4"):
-                aie.dma_bd(in_buffer_1, offset = 0, len = 17408,
-                           dimensions = [(2, 8704), (8, 1088), (4, 272), (272, 1)])
-            else:
-                aie.dma_bd(in_buffer_1, offset = 0, len = 2 * lk_mt * d, dimensions = [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)])
-            lock_release(in_prod_lock, 1 if os.environ.get("ATTN_TQ4") else 2)
+            lock_acquire(in_cons_lock, 2)
+            aie.dma_bd(in_buffer_1, offset = 0, len = out_len, dimensions = out_dims)
+            lock_release(in_prod_lock, 2)
             aie.next_bd(block[7])
+        o_base = 9
         
-        with block[9]:
-            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[10], chain=block[12])
+        with block[o_base]:
+            s8 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[o_base + 1], chain=block[o_base + 3])
         
-        with block[10]:
+        with block[o_base + 1]:
             lock_acquire(o_prod_lock_0, 1)
             aie.dma_bd(o_buffer_0, offset = 0, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_prod_lock_1, 1)
-            aie.next_bd(block[11])
+            aie.next_bd(block[o_base + 2])
         
-        with block[11]:
+        with block[o_base + 2]:
             lock_acquire(o_prod_lock_0, 1)
             aie.dma_bd(o_buffer_1, offset = 0, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_prod_lock_1, 1)
-            aie.next_bd(block[10])
+            aie.next_bd(block[o_base + 1])
         
-        with block[12]:
-            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[13], chain=block[15])
+        with block[o_base + 3]:
+            s9 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[o_base + 4], chain=block[o_base + 6])
         
-        with block[13]:
+        with block[o_base + 4]:
             lock_acquire(o_prod_lock_1, 1)
             aie.dma_bd(o_buffer_0, offset = lq * d, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_prod_lock_2, 1)
-            aie.next_bd(block[14])
+            aie.next_bd(block[o_base + 5])
 
-        with block[14]:
+        with block[o_base + 5]:
             lock_acquire(o_prod_lock_1, 1)
             aie.dma_bd(o_buffer_1, offset = lq * d, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_prod_lock_2, 1)
-            aie.next_bd(block[13])
+            aie.next_bd(block[o_base + 4])
         
-        with block[15]:
-            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 4, dest=block[16], chain=block[18])
+        with block[o_base + 6]:
+            s10 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 4, dest=block[o_base + 7], chain=block[o_base + 9])
         
-        with block[16]:
+        with block[o_base + 7]:
             lock_acquire(o_prod_lock_2, 1)
             aie.dma_bd(o_buffer_0, offset = 2 * lq * d, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_prod_lock_3, 1)
-            aie.next_bd(block[17])
+            aie.next_bd(block[o_base + 8])
         
-        with block[17]:
+        with block[o_base + 8]:
             lock_acquire(o_prod_lock_2, 1)
             aie.dma_bd(o_buffer_1, offset = 2 * lq * d, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_prod_lock_3, 1)
-            aie.next_bd(block[16])
+            aie.next_bd(block[o_base + 7])
         
-        with block[18]:
-            s11 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 5, dest=block[19], chain=block[21])
+        with block[o_base + 9]:
+            s11 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 5, dest=block[o_base + 10], chain=block[o_base + 12])
         
-        with block[19]:
+        with block[o_base + 10]:
             lock_acquire(o_prod_lock_3, 1)
             aie.dma_bd(o_buffer_0, offset = 3 * lq * d, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_cons_lock, 1)
-            aie.next_bd(block[20])
+            aie.next_bd(block[o_base + 11])
         
-        with block[20]:
+        with block[o_base + 11]:
             lock_acquire(o_prod_lock_3, 1)
             aie.dma_bd(o_buffer_1, offset = 3 * lq * d, len = lq * d, dimensions = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)])
             lock_release(o_cons_lock, 1)
-            aie.next_bd(block[19])
+            aie.next_bd(block[o_base + 10])
         
-        with block[21]:
-            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5, dest=block[22], chain=block[24])
+        with block[o_base + 12]:
+            s12 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5, dest=block[o_base + 13], chain=block[o_base + 15])
         
-        with block[22]:
+        with block[o_base + 13]:
             lock_acquire(o_cons_lock, 1)
             aie.dma_bd(o_buffer_0)
             lock_release(o_prod_lock_0, 1)
-            aie.next_bd(block[23])
+            aie.next_bd(block[o_base + 14])
         
-        with block[23]:
+        with block[o_base + 14]:
             lock_acquire(o_cons_lock, 1)
             aie.dma_bd(o_buffer_1)
             lock_release(o_prod_lock_0, 1)
-            aie.next_bd(block[22])
+            aie.next_bd(block[o_base + 13])
         
-        with block[24]:
+        with block[o_base + 15]:
             aie.EndOp()

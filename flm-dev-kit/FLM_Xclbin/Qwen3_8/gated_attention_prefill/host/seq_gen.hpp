@@ -156,21 +156,10 @@ void gen_seq_1_4(
                 // version carried a kv_chunk_offset term that was always zero.
                 assert(kv_head_offset < Num_of_d_in_KV_cache);
 
-#if defined(TQ4_KV)
-                // Packed plane: 136 B per (token, kv head) = 68 bf16 elements,
-                // 4 heads side by side -> 544 B (272 elements) per token.
-                const size_t k_row = (size_t)(136 / 2) * Num_of_d_in_KV_cache;
-                size_t k_offset = (size_t)kv_begin * k_row + (size_t)kv_head_offset * (136 / 2);
-                seq->npu_dma_memcpy_nd(
-                    2, 2,
-                    MM2S, KV_IT[grp],
-                    (npu_bd_id)(bd_offset + 3), it_channel_0,
-                    {0, 0, 0, (uint32_t)k_offset},
-                    {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(136 / 2)},
-                    {0, (uint32_t)(128 * k_row), (uint32_t)k_row, 1},
-                    -1, 0, false
-                );
-#else
+                // Packed rows are 512 B wide (the bf16 row width), so the TQ4
+                // cache has exactly the shape of the bf16 one: K and V are two
+                // separate shim BDs on channels 0 and 1, read through the
+                // memtile exactly like the bf16 path.
                 size_t k_offset = (size_t)kv_begin * kv_row + (size_t)kv_head_offset * DH;
                 seq->npu_dma_memcpy_nd(
                     2, 2,
@@ -181,27 +170,6 @@ void gen_seq_1_4(
                     {0, (uint32_t)(128 * kv_row), (uint32_t)kv_row, 1},
                     -1, 0, false
                 );
-#endif
-                // The whole k plane in, not half the cache: that form assumed
-                // DK == DV, which is true for this model and is not a property
-                // of the layout.
-#if defined(TQ4_KV)
-                {
-                    const size_t v_row = (size_t)(136 / 2) * Num_of_d_in_KV_cache;
-                    const size_t v_plane_tq4 = (size_t)MAX_L * v_row;
-                    size_t v_offset = v_plane_tq4 + (size_t)kv_begin * v_row
-                                    + (size_t)kv_head_offset * (136 / 2);
-                    seq->npu_dma_memcpy_nd(
-                        2, 2,
-                        MM2S, KV_IT[grp],
-                        (npu_bd_id)(bd_offset + 4), it_channel_1,
-                        {0, 0, 0, (uint32_t)v_offset},
-                        {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(136 / 2)},
-                        {0, (uint32_t)(128 * v_row), (uint32_t)v_row, 1},
-                        -1, 0, false
-                    );
-                }
-#else
                 size_t v_offset = v_plane + k_offset;
                 seq->npu_dma_memcpy_nd(
                     2, 2,
@@ -212,7 +180,6 @@ void gen_seq_1_4(
                     {0, (uint32_t)(128 * DH * Num_of_d_in_KV_cache), (uint32_t)(DH * Num_of_d_in_KV_cache), 1},
                     -1, 0, false
                 );
-#endif
             } // grp
 
             if (round > 0){

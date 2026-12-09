@@ -22,9 +22,6 @@ extern "C" {
         bf16 *__restrict q,
         bf16 *__restrict in_ping,
         bf16 *__restrict in_pong,
-#if defined(TQ4_KV)
-        bf16 * kq_scratch,           ///< lk x dh, dequantised block
-#endif
         bf16 * s,
         bf16 * m,
         float * y,
@@ -113,28 +110,26 @@ extern "C" {
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
 #if defined(TQ4_KV)
-                    // The in payload is `lk` packed rows of 136 B:
-                    // [0..128) 4-bit indices (rotated), [128..132) RMS f32.
-                    // q arrives already rotated, so a key is a LUT lookup.
-                    float rms_local[lk];
+                    // Each bf16 slot is [12-bit rms][4-bit code]; the dequant
+                    // is element-wise and in place, so the buffer the memtile
+                    // wrote ends up exactly the layout _attn_qk expects.
                     {
-                        // Lloyd-Max 4-bit codebook, N(0,1); constant per model.
                         const float cb[16] = {
                             -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
                              0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
                         };
-                        const uint8_t* rows = (const uint8_t*)k;
+                        bf16* inbuf = k;
                         for (int kk = 0; kk < lk; kk++) {
-                            const uint8_t* row = rows + (size_t)kk * 136;
-                            for (int c = 0; c < dh; c++)
-                                kq_scratch[kk * dh + c] =
-                                    (bf16)cb[(row[c >> 1] >> (4 * (c & 1))) & 0xF];
-                            float r;
-                            __builtin_memcpy(&r, row + 128, sizeof(r));
-                            rms_local[kk] = r;
+                            const uint8_t* row = (const uint8_t*)inbuf + (size_t)kk * 512;
+                            for (int c = 0; c < dh; c++) {
+                                const uint8_t* sp = row + (size_t)c * 2;
+                                const uint16_t slot = (uint16_t)(sp[0] | (sp[1] << 8));
+                                const float rms =
+                                    0.02f + (float)(slot >> 4) * (0.78f / 4095.0f);
+                                inbuf[kk * dh + c] = (bf16)(cb[slot & 0xF] * rms);
+                            }
                         }
                     }
-                    k = kq_scratch;
 #endif
                     if (valid_rows > 8) {
                         _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
@@ -149,15 +144,9 @@ extern "C" {
                         for (int z = 0; z < lq; z++)
                             zero_vectorized<bf16, lk>(s + j * lq * lk + z * lk);
                     }
-#if defined(TQ4_KV)
-                    // q.k in the rotated domain is `dot * rms_k`.
-                    for (int z = 0; z < lq; z++)
-                        for (int kk = 0; kk < lk; kk++)
-                            s[j * lq * lk + z * lk + kk] = (bf16)(
-                                (float)s[j * lq * lk + z * lk + kk] * rms_local[kk]);
-#endif
                     _lock_release(in_prod_lock);
                     apply_mask_and_get_max(s + j * lq * lk, m, pointer_block_inner_k, pointer_block_inner_q, pointer_block_inner_k_current);
+
                 }
                 for (int j = 0; j < lq; j++){
                     aie::vector<bf16, lk> m_vec = aie::load_v<lk>(m + j * lk);
@@ -174,31 +163,26 @@ extern "C" {
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
 #if defined(TQ4_KV)
-                    // V rows are the same 136-byte format as K. The AV
-                    // accumulator is `y += (p * rms_v) * c_v` in the rotated
-                    // domain; y is rotated back once per block, below.
-                    float rms_v[lk];
+                    // Same element-wise in-place dequant for V; rms is folded
+                    // into the value, so `y += p * v` is the rotated-domain
+                    // accumulation and only `from_domain(y)` is left per block.
                     {
                         const float cbv[16] = {
                             -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
                              0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
                         };
-                        const uint8_t* rows = (const uint8_t*)v;
+                        bf16* vinbuf = v;
                         for (int kk = 0; kk < lk; kk++) {
-                            const uint8_t* row = rows + (size_t)kk * 136;
-                            for (int c = 0; c < dh; c++)
-                                kq_scratch[kk * dh + c] =
-                                    (bf16)cbv[(row[c >> 1] >> (4 * (c & 1))) & 0xF];
-                            float r;
-                            __builtin_memcpy(&r, row + 128, sizeof(r));
-                            rms_v[kk] = r;
+                            const uint8_t* row = (const uint8_t*)vinbuf + (size_t)kk * 512;
+                            for (int c = 0; c < dh; c++) {
+                                const uint8_t* sp = row + (size_t)c * 2;
+                                const uint16_t slot = (uint16_t)(sp[0] | (sp[1] << 8));
+                                const float rms =
+                                    0.02f + (float)(slot >> 4) * (0.78f / 4095.0f);
+                                vinbuf[kk * dh + c] = (bf16)(cbv[slot & 0xF] * rms);
+                            }
                         }
                     }
-                    for (int z = 0; z < lq; z++)
-                        for (int kk = 0; kk < lk; kk++)
-                            s[j * lq * lk + z * lk + kk] = (bf16)(
-                                (float)s[j * lq * lk + z * lk + kk] * rms_v[kk]);
-                    v = kq_scratch;
 #endif
                     if (valid_rows > 8)
                         _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
@@ -211,8 +195,7 @@ extern "C" {
             }
 #if defined(TQ4_KV)
             // Back out of the rotated domain once per block, not per key.
-            for (int r = 0; r < lq; r++)
-                tq4aie::from_domain(y + (size_t)r * dh, dh, 0x1234u);
+            tq4aie::from_domain_rows(y, lq, dh, 0x1234u);
 #endif
             _lock_release(q_prod_lock);
             aie::vector<float, lq> l_vec = aie::load_v<lq>(l);

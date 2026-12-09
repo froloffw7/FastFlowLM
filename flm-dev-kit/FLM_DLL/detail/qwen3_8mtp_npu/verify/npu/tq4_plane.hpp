@@ -2,27 +2,21 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file verify/npu/tq4_plane.hpp
-/// \brief Packed 4-bit KV plane: the layout the attention BDs will stream.
+/// \brief Packed 4-bit KV plane in the bf16 plane shape the attention relay
+/// already understands.
 ///
-/// One key row is 136 bytes, a multiple of 8 because an AIE DMA descriptor
-/// whose inner dimension is not 8-byte aligned never completes (measured:
-/// 646-byte rows hung the shim->CT BD; 648 worked):
+/// The memtile S2MM in this toolchain only delivers the base bf16-shaped plane
+/// (128 keys x 256 bf16 = 512 B per key), so a TQ4 key is stored in exactly
+/// that shape: one 16-bit slot per dimension,
 ///
-///   [0..128)   4-bit indices, 2 per byte, little nibble first
-///   [128..132) the vector's RMS as f32
-///   [132..136) pad
+///   slot = [12-bit quantised RMS][4-bit code]
 ///
-/// A 16-key payload block is therefore 16 x 136 = 2176 B, which replaces the
-/// 8 KiB bf16 chunk the `in` BD sends today -- the same BD, 3.76x fewer bytes,
-/// and the CT's two `in` buffers drop from 16 KiB to ~4.3 KiB, which is what
-/// makes room for the 8 KiB dequantisation scratch.
-///
-/// Rows are token-major, KV heads side by side inside a row, exactly as the
-/// bf16 plane is today; each (token, kv head) pair contributes one 136-byte
-/// row.
+/// The kernel then dequantises element-wise in place at the same address, and
+/// the base `_attn_qk` / `_attn_fv` see the usual layout unchanged.
 #ifndef __QWEN3_8MTP_NPU_TQ4_PLANE_HPP__
 #define __QWEN3_8MTP_NPU_TQ4_PLANE_HPP__
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -31,35 +25,45 @@
 
 namespace qwen38::tq4 {
 
-constexpr int ROW_BYTES = 136;   ///< 128 packed + 4 rms + 4 pad
-constexpr int PACKED_BYTES = DIM / 2;
-constexpr int RMS_OFF = PACKED_BYTES;
-constexpr int ROW_PAD = ROW_BYTES - PACKED_BYTES - 4;
+constexpr int ROW_BYTES = 512;   ///< 256 slots x 2 B, the bf16 row width
+constexpr float RMS_MIN  = 0.02f;
+constexpr float RMS_STEP = 0.78f / 4095.0f;
 
-/// Pack one vector into `row` (ROW_BYTES), RMS in the header.
+inline uint16_t rms_to_q(float rms) {
+    int q = (int)std::lround((rms - RMS_MIN) / RMS_STEP);
+    q = q < 0 ? 0 : (q > 4095 ? 4095 : q);
+    return (uint16_t)q;
+}
+
+inline float q_to_rms(uint16_t q) { return RMS_MIN + (float)q * RMS_STEP; }
+
+/// Pack one vector into `row` (ROW_BYTES) and return its RMS.
 inline float pack_row(const float* v, uint32_t seed, const float* cb, uint8_t* row) {
-    std::memset(row, 0, ROW_BYTES);
-    const float rms = pack(v, DIM, 4, seed, cb, row);
-    std::memcpy(row + RMS_OFF, &rms, sizeof(rms));
+    uint8_t packed[DIM / 2];
+    const float rms = pack(v, DIM, 4, seed, cb, packed);
+    const uint16_t rq = rms_to_q(rms);
+    for (int c = 0; c < DIM; c++) {
+        const uint16_t code = (uint16_t)((packed[c >> 1] >> (4 * (c & 1))) & 0xF);
+        const uint16_t slot = (uint16_t)((rq << 4) | code);
+        std::memcpy(row + (size_t)c * 2, &slot, 2);
+    }
     return rms;
 }
 
-/// RMS stored in `row`.
+/// RMS stored in the first slot's header (all slots carry the same header).
 inline float row_rms(const uint8_t* row) {
-    float rms;
-    std::memcpy(&rms, row + RMS_OFF, sizeof(rms));
-    return rms;
-}
-
-/// Pack a whole plane: `keys` rows of DIM, one output row each.
-inline void pack_plane(const float* v, int keys, uint32_t seed, const float* cb, uint8_t* out) {
-    for (int t = 0; t < keys; t++)
-        pack_row(v + (size_t)t * DIM, seed, cb, out + (size_t)t * ROW_BYTES);
+    uint16_t s;
+    std::memcpy(&s, row, sizeof(s));
+    return q_to_rms((uint16_t)(s >> 4));
 }
 
 /// One packed row back to centroids (rotated domain), plus its RMS.
 inline void unpack_row(const uint8_t* row, const float* cb, float* out, float* rms) {
-    unpack(row, DIM, 4, cb, out);
+    for (int c = 0; c < DIM; c++) {
+        uint16_t s;
+        std::memcpy(&s, row + (size_t)c * 2, 2);
+        out[c] = cb[s & 0xF];
+    }
     if (rms) *rms = row_rms(row);
 }
 

@@ -45,10 +45,7 @@ def flow_arch():
 
             mctx = mlir_context()
             q_ty = mctx.data_ty('q_ty', (lq_ct, d), q_dtype)
-            if TQ4:
-                in_ty = mctx.data_ty('in_ty', (lk, 136), np.dtype[np.uint8])
-            else:
-                in_ty = mctx.data_ty('in_ty', (lk, d), k_dtype)
+            in_ty = mctx.data_ty('in_ty', (lk, d), k_dtype)
             q_mem_ty = mctx.data_ty('q_mem_ty', (lq_mt * 2, d), q_dtype)
             in_mem_ty = mctx.data_ty('in_mem_ty', (lk_mt * 2, d), k_dtype)
 
@@ -66,12 +63,7 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
-            if TQ4:
-                # The CT in chunk is 16 packed rows of 136 B = 2176 B, not 8 KiB.
-                scratch_ty = mctx.data_ty('scratch_ty', (lk, d), k_dtype)
-                mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, scratch_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
-            else:
-                mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
+            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_ct * 4 * d, T.bf16()), sym_visibility = "public")
@@ -111,13 +103,24 @@ def flow_arch():
             # sharing k and v between 2 CUs
             # k_in & v_in
             for j in range(2):
-                connect_dma(IT[4 * j + 3], MT[4 * j + 3], 0, 0)
-                connect_dma(IT[4 * j + 3], MT[4 * j + 3], 1, 1)
-                for i in range(total_rows):
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j], 0, 1)
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
+                if TQ4:
+                    # Bypass: the per-16-key shim BD chain feeds the CT's in
+                    # channel directly, one BD per CT arm, so the toolchain
+                    # pacing is a sequence of short BDs rather than one long
+                    # plane write.
+                    for i in range(total_rows):
+                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j], 0, 1)
+                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
+                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
+                        connect_dma(IT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
+                else:
+                    connect_dma(IT[4 * j + 3], MT[4 * j + 3], 0, 0)
+                    connect_dma(IT[4 * j + 3], MT[4 * j + 3], 1, 1)
+                    for i in range(total_rows):
+                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j], 0, 1)
+                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
+                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
+                        connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
     
             # o_out
             for j in range(4):

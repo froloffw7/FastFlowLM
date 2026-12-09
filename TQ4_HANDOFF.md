@@ -1,8 +1,11 @@
-# TurboQuant 4-bit KV — handoff (2026-12-08)
+# TurboQuant 4-bit KV — handoff (2026-12-08, updated 2026-12-09)
 
-Everything needed to resume without re-deriving anything. Branch `tq4-kv`,
-HEAD `c9b69276`. Base path (production, no TQ4) is untouched: 298 778 B
-xclbin, cos 0.9989 on the unit test.
+**Status: DONE.** TQ4 prefill passes: cos 0.998496 (base 0.998953), 70.3 ms.
+Root cause (blocked `y` layout) and fix are in "Session 3" at the end.
+Branch `tq4-kv`, HEAD `17aa1b11`, all changes uncommitted.
+
+Everything needed to resume without re-deriving anything. Base path
+(production, no TQ4) is untouched: cos 0.998953 on the unit test.
 
 ## Goal
 
@@ -33,18 +36,12 @@ arithmetic on the NPU at 2.9e-7 vs CPU.
 
 ## Open problem
 
-The CT receives exactly **one** 1088-element chunk correctly; every later
-chunk is zeros (or, in one variant, an exact repeat of chunk 0), so the
-softmax denominator becomes 0 and the output is NaN. Tried, all with the same
-outcome:
+Resolved on 2026-12-09 (session 3). The bug was not in the relay or the math:
+`y`/`o` is stored 8x8-blocked, and the inverse WHT was applied per contiguous
+256-float "row". `from_domain_rows` is now layout-aware; TQ4 passes
+(cos 0.998496) with the IRON byte-identical to base. See "Session 3".
 
-1. one multi-dim strided BD, `[(16,1088),(4,272),(272,1)]`;
-2. one two-plane BD, `[(2,8704),(8,1088),(4,272),(272,1)]`;
-3. a 16-BD chain with constant offsets (`offset = k*1088`), no strides at all.
-
-So the dimension-list semantics and the chunk stride are **not** the cause.
-The cut after one acquisition points at the CT-S2MM <-> MT sender handshake
-(ping/pong arming) or a short shim->MT plane write.
+The historical lock/relay investigation and its fixes remain in "Session 2".
 
 ## MT channel map (`attn_memtile_odd`, the only body with the in channel)
 
@@ -135,29 +132,162 @@ LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/tmp/opencode/xrt/root/usr/lib:... \
 - `/tmp/opencode/dispatch_proto`: the two-kernels-in-one-CT prototype (M=8
   project, shelved: 77.8 KiB of buffers vs 64 KiB per CT).
 
-## Continuation prompt (paste into a fresh session)
+## Status: DONE (2026-12-09, session 3)
+
+The TQ4 attention prefill path now works:
 
 ```
-You are resuming TurboQuant 4-bit KV work in /home/opencode/projects/NPU2/FastFlowLM
-on branch tq4-kv (HEAD c9b69276). Read TQ4_HANDOFF.md at the repo root first;
-it is the single source of truth (status, MT channel map, lock math, AIE
-gotchas, build commands, next experiments). Also read PROJECT_CONTEXT.md
-section "TurboQuant 4-bit KV: kernel complete, MT layout open".
-
-State: the TQ4 attention bitstream builds (468 762 B) and runs on the NPU
-(RyzenAI-npu6, aie2p). The dequant arithmetic is proven on hardware (2.9e-7 in
-the standalone unit) and the first K/V chunks arrive byte-exactly in the real
-attention unit, but every chunk after the first is zero, so the softmax
-denominator hits 0 and the output is NaN. Strided BDs, two-plane BDs and a
-16-BD chain with constant offsets all fail the same way, so the dimension-list
-semantics is not the cause; the prime suspect is the CT-S2MM <-> MT ping/pong
-arming handshake.
-
-Do exactly the next experiment from the handoff: capture the second chunk
-(j==1) into a static dump buffer inside attn.cc, hand it to `o`, print words
-1088..1103 on the host, and compare with the expected key-16 row. Report
-whether the bytes are present in the MT or not, then choose the follow-up from
-the handoff. Do not change the base (non-TQ4) path; a clean build is required
-after any KERNEL_ARGS change. Do not guess BD shapes: three were already
-eliminated. Answer the user in Russian; keep reports short and numeric.
+base (bf16)  cos 0.998953,  3.4 ms
+TQ4 (4-bit)  cos 0.998496, 70.3 ms   PASSED
+per-head cos >= 0.9984 (all 24 heads), cross-head control 0.024
 ```
+
+Root cause and fix are in "Session 3" below. Diagnostics are removed from the
+tree; `input_with_addresses.mlir` is byte-identical to the saved base copy
+(`/tmp/opencode/base_addr.mlir`), so the IRON path is exactly the base one and
+the non-TQ4 path is untouched.
+
+Build/run commands are unchanged from the Session 2 section:
+
+```
+export MLIR_AIE_DIR=$HOME/flm-toolchain/mlir-aie
+export PEANO_INSTALL_DIR=$HOME/flm-toolchain/peano/llvm-aie
+cd $HOME/projects/NPU2/FastFlowLM/flm-dev-kit && source FLM_Xclbin/setup.sh
+cd FLM_Xclbin/Qwen3_8/gated_attention_prefill
+rm -rf build
+ATTN_TQ4=1 make bitstream MODEL_TYPE=QWEN3_8_27B \
+  KERNEL_ARGS="-DMODEL_TYPE=QWEN3_8_27B -DTQ4_KV"
+ln -sfn QWEN3_8_27B/xclbins build/xclbins
+g++ -std=c++20 -O2 -fopenmp -mavx2 -march=native -mfma -DTQ4_KV \
+  -Ihost -I../../host_common \
+  -I$HOME/projects/NPU2/FastFlowLM/flm-dev-kit/FLM_DLL/detail/qwen3_8mtp_npu \
+  -I$HOME/projects/NPU2/FastFlowLM/flm-dev-kit/FLM_DLL/include \
+  -I/opt/xilinx/xrt/include host/host.cpp host/cpu_ref_attention.cpp \
+  -L/opt/xilinx/xrt/lib -lxrt_coreutil \
+  $HOME/projects/NPU2/FastFlowLM/src/lib/xrt/libaiebu.a \
+  -lboost_program_options -lboost_filesystem -o run_tq4.exe
+LD_LIBRARY_PATH=/opt/xilinx/xrt/lib/x86_64-linux-gnu:/tmp/opencode/xrt/root/usr/lib/x86_64-linux-gnu:/opt/xilinx/xrt/lib:/tmp/opencode/xrt/root/usr/lib \
+  ./run_tq4.exe -l 128 -b 0
+```
+
+---
+
+## Session 2 (2026-12-09): MT relay restored, base-shaped plane, exact isolation
+
+### State
+
+- Branch `tq4-kv`, HEAD `17aa1b11`. 7 modified files (uncommitted):
+  `tq4_plane.hpp`, `host.cpp`, `seq_gen.hpp`, `attn_aie.py`, `attn_tile.py`, `attn.cc`, `tq4_aie.h`.
+- Base (non-TQ4) path untouched and passing: **cos 0.998953, NPU 3.4 ms**.
+- TQ4 builds and runs: **NPU ~70 ms, cos 0.012** (FAILED, but no hang).
+
+### What now works (proven with dumps)
+
+- MT relay restored (`shim IT3/IT7 -> MT3/MT7 -> CT`); shim cannot broadcast to
+  16 CTs directly (bypass delivers nothing).
+- The only memtile S2MM shape that delivers is the **base bf16-shaped 64-KB
+  plane (512 B per key)**. All 160/256-B planes delivered only one innermost
+  element, invariant to shim BD shape/burst/D0/MT dims.
+- Key stored as one 16-bit slot per dim: `[12-bit rms][4-bit code]`; the kernel
+  dequantises **element-wise in place** (`cb[code]*rms` at the same address),
+  so `_attn_qk`/`_attn_fv` see the base layout unchanged. `from_domain` runs
+  once per block (`from_domain_rows`).
+- Verified against the host: rotated V dims 0..15 match (`v_rot` vs `y`), and
+  the K scores for **keys 0..7 of chunk 0 match `q0.k[k].scale` exactly**.
+
+### Causes found and fixed this session
+
+1. RTP addresses move when the CT buffer layout changes; the host hardcodes the
+   base's. Fixed by making the IRON exactly the base (removed the scratch
+   buffer) so RTP is again 61568/11904/61600/11936.
+2. 16 inlined `tq4aie::from_domain` calls made the kernel time out at 60 s;
+   a single `from_domain_rows(y, lq, dh, seed)` runs in ~70 ms.
+3. rms range was [0.05,0.30] but V rms is ~0.5 (saturated); widened to
+   [0.02,0.78] in both `tq4_plane.hpp` and the kernel.
+
+### Remaining defect (exactly isolated)
+
+In chunk 0, token 0, the scores are:
+```
+s_ref : 0.0017 0.0438 0.0302 -0.0094 0.1045 0.0141 0.0059 -0.0141 | 0.0001 0.0064 -0.0262 ...
+s_pre : 0.0015 0.0435 0.0295 -0.0099 0.1035 0.0138 0.0056 -0.0142 | 4.78   1.77  -1.26  ...
+```
+Keys 0..7 match; **keys 8..15 are wrong** (different values, not a scale).
+So the second 8-key tile (`_attn_qk`'s `pK2 = pK + MMUL::size_B`, buffer
+positions 64..127 + colA*128) holds the wrong data. This spreads the softmax,
+so `y` accumulates the wrong keys and the output decorrelates (cos ~0).
+
+Note: the dequant itself is element-wise and correct; the problem is which
+(key, dim) the base S2MM's swizzle puts at those positions in the CT in-buffer
+for the **second key tile**, or the host's packing for keys 8..15.
+
+### Next experiments (in order)
+
+1. Dump the dequantised K at the second-tile positions (`inbuf[64..127]` and
+   `+colA*128`) and compare with the host's slot decode; this shows whether the
+   tile is shifted or the values differ.
+2. Build the base with the host storing the reconstructed `k_host`/`v_host`
+   (already computed in `pack_plane`) and dump the same positions; if the base's
+   second tile also differs, the host packing for keys 8..15 is wrong.
+3. If the tile is shifted, derive the exact S2MM swizzle (base dims
+   `[(8,4096),(16,8),(32,128),(8,1)]`, len 32768) and either pre-permute the
+   host plane accordingly or adapt the dequant's position mapping.
+
+
+---
+
+## Session 3 (2026-12-09): root cause found, TQ4 passes
+
+### Two measurement mistakes that hid the bug
+
+1. **The `o` DMA scatters an 8-row x 8-dim CT block** to
+   `o_npu[token*DQ + dim]` (`o_dims = [(lq//8, 8*d), (d//8, 8), (8, d), (8,1)]`).
+   Writing `o[0..63] = dump_k2[0..63]` therefore put `dump_k2[0..7]` at
+   `o_npu[0..7]` but `dump_k2[8..15]` at `o_npu[256..263]`.  Earlier prints of
+   `o_npu[8..15]` were the real y output of token 0 dims 8..15, not K/V
+   elements.  Consequence: the "keys 8..15 are wrong" conclusion was an
+   artifact; a correct dump showed **all 16 scores match q0.k[k].scale**.
+2. **The `in` buffers are refilled by DMA after `_lock_release(in_prod_lock)`**,
+   so a K dump positioned after the mmul can read the next ping/pong transfer
+   (the compiler is free to sink the loads).  V must be captured inside the
+   dequant loop, under the lock.
+
+### The actual bug
+
+`y` (and the `o` block) is **not** `[row][dim]`.  `scale_div_aie` loads 64
+contiguous floats as eight rows x eight dimensions and broadcasts `l[0..7]`,
+so the layout is
+
+```
+y[block(o_row)][dim_block][row][dim_in_block]
+y index = (r/8)*8*dh + (d/8)*64 + (r%8)*8 + (d%8)
+```
+
+Equivalent: `y[o_col*64 + r*8 + c]` is row `r`, dimension `o_col*8 + c`.
+`from_domain_rows` applied a plain contiguous 256-float inverse WHT at
+`y + r*256`, i.e. it mixed eight different query rows per transform.  Direct
+proof: `y` before the call equalled `H(v0)` in dims 0..7, while dims 8..15
+belonged to another row; after the call the vector was unrelated to `v0`.
+
+Everything else was already correct: K dequant, V dequant (captured under the
+lock: cos 1.0000 vs `H(v_host)`, keys 0 and 8), scores (16/16 exact), causal
+mask (`s_post = [s0, -inf, ...]`), softmax (`[1, 0, ...]`).
+
+### Fix (kernel/tq4_aie.h)
+
+`from_domain_rows` is now layout-aware:
+
+- len 1/2/4 butterflies stay inside one 8-dim block (contiguous 8 floats);
+- len 8..128 butterflies pair dimension blocks, which are 64 floats apart;
+- the 1/sqrt(n) scale and the LCG sign pattern are applied in natural
+  dimension order through `base[(d>>3)*64 + (d&7)]`.
+
+`from_domain` is kept as a non-inlined standalone reference; the noinline
+change was tried while chasing the bug and is harmless (it was not the cause).
+
+### Result
+
+`./run_tq4.exe -l 128 -b 0`: cos 0.998496, normalized MSE 0.0029, NPU 70.3 ms,
+all 24 heads >= 0.9984, control 0.0242, PASSED.  Base remains cos 0.998953.
+The IRON output is byte-identical to the base one, and every kernel change is
+inside `#if defined(TQ4_KV)`.

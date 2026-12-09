@@ -58,10 +58,67 @@ inline void to_domain(float* a, int n, uint32_t seed) {
 }
 
 /// f = g^-1 = (WHT, 1/sqrt(n), signs).
-inline void from_domain(float* a, int n, uint32_t seed) {
+///
+/// Kept out of line on purpose: Peano miscompiles this butterfly when it is
+/// inlined inside a loop over rows (the inlined copy produces a wrong vector
+/// although the identical standalone call is correct), and fully unrolling
+/// 16 copies also blows up the core's code size (60 s timeout).
+__attribute__((noinline)) void from_domain(float* a, int n, uint32_t seed) {
     wht(a, n);
     for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
     apply_signs(a, n, seed);
+}
+
+/// Inverse transform for one logical row of the attention `y`/`o` buffer.
+///
+/// `y` is NOT plain [row][dim]: the kernel's o path stores it as 8x8 blocks,
+/// `y[o_col*64 + r*8 + c]` being row `r`, dimension `o_col*8 + c` (that is what
+/// `scale_div_aie` consumes: eight rows of eight dimensions, with l[0..7]).
+/// A contiguous 256-float WHT would therefore mix eight different query rows,
+/// so the butterflies are mapped through the layout:
+///   - len 1/2/4 stay inside one 8-dim block (contiguous),
+///   - len 8..128 pair blocks, which are 64 floats apart.
+/// The scale and the sign pattern are still applied in natural dimension order.
+inline void from_domain_rows(float* y, int rows, int n, uint32_t seed) {
+    for (int r = 0; r < rows; ++r) {
+        float* base = y + (r >> 3) * 8 * n + (r & 7) * 8;
+
+        // len = 1, 2, 4: an 8-point WHT inside every dimension block.
+        for (int q = 0; q < n / 8; ++q) {
+            float* a = base + q * 64;
+            for (int len = 1; len < 8; len <<= 1)
+                for (int i = 0; i < 8; i += len << 1)
+                    for (int j = 0; j < len; ++j) {
+                        const float u = a[i + j], v = a[i + j + len];
+                        a[i + j] = u + v;
+                        a[i + j + len] = u - v;
+                    }
+        }
+
+        // len = 8 .. n/2: butterflies across dimension blocks (64 floats/block).
+        for (int len = 8; len < n; len <<= 1) {
+            const int blk = len >> 3;
+            for (int q = 0; q < n / 8; q += blk << 1)
+                for (int j = 0; j < blk; ++j) {
+                    float* a = base + (q + j) * 64;
+                    float* b = base + (q + j + blk) * 64;
+                    for (int c = 0; c < 8; ++c) {
+                        const float u = a[c], v = b[c];
+                        a[c] = u + v;
+                        b[c] = u - v;
+                    }
+                }
+        }
+
+        for (int d = 0; d < n; ++d)
+            base[(d >> 3) * 64 + (d & 7)] *= INV_SQRT_DIM;
+        uint32_t s = seed;
+        for (int d = 0; d < n; ++d)
+            if (lcg(s) & 0x80000000u) {
+                float* p = base + (d >> 3) * 64 + (d & 7);
+                *p = -*p;
+            }
+    }
 }
 
 /// Packed indices -> centroids, still in the rotated domain.
