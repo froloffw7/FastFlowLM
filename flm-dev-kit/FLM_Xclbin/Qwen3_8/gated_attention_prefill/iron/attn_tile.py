@@ -59,6 +59,17 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
                             name = f"lut_cd_{ct_row}_{ct_col}")
         lut_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
             IntegerType.get_signless(32), 3)
+        # The 5-bit V table is twice as wide (32 entries); it is a second
+        # pair, not a second bank pair, because K and V are dequantised at
+        # different times.
+        lutv_ab = aie.buffer(tile = ct, datatype = mctx.lut5_ty,
+                             name = f"lutv_ab_{ct_row}_{ct_col}")
+        lutv_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
+            IntegerType.get_signless(32), 0)
+        lutv_cd = aie.buffer(tile = ct, datatype = mctx.lut5_ty,
+                             name = f"lutv_cd_{ct_row}_{ct_col}")
+        lutv_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
+            IntegerType.get_signless(32), 3)
 
     q_prod_lock = aie.lock(ct, lock_id = 0, init = 1)
     q_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
@@ -71,7 +82,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     def core_body():
         for _ in range_(0xFFFFFFFF):
             if TQ4:
-                attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1, lut_ab, lut_cd)
+                attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1, lut_ab, lut_cd, lutv_ab, lutv_cd)
             else:
                 attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1)
     

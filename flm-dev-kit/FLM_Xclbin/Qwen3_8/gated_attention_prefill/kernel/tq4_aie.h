@@ -65,12 +65,22 @@ constexpr uint16_t CB4_BITS[16] = {
     0x3E03, 0x3EC7, 0x3F28, 0x3F71, 0x3FA1, 0x3FCF, 0x4004, 0x402F,
 };
 
-/// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = RMS_MIN + rms_q*step.
-/// The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the
-/// range is [0, 16]: step 0.0039, relative error <= 0.4% at rms 0.5.  The old
-/// [0.02, 0.8] range saturated every K vector and large V vectors.
+/// 32-level Lloyd-Max codebook, N(0,1), for the 5-bit V slots.
+constexpr uint16_t CB5_BITS[32] = {
+    0xC04C, 0xC027, 0xC00E, 0xBFF7, 0xBFD8, 0xBFBD, 0xBFA5, 0xBF8F,
+    0xBF76, 0xBF50, 0xBF2D, 0xBF0C, 0xBED6, 0xBE98, 0xBE35, 0xBD71,
+    0x3D71, 0x3E35, 0x3E98, 0x3ED6, 0x3F0C, 0x3F2D, 0x3F50, 0x3F76,
+    0x3F8F, 0x3FA5, 0x3FBD, 0x3FD8, 0x3FF7, 0x400E, 0x4027, 0x404C,
+};
+
+/// Slot layout: K `[12-bit rms_q][4-bit code]`, V `[11-bit rms_q][5-bit code]`,
+/// rms = RMS_MIN + rms_q*step.  The real model's per-head K/V rms spans
+/// ~0.28 .. 5.4 (K ~1.1-1.6), so both ranges are [0, 16]: K step 0.0039,
+/// V step 0.0078.  The old [0.02, 0.8] range saturated every K vector and
+/// large V vectors.
 constexpr float RMS_MIN  = 0.0f;
 constexpr float RMS_STEP = 16.0f / 4095.0f;
+constexpr float RMS_STEP_V = 16.0f / 2047.0f;
 
 /// Fill the two IRON LUT buffers with the codebook.
 ///
@@ -120,6 +130,56 @@ __attribute__((noinline)) void dequant_slots(bf16* buf, int n,
         const aie::vector<float, V> rms_f = aie::to_float(rmsq);
         const aie::vector<float, V> rms =
             aie::add(aie::mul(rms_f, vstep).to_vector<float>(), vmin);
+
+        const aie::accum<accfloat, V> val = aie::mul(cb_f, rms);
+        aie::store_v(buf + i, val.to_vector<bf16>());
+    }
+}
+
+/// Fill the 32-entry V table pair.
+///
+/// aie2p stores each 16-entry run twice: the 128-byte array is
+/// `[v0..v15][v0..v15][v16..v31][v16..v31]`.  Probed on npu2: keys 0..31
+/// return entries 0..31 with `step_bits=0`.
+inline void init_lut5(uint16_t* ab, uint16_t* cd) {
+    for (int i = 0; i < 16; i++) {
+        const uint16_t lo = CB5_BITS[i];
+        const uint16_t hi = CB5_BITS[16 + i];
+        ab[i] = ab[i + 16] = lo;
+        ab[32 + i] = ab[48 + i] = hi;
+        cd[i] = cd[i + 16] = lo;
+        cd[32 + i] = cd[48 + i] = hi;
+    }
+}
+
+/// Element-wise in-place dequant of the 5-bit V slots (n a multiple of 32).
+///
+/// The slot is `[11-bit rms][5-bit code]`; one 32-entry LUT fetch handles 32
+/// slots, and the 32 codes index the whole table (no bit-4 select).
+__attribute__((noinline)) void dequant_slots_v(bf16* buf, int n,
+                                               const uint16_t* ab,
+                                               const uint16_t* cd) {
+    constexpr int V = 32;
+    using lut_t = aie::lut<4, bf16>;
+    const lut_t lut(32, (const bf16*)ab, (const bf16*)cd);
+    aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
+        lookup(lut, /*step_bits=*/0);
+    const aie::vector<float, V> vstep = aie::broadcast<float, V>(RMS_STEP_V);
+
+    const uint16_t* slots = (const uint16_t*)buf;
+    for (int i = 0; i < n; i += V) {
+        const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
+        const aie::vector<uint16_t, V> code =
+            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0x1F));
+        const aie::vector<bf16, V> cb = lookup.fetch(code);
+
+        aie::accum<accfloat, V> cb_acc;
+        cb_acc.from_vector(cb);
+        const aie::vector<float, V> cb_f = cb_acc.to_vector<float>();
+
+        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 5);
+        const aie::vector<float, V> rms =
+            aie::mul(aie::to_float(rmsq), vstep).to_vector<float>();
 
         const aie::accum<accfloat, V> val = aie::mul(cb_f, rms);
         aie::store_v(buf + i, val.to_vector<bf16>());

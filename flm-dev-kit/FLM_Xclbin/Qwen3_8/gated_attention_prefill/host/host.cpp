@@ -182,6 +182,12 @@ int main(int argc, char **argv) {
         -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
          0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
     };
+    static const float CB5[32] = {
+        -3.1832f, -2.6029f, -2.2229f, -1.9298f, -1.6865f, -1.4758f, -1.2882f, -1.1178f,
+        -0.9609f, -0.8144f, -0.6764f, -0.5450f, -0.4187f, -0.2964f, -0.1768f, -0.0587f,
+         0.0587f,  0.1768f,  0.2964f,  0.4187f,  0.5450f,  0.6764f,  0.8144f,  0.9609f,
+         1.1178f,  1.2882f,  1.4758f,  1.6865f,  1.9298f,  2.2229f,  2.6029f,  3.1832f,
+    };
     for (int t = 0; t < L_padded; t++)
         for (int h = 0; h < NUM_ATTN_HEADS; h++) {
             float vv[256];
@@ -191,21 +197,27 @@ int main(int argc, char **argv) {
         }
 
     std::vector<uint8_t> kp((size_t)L_padded * 2048), vp((size_t)L_padded * 2048);
-    auto pack_plane = [&](std::vector<bf16>& plane, std::vector<uint8_t>& out) {
+    auto pack_plane = [&](std::vector<bf16>& plane, std::vector<uint8_t>& out,
+                          bool is_v) {
         for (int t = 0; t < L_padded; t++)
             for (int h = 0; h < NUM_KV_HEADS; h++) {
                 float vv[256], cc[256], rms;
                 bf16* src = plane.data() + (size_t)t * DK + (size_t)h * 256;
                 for (int c = 0; c < 256; c++) vv[c] = (float)src[c];
                 uint8_t* row = out.data() + (size_t)t * 2048 + (size_t)h * 512;
-                qwen38::tq4::pack_row(vv, 0x1234u, CB4, row);
-                qwen38::tq4::unpack_row(row, CB4, cc, &rms);
+                if (is_v) {
+                    qwen38::tq4::pack_row_v(vv, 0x1234u, CB5, row);
+                    qwen38::tq4::unpack_row_v(row, CB5, cc, &rms);
+                } else {
+                    qwen38::tq4::pack_row(vv, 0x1234u, CB4, row);
+                    qwen38::tq4::unpack_row(row, CB4, cc, &rms);
+                }
                 qwen38::tq4::from_domain(cc, 256, 0x1234u);
                 for (int c = 0; c < 256; c++) src[c] = (bf16)(cc[c] * rms);
             }
     };
-    pack_plane(k_host, kp);
-    pack_plane(v_host, vp);
+    pack_plane(k_host, kp, false);
+    pack_plane(v_host, vp, true);
 
     q_0.copy_from(q_rot.data() + (size_t)L_begin * DQ, (size_t)L_padded * DQ - (size_t)L_begin * DQ);
     q_0.sync_to_device();

@@ -55,10 +55,10 @@ void gen_seq_1_4(
     // The TQ4 build adds the two LUT buffers, which the allocator places at
     // the start of banks 0 and 3; every other buffer in those banks shifts by
     // their 64 bytes.  Keep in step with the engine's TQ4 address set.
-    const int l_begin_mha_address = 61632,
-    const int l_end_mha_address   = 11968,
-    const int window_size_address = 61664,
-    const int l_valid_mha_address = 12000
+    const int l_begin_mha_address = 61760,
+    const int l_end_mha_address   = 12096,
+    const int window_size_address = 61792,
+    const int l_valid_mha_address = 12128
 #else
     const int l_begin_mha_address = 61568,
     const int l_end_mha_address   = 11904,

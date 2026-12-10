@@ -37,15 +37,11 @@ inline bool enabled() {
     return on;
 }
 
-/// FLM_TQ4_VERIFY=1: the attention_layer.xclbin is also the TQ4 build, so the
-/// verify/decode path reads slots and the cache must stay packed (no repack).
-inline bool verify_tq4() {
-    static const bool on = [] {
-        const char* e = std::getenv("FLM_TQ4_VERIFY");
-        return e && e[0] && e[0] != '0';
-    }();
-    return on;
-}
+/// The verify/decode kernels still decode 4-bit slots, but the V slots are
+/// now 5-bit, so the packed cache must be repacked to bf16 before any verify
+/// dispatch.  Keep the opt-in off rather than feed the kernels a format they
+/// would silently misread; the base bf16 verify is the validated path.
+inline bool verify_tq4() { return false; }
 
 constexpr int ROW_BYTES = 512;   ///< 256 slots x 2 B, the bf16 row width
 // The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the
@@ -61,6 +57,17 @@ inline uint16_t rms_to_q(float rms) {
 }
 
 inline float q_to_rms(uint16_t q) { return RMS_MIN + (float)q * RMS_STEP; }
+
+/// V slots carry 11 bits of rms and a 5-bit code: step 16/2047 = 0.0078.
+constexpr float RMS_STEP_V = 16.0f / 2047.0f;
+
+inline uint16_t rms_to_q_v(float rms) {
+    int q = (int)std::lround((rms - RMS_MIN) / RMS_STEP_V);
+    q = q < 0 ? 0 : (q > 2047 ? 2047 : q);
+    return (uint16_t)q;
+}
+
+inline float q_to_rms_v(uint16_t q) { return RMS_MIN + (float)q * RMS_STEP_V; }
 
 /// Pack one vector into `row` (ROW_BYTES) and return its RMS.
 inline float pack_row(const float* v, uint32_t seed, const float* cb, uint8_t* row) {
@@ -90,6 +97,53 @@ inline void unpack_row(const uint8_t* row, const float* cb, float* out, float* r
         out[c] = cb[s & 0xF];
     }
     if (rms) *rms = row_rms(row);
+}
+
+/// Pack one V vector: 5-bit codes and an 11-bit rms.
+inline float pack_row_v(const float* v, uint32_t seed, const float* cb5,
+                        uint8_t* row) {
+    float tmp[DIM];
+    float ss = 0.0f;
+    for (int i = 0; i < DIM; ++i) {
+        tmp[i] = v[i];
+        ss += v[i] * v[i];
+    }
+    const float rms = std::sqrt(ss / (float)DIM);
+    const uint16_t rq = rms_to_q_v(rms);
+    if (rms < 1e-8f) {
+        for (int c = 0; c < DIM; c++) {
+            const uint16_t slot = (uint16_t)(rq << 5);
+            std::memcpy(row + (size_t)c * 2, &slot, 2);
+        }
+        return 0.0f;
+    }
+    const float inv = 1.0f / rms;
+    for (int i = 0; i < DIM; ++i) tmp[i] *= inv;
+    to_domain(tmp, DIM, seed);
+    for (int c = 0; c < DIM; c++) {
+        const uint16_t code = (uint16_t)(nearest(cb5, 32, tmp[c]) & 0x1F);
+        const uint16_t slot = (uint16_t)((rq << 5) | code);
+        std::memcpy(row + (size_t)c * 2, &slot, 2);
+    }
+    return rms;
+}
+
+/// RMS stored in the first V slot's 11-bit header.
+inline float row_rms_v(const uint8_t* row) {
+    uint16_t s;
+    std::memcpy(&s, row, sizeof(s));
+    return q_to_rms_v((uint16_t)(s >> 5));
+}
+
+/// One packed V row back to centroids (rotated domain), plus its RMS.
+inline void unpack_row_v(const uint8_t* row, const float* cb5, float* out,
+                         float* rms) {
+    for (int c = 0; c < DIM; c++) {
+        uint16_t s;
+        std::memcpy(&s, row + (size_t)c * 2, 2);
+        out[c] = cb5[s & 0x1F];
+    }
+    if (rms) *rms = row_rms_v(row);
 }
 
 } // namespace qwen38::tq4

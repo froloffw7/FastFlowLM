@@ -43,6 +43,13 @@ inline constexpr float    tq4_cb[16] = {
     -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
      0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
 };
+/// 32-level Lloyd-Max codebook for the 5-bit V slots (same normal, N(0,1)).
+inline constexpr float    tq4_cb5[32] = {
+    -3.1832f, -2.6029f, -2.2229f, -1.9298f, -1.6865f, -1.4758f, -1.2882f, -1.1178f,
+    -0.9609f, -0.8144f, -0.6764f, -0.5450f, -0.4187f, -0.2964f, -0.1768f, -0.0587f,
+     0.0587f,  0.1768f,  0.2964f,  0.4187f,  0.5450f,  0.6764f,  0.8144f,  0.9609f,
+     1.1178f,  1.2882f,  1.4758f,  1.6865f,  1.9298f,  2.2229f,  2.6029f,  3.1832f,
+};
 inline constexpr uint32_t tq4_seed = 0x1234u;
 
 // ==========================================================================
@@ -401,8 +408,9 @@ public:
                         k + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
                         (uint8_t*)(cache_.data() + t.k_at(seen_ + r) +
                                    (size_t)h * t.DH));
-                    const float rv = qwen38::tq4::pack_row(
-                        v + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
+                    const float rv = qwen38::tq4::pack_row_v(
+                        v + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed,
+                        tq4_cb5,
                         (uint8_t*)(cache_.data() + t.v_at(seen_ + r) +
                                    (size_t)h * t.DH));
                     static const bool log_rms =
@@ -443,8 +451,14 @@ public:
                     float vv[256];
                     for (int c = 0; c < t.DH; c++)
                         vv[c] = (float)row[(size_t)h * t.DH + c];
-                    qwen38::tq4::pack_row(vv, tq4_seed, tq4_cb,
-                                          (uint8_t*)(row + (size_t)h * t.DH));
+                    if (plane == 0)
+                        qwen38::tq4::pack_row(
+                            vv, tq4_seed, tq4_cb,
+                            (uint8_t*)(row + (size_t)h * t.DH));
+                    else
+                        qwen38::tq4::pack_row_v(
+                            vv, tq4_seed, tq4_cb5,
+                            (uint8_t*)(row + (size_t)h * t.DH));
                 }
             }
         cache_.sync_to_device();
@@ -463,8 +477,14 @@ public:
                 bf16* row = cache_.data() + (plane ? t.v_at(r) : t.k_at(r));
                 for (int h = 0; h < H; h++) {
                     float cc[256], rms = 0.0f;
-                    qwen38::tq4::unpack_row(
-                        (const uint8_t*)(row + (size_t)h * t.DH), tq4_cb, cc, &rms);
+                    if (plane == 0)
+                        qwen38::tq4::unpack_row(
+                            (const uint8_t*)(row + (size_t)h * t.DH), tq4_cb,
+                            cc, &rms);
+                    else
+                        qwen38::tq4::unpack_row_v(
+                            (const uint8_t*)(row + (size_t)h * t.DH), tq4_cb5,
+                            cc, &rms);
                     qwen38::tq4::from_domain(cc, t.DH, tq4_seed);
                     for (int c = 0; c < t.DH; c++)
                         row[(size_t)h * t.DH + c] = (bf16)(cc[c] * rms);

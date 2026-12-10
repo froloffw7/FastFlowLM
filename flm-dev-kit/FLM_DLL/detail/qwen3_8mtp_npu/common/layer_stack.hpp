@@ -307,7 +307,7 @@ private:
             // allocator places at the start of banks 0 and 3; every buffer in
             // those banks shifts by 64 bytes.  Keep in step with
             // iron/attn_tile.py and the unit host's seq_gen.hpp.
-            rtp = q38npu::prefill_attn_rtp_addresses{61632, 11968, 61664, 12000};
+            rtp = q38npu::prefill_attn_rtp_addresses{61760, 12096, 61792, 12128};
         prefill_op_ = std::make_unique<q38npu::prefill_attn_op>(
             mgr->create_app(), attn_eng_->t, rtp);
 

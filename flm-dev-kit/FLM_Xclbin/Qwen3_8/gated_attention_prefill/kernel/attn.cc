@@ -34,10 +34,13 @@ extern "C" {
 #if defined(TQ4_KV)
         , int16_t * lut_ab
         , int16_t * lut_cd
+        , int16_t * lutv_ab
+        , int16_t * lutv_cd
 #endif
     ){
 #if defined(TQ4_KV)
         tq4aie::init_lut((uint16_t*)lut_ab, (uint16_t*)lut_cd);
+        tq4aie::init_lut5((uint16_t*)lutv_ab, (uint16_t*)lutv_cd);
 #endif
         // Peano's CDO loader does not zero .bss; keep ping/pong selectors in .data.
 #if !defined(__chess__)
@@ -155,11 +158,14 @@ extern "C" {
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
 #if defined(TQ4_KV)
-                    // Same element-wise in-place dequant for V; rms is folded
-                    // into the value, so `y += p * v` is the rotated-domain
-                    // accumulation and only `from_domain(y)` is left per block.
-                    tq4aie::dequant_slots(v, lk * dh, (const uint16_t*)lut_ab,
-                                          (const uint16_t*)lut_cd);
+                    // Same element-wise in-place dequant for V, but the V
+                    // slots carry a 5-bit code and an 11-bit rms; rms is
+                    // folded into the value, so `y += p * v` is the
+                    // rotated-domain accumulation and only `from_domain(y)`
+                    // is left per block.
+                    tq4aie::dequant_slots_v(v, lk * dh,
+                                            (const uint16_t*)lutv_ab,
+                                            (const uint16_t*)lutv_cd);
 #endif
                     if (valid_rows > 8)
                         _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
