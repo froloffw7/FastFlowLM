@@ -13,6 +13,7 @@ import aie.utils.trace as trace_utils
 from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
 from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from typing import List
+from aie.ir import IntegerAttr, IntegerType
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release
 
 def attn_cttile(tile: tile_with_location, mctx: mlir_context):
@@ -41,7 +42,24 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     s_buffer = aie.buffer(tile = ct, datatype = s_ty, name = f"s_{ct_row}_{ct_col}")
     m_buffer = aie.buffer(tile = ct, datatype = m_ty, name = f"m_{ct_row}_{ct_col}")
     y_buffer = aie.buffer(tile = ct, datatype = y_ty, name = f"y_{ct_row}_{ct_col}")
-    
+
+    TQ4 = bool(os.environ.get("ATTN_TQ4"))
+    lut_ab = lut_cd = None
+    if TQ4:
+        # aie::parallel_lookup reads both tables in the same cycle, so they
+        # have to sit in different banks.  Static .data arrays all land in
+        # one bank with this linker, so the tables are buffers: the allocator
+        # honours mem_bank and places them first in banks 0 and 3, both at a
+        # 64-byte-aligned bank start.  The kernel fills them at entry.
+        lut_ab = aie.buffer(tile = ct, datatype = mctx.lut_ty,
+                            name = f"lut_ab_{ct_row}_{ct_col}")
+        lut_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
+            IntegerType.get_signless(32), 0)
+        lut_cd = aie.buffer(tile = ct, datatype = mctx.lut_ty,
+                            name = f"lut_cd_{ct_row}_{ct_col}")
+        lut_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
+            IntegerType.get_signless(32), 3)
+
     q_prod_lock = aie.lock(ct, lock_id = 0, init = 1)
     q_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
     in_prod_lock = aie.lock(ct, lock_id = 2, init = 2)
@@ -52,7 +70,10 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     @aie.core(ct, link_with = "attn.o", stack_size = 1024*3)
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1)
+            if TQ4:
+                attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1, lut_ab, lut_cd)
+            else:
+                attn(o_buffer_0, o_buffer_1, q_buffer, in_buffer_0, in_buffer_1, s_buffer, m_buffer, y_buffer, L_begin_buffer, L_chunks_buffer, window_size_buffer, L_valid_buffer, ct_row - 2, ct_col & 0x1)
     
     @aie.mem(ct)
     def mem_body(block):

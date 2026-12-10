@@ -58,10 +58,11 @@ inline void to_domain(float* a, int n, uint32_t seed) {
     for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
 }
 
-/// Lloyd-Max 4-bit codebook, N(0,1); constant per model.
-constexpr float CB4[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+/// Lloyd-Max 4-bit codebook, N(0,1); constant per model.  Stored as bf16 bit
+/// patterns because the LUT reads the table as bit patterns.
+constexpr uint16_t CB4_BITS[16] = {
+    0xC02F, 0xC004, 0xBFCF, 0xBFA1, 0xBF71, 0xBF28, 0xBEC7, 0xBE03,
+    0x3E03, 0x3EC7, 0x3F28, 0x3F71, 0x3FA1, 0x3FCF, 0x4004, 0x402F,
 };
 
 /// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = RMS_MIN + rms_q*step.
@@ -71,22 +72,36 @@ constexpr float CB4[16] = {
 constexpr float RMS_MIN  = 0.0f;
 constexpr float RMS_STEP = 16.0f / 4095.0f;
 
+/// Fill the two IRON LUT buffers with the codebook.
+///
+/// Each table holds one 32-byte run of 16 bf16 entries stored twice: the LUT
+/// read takes address bit 5 from the lane parity, so the duplicate supplies
+/// the other half of the four-way gather.  The two tables must sit in
+/// different banks; the IRON side places them there (`mem_bank` 0 and 3).
+inline void init_lut(uint16_t* ab, uint16_t* cd) {
+    for (int i = 0; i < 16; i++) {
+        ab[i] = ab[i + 16] = CB4_BITS[i];
+        cd[i] = cd[i + 16] = CB4_BITS[i];
+    }
+}
+
 /// Element-wise in-place dequant of `n` slots (n a multiple of 32).
 ///
-/// The scalar version (byte loads, uint16 decode, table index per element) was
-/// the whole TQ4 overhead.  This handles 32 slots per iteration: one 512-bit
-/// load, the four code bits as masks, the codebook entry via a 15-select tree
-/// and rms via uint16 -> float + FMA.  Same arithmetic, same bf16 rounding.
+/// One 16-entry LUT fetch handles 32 slots: the key is the 4-bit code and
+/// `step_bits=0` addresses the 4-byte slot of that code (probed on npu2: keys
+/// 0..15 return entries 0..15, keys 16..31 wrap into the duplicated run).
+/// `step_bits=1` would return entry code>>1 and `2` entry code>>2.
 ///
-/// Out of line on purpose: inlined into attn() the broadcast leaves spilled
-/// ~2 KB of vectors, the frame reached 4160 B against this core's 3072 B stack
-/// and the kernel hung.  Standalone the frames are 1984 B + 640 B.
-__attribute__((noinline)) void dequant_slots(bf16* buf, int n) {
+/// Out of line on purpose: inlined into attn() the old select tree spilled
+/// ~2 KB of vectors and overflowed this core's 3 KB stack.
+__attribute__((noinline)) void dequant_slots(bf16* buf, int n,
+                                             const uint16_t* ab,
+                                             const uint16_t* cd) {
     constexpr int V = 32;
-    const aie::vector<uint16_t, V> k1 = aie::broadcast<uint16_t, V>((uint16_t)0x1);
-    const aie::vector<uint16_t, V> k2 = aie::broadcast<uint16_t, V>((uint16_t)0x2);
-    const aie::vector<uint16_t, V> k4 = aie::broadcast<uint16_t, V>((uint16_t)0x4);
-    const aie::vector<uint16_t, V> k8 = aie::broadcast<uint16_t, V>((uint16_t)0x8);
+    using lut_t = aie::lut<4, bf16>;
+    const lut_t lut(16, (const bf16*)ab, (const bf16*)cd);
+    aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
+        lookup(lut, /*step_bits=*/0);
     const aie::vector<float, V> vstep = aie::broadcast<float, V>(RMS_STEP);
     const aie::vector<float, V> vmin  = aie::broadcast<float, V>(RMS_MIN);
 
@@ -95,35 +110,13 @@ __attribute__((noinline)) void dequant_slots(bf16* buf, int n) {
         const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
         const aie::vector<uint16_t, V> code =
             aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
-        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 4);
-
-        const aie::mask<V> b0 = aie::eq(aie::bit_and(code, k1), k1);
-        const aie::mask<V> b1 = aie::eq(aie::bit_and(code, k2), k2);
-        const aie::mask<V> b2 = aie::eq(aie::bit_and(code, k4), k4);
-        const aie::mask<V> b3 = aie::eq(aie::bit_and(code, k8), k8);
-
-        // Nested so only a few broadcast leaves are live at once: Peano
-        // otherwise keeps all 16 and spills ~1 KB of vectors to the stack,
-        // which overflows this core's stack budget.
-        auto bc = [](int z) {
-            return aie::broadcast<bf16, V>((bf16)CB4[z]);
-        };
-        const aie::vector<bf16, V> r0 = aie::select(
-            aie::select(aie::select(bc(0), bc(1), b0),
-                        aie::select(bc(2), bc(3), b0), b1),
-            aie::select(aie::select(bc(4), bc(5), b0),
-                        aie::select(bc(6), bc(7), b0), b1), b2);
-        const aie::vector<bf16, V> r1 = aie::select(
-            aie::select(aie::select(bc(8), bc(9), b0),
-                        aie::select(bc(10), bc(11), b0), b1),
-            aie::select(aie::select(bc(12), bc(13), b0),
-                        aie::select(bc(14), bc(15), b0), b1), b2);
-        const aie::vector<bf16, V> cb = aie::select(r0, r1, b3);
+        const aie::vector<bf16, V> cb = lookup.fetch(code);
 
         aie::accum<accfloat, V> cb_acc;
         cb_acc.from_vector(cb);
         const aie::vector<float, V> cb_f = cb_acc.to_vector<float>();
 
+        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 4);
         const aie::vector<float, V> rms_f = aie::to_float(rmsq);
         const aie::vector<float, V> rms =
             aie::add(aie::mul(rms_f, vstep).to_vector<float>(), vmin);

@@ -31,7 +31,14 @@ extern "C" {
         int * L_valid_buffer,
         const int row, 
         const int col
+#if defined(TQ4_KV)
+        , int16_t * lut_ab
+        , int16_t * lut_cd
+#endif
     ){
+#if defined(TQ4_KV)
+        tq4aie::init_lut((uint16_t*)lut_ab, (uint16_t*)lut_cd);
+#endif
         // Peano's CDO loader does not zero .bss; keep ping/pong selectors in .data.
 #if !defined(__chess__)
         __attribute__((section(".data")))
@@ -113,7 +120,8 @@ extern "C" {
                     // Each bf16 slot is [12-bit rms][4-bit code]; the dequant
                     // is element-wise and in place, so the buffer the memtile
                     // wrote ends up exactly the layout _attn_qk expects.
-                    tq4aie::dequant_slots(k, lk * dh);
+                    tq4aie::dequant_slots(k, lk * dh, (const uint16_t*)lut_ab,
+                                          (const uint16_t*)lut_cd);
 #endif
                     if (valid_rows > 8) {
                         _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k);
@@ -150,7 +158,8 @@ extern "C" {
                     // Same element-wise in-place dequant for V; rms is folded
                     // into the value, so `y += p * v` is the rotated-domain
                     // accumulation and only `from_domain(y)` is left per block.
-                    tq4aie::dequant_slots(v, lk * dh);
+                    tq4aie::dequant_slots(v, lk * dh, (const uint16_t*)lut_ab,
+                                          (const uint16_t*)lut_cd);
 #endif
                     if (valid_rows > 8)
                         _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);

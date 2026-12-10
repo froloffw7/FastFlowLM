@@ -51,10 +51,20 @@ void gen_seq_1_4(
     const int Heads,                 // q heads (24)
     const int Num_of_d_in_KV_cache,  // kv heads per cache row (4)
     bool is_sliding_window = false,
+#if defined(TQ4_KV)
+    // The TQ4 build adds the two LUT buffers, which the allocator places at
+    // the start of banks 0 and 3; every other buffer in those banks shifts by
+    // their 64 bytes.  Keep in step with the engine's TQ4 address set.
+    const int l_begin_mha_address = 61632,
+    const int l_end_mha_address   = 11968,
+    const int window_size_address = 61664,
+    const int l_valid_mha_address = 12000
+#else
     const int l_begin_mha_address = 61568,
     const int l_end_mha_address   = 11904,
     const int window_size_address = 61600,
     const int l_valid_mha_address = 11936
+#endif
 ){
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     // the two kv broadcast sources, indexed by column group (0 -> cols 0..3)

@@ -55,6 +55,8 @@ def flow_arch():
             m_ty = mctx.data_ty('m_ty', (lq, lk), v_dtype)
             y_ty = mctx.data_ty('y_ty', (lq, d), y_dtype)
             L_ty = mctx.data_ty('L_ty', (8,), np.dtype[np.int32])
+            # Two 16-entry bf16 tables, each entry stored twice (aie2p run).
+            lut_ty = mctx.data_ty('lut_ty', (32,), np.dtype[np.int16])
 
             mctx.parameter('lq', lq)
             mctx.parameter('lk', lk)
@@ -62,7 +64,13 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
-            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
+            attn_args = [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty,
+                         L_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()]
+            if os.environ.get("ATTN_TQ4"):
+                # The kernel fills both tables itself; they are buffers only
+                # so the allocator can pin them to different banks.
+                attn_args += [lut_ty, lut_ty]
+            mctx.func("attn", attn_args)
 
             for j in range(total_cols):
                 memref.global_(f"q_in_{j}", T.memref(lq_ct * 4 * d, T.bf16()), sym_visibility = "public")

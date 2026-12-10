@@ -472,3 +472,58 @@ still not acceptable.  Reverted to the 4-bit prefill-only package (17*23 =
 
 The next step remains the LUT16 hardware (or a decode-specific quantiser);
 only then are a V-only 5-bit format and the MTP_decoding port worth doing.
+
+---
+
+## Session 5 (2026-12-10): LUT16 works; prefill dequant via `aie::parallel_lookup`
+
+The 16-entry LUT is now the prefill dequant path.  The key was the address
+semantics, which the docs do not pin down for a table this small, so it was
+probed on npu2 with a one-core unit (`iron/lutprobe_aie.py`, since removed):
+the table was a ramp (entry i = bf16(1 + i/128)) and the host read back the
+entry each key selected.  With the `[v0..v15][v0..v15]` layout:
+
+| `step_bits` | key -> entry |
+|---|---|
+| 0 | `key` (0..15), `key-16` for 16..31 (the duplicated run) |
+| 1 | `key >> 1` |
+| 2 | `key >> 2` |
+
+So `step_bits=0` is the correct one for a 16-entry bf16 table.  The earlier
+`step_bits=1` attempts (cos 0.05..0.26) were reading `code>>1`; the MXFP4
+`step_bits=0` mapping was right but both `.data` arrays sat in one bank.
+
+**Bank placement.**  `aie::parallel_lookup` reads `ab` and `cd` in the same
+cycle, so they must be in different banks.  This toolchain's linker does not
+support the `.aie.bank0/1` sections (`ld.lld: ... is being placed in
+'.aie.bank0'`), and `__aie_dm_resource` on `.data` pointers does not move the
+arrays: both land in the one `data` region (bank 3) and the lookup returns
+garbage.  The fix is two IRON buffers with `mem_bank` 0 and 3
+(`iron/attn_tile.py`).  `initial_value` was deliberately not used: the kernel
+fills both 64-byte tables from `CB4_BITS` at `attn()` entry (`init_lut`), so
+the tables are ordinary buffers and the CDO has no table payload.
+
+**RTP shift.**  The allocator places the two 64-byte buffers at the start of
+banks 0 and 3 (0xC00 and 0xC000), so every buffer in those banks shifts by 64
+bytes.  The TQ4 build's RTP addresses are now
+`L_begin=61632, L_chunks=11968, window_size=61664, L_valid=12000`; the engine
+selects them when `FLM_TQ4=1` (`common/layer_stack.hpp`) and the unit host's
+`seq_gen.hpp` defaults are gated on `TQ4_KV`.  The non-TQ4 build is unchanged
+(the buffers and the signature are gated by `ATTN_TQ4` / `TQ4_KV`).
+
+Results:
+
+```
+prefill unit (TQ4, 128 tokens)  cos 0.998521  8.1 ms  PASSED
+model (FLM_TQ4=1, no speculation)
+  17*23                         391
+  capital of France             Paris
+  secret word                   BANANA
+  autumn poem                   coherent
+```
+
+The LUT does not change the unit time much (the select tree was already
+8.0 ms); its value is the register headroom (the 32-slot fetch no longer
+builds 16 broadcast leaves), which is the prerequisite for a V-only 5-bit
+format and the MTP port.  Package `/tmp/opencode/flm_tq` updated with the
+rebuilt HRX engine and `attention_prefill.xclbin`.

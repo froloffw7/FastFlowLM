@@ -301,8 +301,15 @@ private:
                                      "no host path");
 
         npu_app_manager* mgr = npu->register_xclbin(path);
+        q38npu::prefill_attn_rtp_addresses rtp{};
+        if (qwen38::tq4::enabled())
+            // The TQ4 prefill xclbin adds two 64-byte LUT buffers, which the
+            // allocator places at the start of banks 0 and 3; every buffer in
+            // those banks shifts by 64 bytes.  Keep in step with
+            // iron/attn_tile.py and the unit host's seq_gen.hpp.
+            rtp = q38npu::prefill_attn_rtp_addresses{61632, 11968, 61664, 12000};
         prefill_op_ = std::make_unique<q38npu::prefill_attn_op>(
-            mgr->create_app(), attn_eng_->t, q38npu::prefill_attn_rtp_addresses{});
+            mgr->create_app(), attn_eng_->t, rtp);
 
         // max_len = 0: weights only. See attn_half().
         for (size_t i = 0; i < npu_attn_.size(); i++)
