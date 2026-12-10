@@ -25,7 +25,8 @@ endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 	mkdir -p ${@D}
-	ENABLE_CHESSCC=$(ENABLE_CHESSCC) python3 $< ${IRON_ARGS} > $@
+	@TQ4=$$(echo "$(KERNEL_ARGS)" | grep -q -- -DTQ4_KV && echo 1 || echo 0); \
+	 ENABLE_CHESSCC=$(ENABLE_CHESSCC) TQ4_KV=$$TQ4 python3 $< ${IRON_ARGS} > $@
 
 # Build xclbin
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}

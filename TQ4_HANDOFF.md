@@ -613,3 +613,8 @@ FLM_TQ4=1 FLM_TQ4_VERIFY=1
 5.9x decode speedup with the same 215-character output.  The package
 wrapper now exports `FLM_TQ4=1`, `FLM_TQ4_VERIFY=1`,
 `FLM_DISABLE_SPECULATION=0`.
+
+The verify IRON gates the LUT buffers on `TQ4_KV=1`, which the Makefile
+derives from `KERNEL_ARGS`; the base build keeps the old kernel signature
+and its qk RTP at 57344 (rebuilt: 413354 B, RTP 57344/36864).  The TQ4
+verify build is 449242 B, RTP 57408/36864.

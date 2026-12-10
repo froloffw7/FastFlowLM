@@ -80,11 +80,16 @@ class qk_tile(AIE_CT_IP):
 
         # The kernel takes the q buffers as L_TOKENS separate arguments and
         # indexes them by the token counter; k stays double buffered.
+        # The TQ4 build adds the two LUT buffers; the base build keeps the
+        # old signature and RTP layout.
+        TQ4 = os.environ.get("TQ4_KV") == "1"
+        self.TQ4 = TQ4
         self.lut_ty = np.ndarray[(32,), np.dtype[np.int16]]
-        self.attn_qk = ctx.func("attn_qk",
-            [self.attn_q_ty] * L_TOKENS + [self.attn_k_ty, self.attn_k_ty,
-             self.attn_s_ty, self.attn_s_ty, self.L_ty,
-             self.lut_ty, self.lut_ty])
+        qk_args = [self.attn_q_ty] * L_TOKENS + [self.attn_k_ty, self.attn_k_ty,
+                  self.attn_s_ty, self.attn_s_ty, self.L_ty]
+        if TQ4:
+            qk_args += [self.lut_ty, self.lut_ty]
+        self.attn_qk = ctx.func("attn_qk", qk_args)
 
         self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
         self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
@@ -132,14 +137,17 @@ class qk_tile(AIE_CT_IP):
         # aie::parallel_lookup reads ab and cd in the same cycle, so the two
         # K tables must sit in different banks.  The kernel fills them at
         # entry; they are buffers only for the mem_bank placement.
-        self.lut_ab = ctx.buffer(tile = self.located_tile, dtype = self.lut_ty,
-                                 name = f"lut_ab_{self.ct_row}_{self.ct_col}")
-        self.lut_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
-            IntegerType.get_signless(32), 0)
-        self.lut_cd = ctx.buffer(tile = self.located_tile, dtype = self.lut_ty,
-                                 name = f"lut_cd_{self.ct_row}_{self.ct_col}")
-        self.lut_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
-            IntegerType.get_signless(32), 3)
+        if TQ4:
+            self.lut_ab = ctx.buffer(tile = self.located_tile,
+                                     dtype = self.lut_ty,
+                                     name = f"lut_ab_{self.ct_row}_{self.ct_col}")
+            self.lut_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
+                IntegerType.get_signless(32), 0)
+            self.lut_cd = ctx.buffer(tile = self.located_tile,
+                                     dtype = self.lut_ty,
+                                     name = f"lut_cd_{self.ct_row}_{self.ct_col}")
+            self.lut_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
+                IntegerType.get_signless(32), 3)
 
         self.__call__()
 
@@ -147,7 +155,10 @@ class qk_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                self.attn_qk(*self.q_buffers, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer, self.lut_ab, self.lut_cd)
+                if self.TQ4:
+                    self.attn_qk(*self.q_buffers, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer, self.lut_ab, self.lut_cd)
+                else:
+                    self.attn_qk(*self.q_buffers, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer)
 
         @aie.mem(self.ct)
         def mem_body(block):
@@ -224,20 +235,28 @@ class kv_tile(AIE_CT_IP):
         self.attn_s_ty = s_ty
         self.L_ty = ctx.data_tys["L_ty"]
         self.s_ty = s_ty
+        self.TQ4 = os.environ.get("TQ4_KV") == "1"
         self.lut5_ty = np.ndarray[(64,), np.dtype[np.int16]]
-        self.attn_kv = ctx.func("attn_kv", [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty, self.attn_v_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty, self.lut5_ty, self.lut5_ty])
+        kv_args = [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty,
+                   self.attn_v_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty]
+        if self.TQ4:
+            kv_args += [self.lut5_ty, self.lut5_ty]
+        self.attn_kv = ctx.func("attn_kv", kv_args)
 
         self.L_buffer = ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
 
         # The 32-entry V table pair; same bank rule as the K pair.
-        self.lutv_ab = ctx.buffer(tile = self.located_tile, dtype = self.lut5_ty,
-                                  name = f"lutv_ab_{self.ct_row}_{self.ct_col}")
-        self.lutv_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
-            IntegerType.get_signless(32), 0)
-        self.lutv_cd = ctx.buffer(tile = self.located_tile, dtype = self.lut5_ty,
-                                  name = f"lutv_cd_{self.ct_row}_{self.ct_col}")
-        self.lutv_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
-            IntegerType.get_signless(32), 3)
+        if self.TQ4:
+            self.lutv_ab = ctx.buffer(tile = self.located_tile,
+                                      dtype = self.lut5_ty,
+                                      name = f"lutv_ab_{self.ct_row}_{self.ct_col}")
+            self.lutv_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
+                IntegerType.get_signless(32), 0)
+            self.lutv_cd = ctx.buffer(tile = self.located_tile,
+                                      dtype = self.lut5_ty,
+                                      name = f"lutv_cd_{self.ct_row}_{self.ct_col}")
+            self.lutv_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
+                IntegerType.get_signless(32), 3)
         # Declared here, consumed by the qk tile to the north. The name carries
         # that tile's coordinates so the two agree on which buffer is which.
         self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
@@ -283,7 +302,10 @@ class kv_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.o_buffer_0, self.o_buffer_1, self.L_buffer, self.lutv_ab, self.lutv_cd)
+                if self.TQ4:
+                    self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.o_buffer_0, self.o_buffer_1, self.L_buffer, self.lutv_ab, self.lutv_cd)
+                else:
+                    self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.o_buffer_0, self.o_buffer_1, self.L_buffer)
 
         @aie.mem(self.ct)
         def mem_body(block):
