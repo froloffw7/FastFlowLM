@@ -91,6 +91,9 @@ constexpr int kv_cache_arg_id = 4;   ///< | k plane | v plane |
 ///
 /// Whenever the xclbin is rebuilt, diff rtp_addresses.txt against these.
 struct attn_rtp_addresses {
+    /// Base (bf16) verify build.  The TQ4 verify build adds the two LUT
+    /// buffers to each qk tile and shifts this to 57408; layer_stack picks
+    /// that value when FLM_TQ4_VERIFY is set.
     uint32_t qk = 57344;   ///< RTP_L_attn_qk_core_{2,4}_{4,5}
     uint32_t kv = 36864;   ///< RTP_L_attn_kv_core_{3,5}_{4,5}
 };

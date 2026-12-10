@@ -72,8 +72,15 @@ void attn_kv(
     bf16 *__restrict o_ping,
     bf16 *__restrict o_pong,
     int* L                      // L[0]: the pass's largest key count
+#if defined(TQ4_KV)
+    , int16_t * lutv_ab
+    , int16_t * lutv_cd
+#endif
 )
 {
+#if defined(TQ4_KV)
+    tq4aie::init_lut5((uint16_t*)lutv_ab, (uint16_t*)lutv_cd);
+#endif
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
 #if defined(__chess__)
     alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
@@ -107,7 +114,9 @@ void attn_kv(
         bf16 *s = is_svc_ping ? s_ping : s_pong;
         bf16 *v = is_svc_ping ? v_ping : v_pong;
 #if defined(TQ4_KV)
-        tq4aie::dequant_slots(v, 16 * KV_HEADS_PER_CU * DH);
+        tq4aie::dequant_slots_v(v, 16 * KV_HEADS_PER_CU * DH,
+                                           (const uint16_t*)lutv_ab,
+                                           (const uint16_t*)lutv_cd);
 #endif
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         calculate_l(s, c, l);

@@ -573,3 +573,43 @@ The V 5-bit reconstruction is slightly better than 4-bit (unit cos
 0.998636 vs 0.998521) at the same prefill time.  It is the format the
 MTP/draft port needs: the draft cores can read the same 4-bit K and 5-bit
 V slots with the two LUT pairs instead of a separate bf16 cache.
+
+---
+
+## Session 7 (2026-12-10): TQ4 verify quality restored; MTP enabled
+
+The verify kernels got the same LUT treatment as prefill: K uses the
+16-entry table, V the 32-entry one, with two `mem_bank` 0/3 buffers per
+tile.  The TQ4 verify build moves only the qk RTP (57344 -> 57408); kv
+stays 36864, and `layer_stack` selects 57408 only when
+`FLM_TQ4_VERIFY=1`, so the base verify xclbin keeps its 57344.
+
+**Root cause of the 390/BANANAS decode regression.**  The device packer
+`tq4_aie.h::pack_row_f32` (used by `rope.cc` for the new decode rows)
+normalised neither K nor V before `to_domain`: the codebook is N(0,1) but
+the WHT input had the row's rms scale, so the stored codes were the wrong
+levels and every new decode row was scaled by ~rms.  The engine's host
+packer had always normalised, so the prefill cache and the decode rows
+disagreed.  Fixing both packers (K 4-bit and the new V 5-bit) restored
+the verify path:
+
+```
+FLM_TQ4=1 FLM_TQ4_VERIFY=1
+  17*23                         391
+  capital of France             Paris
+  secret word                   BANANA
+  autumn poem / 64-item list    coherent / correct
+```
+
+**MTP.**  `speculate()` now allows `FLM_TQ4=1` when `FLM_TQ4_VERIFY=1`
+(the verify core reads packed slots; the draft keeps its own bf16 cache).
+128-token generation, greedy:
+
+| run | decode | tps | acceptance |
+|---|---|---|---|
+| speculation ON | 22.7 s | 5.64 | 6.06, hit 89.3% |
+| speculation OFF | 134.9 s | 0.95 | - |
+
+5.9x decode speedup with the same 215-character output.  The package
+wrapper now exports `FLM_TQ4=1`, `FLM_TQ4_VERIFY=1`,
+`FLM_DISABLE_SPECULATION=0`.

@@ -175,7 +175,7 @@ void pseduo_rope_kv(
         it_qkv += 32;
     }
 #if defined(TQ4_KV)
-    for (int h = 0; h < NUM_KV_HEADS; h++) tq4aie::pack_row_f32(v + h * DH);
+    for (int h = 0; h < NUM_KV_HEADS; h++) tq4aie::pack_row_f32_v(v + h * DH);
 #endif
 }
 

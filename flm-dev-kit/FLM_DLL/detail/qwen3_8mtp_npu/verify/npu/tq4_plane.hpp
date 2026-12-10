@@ -37,11 +37,16 @@ inline bool enabled() {
     return on;
 }
 
-/// The verify/decode kernels still decode 4-bit slots, but the V slots are
-/// now 5-bit, so the packed cache must be repacked to bf16 before any verify
-/// dispatch.  Keep the opt-in off rather than feed the kernels a format they
-/// would silently misread; the base bf16 verify is the validated path.
-inline bool verify_tq4() { return false; }
+/// FLM_TQ4_VERIFY=1: the attention_layer.xclbin is also the TQ4 build (K
+/// 4-bit, V 5-bit), so the verify/decode path reads slots and the cache stays
+/// packed.  Without it the packed cache is repacked to bf16 before verify.
+inline bool verify_tq4() {
+    static const bool on = [] {
+        const char* e = std::getenv("FLM_TQ4_VERIFY");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on;
+}
 
 constexpr int ROW_BYTES = 512;   ///< 256 slots x 2 B, the bf16 row width
 // The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the

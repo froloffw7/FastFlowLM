@@ -83,10 +83,15 @@ public:
 
         if (!npu) throw std::runtime_error("layer_stack::build: no device");
         npu_app_manager* mgr = npu->register_xclbin(xclbin_path);
+        q38npu::attn_rtp_addresses attn_rtp{};
+        if (qwen38::tq4::verify_tq4())
+            // The TQ4 verify build adds two 64-byte LUT buffers to every qk
+            // tile; only its RTP word moves (57408, kv stays 36864).
+            attn_rtp.qk = 57408;
         attn_eng_ = std::make_unique<q38npu::attn_engine>(
             mgr->create_app(),
             q38npu::attn_layout::build(max_len, /*L=*/8),
-            q38npu::attn_rtp_addresses{});
+            attn_rtp);
 
         layers_.reserve(desc.layer_types.size());
         npu_attn_.assign(desc.layer_types.size(), nullptr);

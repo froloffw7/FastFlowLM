@@ -46,8 +46,15 @@ void attn_qk(
     bf16 *__restrict s_ping,
     bf16 *__restrict s_pong,
     int* L
+#if defined(TQ4_KV)
+    , int16_t * lut_ab
+    , int16_t * lut_cd
+#endif
 )
 {
+#if defined(TQ4_KV)
+    tq4aie::init_lut((uint16_t*)lut_ab, (uint16_t*)lut_cd);
+#endif
     static_assert(L_TOKENS == 8, "the q buffer list is unrolled to L_TOKENS = 8");
     bf16 *const q_bufs[8] = {q_0, q_1, q_2, q_3, q_4, q_5, q_6, q_7};
 
@@ -105,7 +112,9 @@ void attn_qk(
         bf16 *k = is_ksc_ping ? k_ping : k_pong;
         bf16 *s = is_ksc_ping ? s_ping : s_pong;
 #if defined(TQ4_KV)
-        tq4aie::dequant_slots(k, 16 * KV_HEADS_PER_CU * DH);
+        tq4aie::dequant_slots_lut(k, 16 * KV_HEADS_PER_CU * DH,
+                                          (const uint16_t*)lut_ab,
+                                          (const uint16_t*)lut_cd);
 #endif
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         bool is_first = (j == 0);

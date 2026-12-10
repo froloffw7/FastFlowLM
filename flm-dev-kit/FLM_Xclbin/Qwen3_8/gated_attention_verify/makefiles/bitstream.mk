@@ -37,9 +37,10 @@ ifneq ($(ENABLE_CHESSCC),1)
 	@# FLM_DLL writes the attention context length to fixed RTP addresses. A
 	@# Peano-only layout change that moves either buffer leaves those cores
 	@# reading a stale length, so fail the build instead.
-	@grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
+	@want_qk=$$(echo "$(KERNEL_ARGS)" | grep -q -- -DTQ4_KV && echo 57408 || echo 57344); \
+	 grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
 	  | sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' \
-	  | awk '{ want = ($$2 == "RTP_L_attn_qk") ? 57344 : 36864; n++ } \
+	  | awk -v want_qk=$$want_qk '{ want = ($$2 == "RTP_L_attn_qk") ? want_qk : 36864; n++ } \
 	         $$1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $$2, $$3, $$1, want; bad = 1 } \
 	         END { if (n == 0) { print "error: no attention RTP buffers found"; bad = 1 } exit bad }'
 endif

@@ -1339,10 +1339,11 @@ std::vector<int> qwen3_8mtp_npu::Impl::mtp_catch_up_window(int last_token,
 }
 
 std::vector<int> qwen3_8mtp_npu::Impl::speculate(int last_token, int max_draft) {
-    if (qwen38::tq4::enabled())
+    if (qwen38::tq4::enabled() && !qwen38::tq4::verify_tq4())
         throw std::runtime_error(
-            "FLM_TQ4=1 currently covers prefill only: the MTP draft and decode "
-            "cores read bf16 K/V. Run with FLM_DISABLE_SPECULATION=1.");
+            "FLM_TQ4=1 without FLM_TQ4_VERIFY=1: the MTP draft and decode "
+            "cores read bf16 K/V. Run with FLM_DISABLE_SPECULATION=1 or "
+            "FLM_TQ4_VERIFY=1.");
     std::vector<int> committed = speculate_inner(last_token, max_draft);
     if (committed.empty()) spec_declines++;
     return committed;
