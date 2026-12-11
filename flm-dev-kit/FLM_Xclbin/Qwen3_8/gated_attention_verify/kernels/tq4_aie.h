@@ -252,12 +252,20 @@ inline uint16_t rms_to_q(float rms) {
     return (uint16_t)q;
 }
 
+/// Index of the centroid nearest to `x`, matching the host `tq4::nearest`.
+///
+/// The binary search alone finds the first centroid above `x` (lower_bound),
+/// which rounds every value up to the next code; when `x` lies just under a
+/// centroid boundary that is not the nearest one. One comparison against the
+/// previous centroid fixes it (and keeps the tie rule: a tie with `lo - 1`
+/// stays at `lo`, like the host's strict `<`).
 inline int nearest_code(float x) {
     int lo = 0, hi = 15;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
         if (x > CB4[mid]) lo = mid + 1; else hi = mid;
     }
+    if (lo > 0 && fabsf(x - CB4[lo - 1]) < fabsf(x - CB4[lo])) lo--;
     return lo;
 }
 
