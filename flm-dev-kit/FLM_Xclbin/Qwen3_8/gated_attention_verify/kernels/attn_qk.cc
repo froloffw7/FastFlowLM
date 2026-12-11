@@ -10,7 +10,11 @@
 
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
-void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first);
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first
+#if defined(TQ4_KV)
+              , const aie::vector<bf16, 16>& rms
+#endif
+);
 
 
 
@@ -112,6 +116,9 @@ void attn_qk(
         bf16 *k = is_ksc_ping ? k_ping : k_pong;
         bf16 *s = is_ksc_ping ? s_ping : s_pong;
 #if defined(TQ4_KV)
+        // Read the headers before the dequant overwrites the slots.
+        const aie::vector<bf16, 16> rms =
+            tq4aie::slot_rms16(k, 4, tq4aie::RMS_STEP);
         tq4aie::dequant_slots_lut(k, 16 * KV_HEADS_PER_CU * DH,
                                           (const uint16_t*)lut_ab,
                                           (const uint16_t*)lut_cd);
@@ -125,7 +132,12 @@ void attn_qk(
         // Chunk 0 is never fully masked; keys >= 1 always.
         const int valid = (i > 16) ? 16 : ((i > 0) ? i : 0);
         aie::mask<16> mask = aie::le(idx, valid);
+#if defined(TQ4_KV)
+        _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, m, c_local, mask,
+                                              is_first, rms);
+#else
         _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, m, c_local, mask, is_first);
+#endif
         aie::vector<float, 8> c_vec = aie::load_v<8>(c_local);
         aie::store_v(c, c_vec);
 		_lock_release(k_prod_lock);
@@ -166,7 +178,11 @@ inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& ou
 }
 
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
-void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first) {
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first
+#if defined(TQ4_KV)
+              , const aie::vector<bf16, 16>& rms
+#endif
+) {
 
     using MMUL = aie::mmul<r, s, t, bf16, bf16, accfloat>;
 
@@ -226,6 +242,12 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
         out[7] = mout3.extract<16>(3);
 
         for (int h = 0; h < Q_HEADS_PER_CU; h++) {
+#if defined(TQ4_KV)
+            // Scores come out of a codebook-only K tile; fold the key rms in
+            // before the softmax. One bf16 multiply per score, and the same
+            // rounding the old per-dimension dequant already had.
+            out[h] = aie::mul(out[h], rms).template to_vector<bf16>(0);
+#endif
             aie::vector<bf16, 16> vec = update(m + h, c + h, out[h], mask, is_first);
             aie::store_v(pY1, vec);
             pY1 += 16;

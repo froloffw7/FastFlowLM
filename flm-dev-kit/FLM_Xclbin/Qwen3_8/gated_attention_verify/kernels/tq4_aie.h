@@ -79,68 +79,6 @@ constexpr float CB5[32] = {
 constexpr float RMS_MIN  = 0.0f;
 constexpr float RMS_STEP = 16.0f / 4095.0f;
 
-/// Element-wise in-place dequant of `n` slots (n a multiple of 32).
-///
-/// The scalar version (byte loads, uint16 decode, table index per element) was
-/// the whole TQ4 overhead.  This handles 32 slots per iteration: one 512-bit
-/// load, the four code bits as masks, the codebook entry via a 15-select tree
-/// and rms via uint16 -> float + FMA.  Same arithmetic, same bf16 rounding.
-///
-/// Out of line on purpose: inlined into attn() the broadcast leaves spilled
-/// ~2 KB of vectors, the frame reached 4160 B against this core's 3072 B stack
-/// and the kernel hung.  Standalone the frames are 1984 B + 640 B.
-__attribute__((noinline)) void dequant_slots(bf16* buf, int n) {
-    constexpr int V = 32;
-    const aie::vector<uint16_t, V> k1 = aie::broadcast<uint16_t, V>((uint16_t)0x1);
-    const aie::vector<uint16_t, V> k2 = aie::broadcast<uint16_t, V>((uint16_t)0x2);
-    const aie::vector<uint16_t, V> k4 = aie::broadcast<uint16_t, V>((uint16_t)0x4);
-    const aie::vector<uint16_t, V> k8 = aie::broadcast<uint16_t, V>((uint16_t)0x8);
-    const aie::vector<float, V> vstep = aie::broadcast<float, V>(RMS_STEP);
-    const aie::vector<float, V> vmin  = aie::broadcast<float, V>(RMS_MIN);
-
-    const uint16_t* slots = (const uint16_t*)buf;
-    for (int i = 0; i < n; i += V) {
-        const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
-        const aie::vector<uint16_t, V> code =
-            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
-        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 4);
-
-        const aie::mask<V> b0 = aie::eq(aie::bit_and(code, k1), k1);
-        const aie::mask<V> b1 = aie::eq(aie::bit_and(code, k2), k2);
-        const aie::mask<V> b2 = aie::eq(aie::bit_and(code, k4), k4);
-        const aie::mask<V> b3 = aie::eq(aie::bit_and(code, k8), k8);
-
-        // Nested so only a few broadcast leaves are live at once: Peano
-        // otherwise keeps all 16 and spills ~1 KB of vectors to the stack,
-        // which overflows this core's stack budget.
-        auto bc = [](int z) {
-            return aie::broadcast<bf16, V>((bf16)CB4[z]);
-        };
-        const aie::vector<bf16, V> r0 = aie::select(
-            aie::select(aie::select(bc(0), bc(1), b0),
-                        aie::select(bc(2), bc(3), b0), b1),
-            aie::select(aie::select(bc(4), bc(5), b0),
-                        aie::select(bc(6), bc(7), b0), b1), b2);
-        const aie::vector<bf16, V> r1 = aie::select(
-            aie::select(aie::select(bc(8), bc(9), b0),
-                        aie::select(bc(10), bc(11), b0), b1),
-            aie::select(aie::select(bc(12), bc(13), b0),
-                        aie::select(bc(14), bc(15), b0), b1), b2);
-        const aie::vector<bf16, V> cb = aie::select(r0, r1, b3);
-
-        aie::accum<accfloat, V> cb_acc;
-        cb_acc.from_vector(cb);
-        const aie::vector<float, V> cb_f = cb_acc.to_vector<float>();
-
-        const aie::vector<float, V> rms_f = aie::to_float(rmsq);
-        const aie::vector<float, V> rms =
-            aie::add(aie::mul(rms_f, vstep).to_vector<float>(), vmin);
-
-        const aie::accum<accfloat, V> val = aie::mul(cb_f, rms);
-        aie::store_v(buf + i, val.to_vector<bf16>());
-    }
-}
-
 /// CB4 as bf16 bit patterns, in code order.
 constexpr uint16_t CB4_BITS[16] = {
     0xC02F, 0xC004, 0xBFCF, 0xBFA1, 0xBF71, 0xBF28, 0xBEC7, 0xBE03,
@@ -185,24 +123,31 @@ __attribute__((noinline)) void dequant_slots_lut(bf16* buf, int n,
     const lut_t lut(16, (const bf16*)ab, (const bf16*)cd);
     aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
         lookup(lut, /*step_bits=*/0);
-    const aie::vector<float, V> vstep = aie::broadcast<float, V>(RMS_STEP);
-    const aie::vector<float, V> vmin  = aie::broadcast<float, V>(RMS_MIN);
     const uint16_t* slots = (const uint16_t*)buf;
     for (int i = 0; i < n; i += V) {
         const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
         const aie::vector<uint16_t, V> code =
             aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
-        const aie::vector<bf16, V> cb = lookup.fetch(code);
-        aie::accum<accfloat, V> cb_acc;
-        cb_acc.from_vector(cb);
-        const aie::vector<float, V> cb_f = cb_acc.to_vector<float>();
-        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 4);
-        const aie::vector<float, V> rms_f = aie::to_float(rmsq);
-        const aie::vector<float, V> rms =
-            aie::add(aie::mul(rms_f, vstep).to_vector<float>(), vmin);
-        const aie::accum<accfloat, V> val = aie::mul(cb_f, rms);
-        aie::store_v(buf + i, val.to_vector<bf16>());
+        // Codebook only: the qk core applies the key's rms to its scores,
+        // one multiply per key instead of one per dimension.
+        aie::store_v(buf + i, lookup.fetch(code));
     }
+}
+
+/// The 16 key RMS values of a packed tile.
+///
+/// The plane is laid out as [dim block 8][16 keys][8 dims], and every slot of
+/// a key carries the same [rms|code] header, so the first slot of each key's
+/// 8-dim group is enough.  Returns the scale for that key's scores (K) or
+/// probabilities (V); RMS_MIN is 0 for both formats.
+inline aie::vector<bf16, 16> slot_rms16(const bf16* buf, int shift, float step) {
+    const uint16_t* slots = (const uint16_t*)buf;
+    float f[16];
+    for (int j = 0; j < 16; j++)
+        f[j] = (float)(slots[j * 8] >> shift) * step;
+    aie::accum<accfloat, 16> acc;
+    acc.from_vector(aie::load_v<16>(f));
+    return acc.to_vector<bf16>();
 }
 
 /// 5-bit V dequant via the 32-entry LUT.
@@ -214,21 +159,14 @@ __attribute__((noinline)) void dequant_slots_v(bf16* buf, int n,
     const lut_t lut(32, (const bf16*)ab, (const bf16*)cd);
     aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
         lookup(lut, /*step_bits=*/0);
-    const aie::vector<float, V> vstep = aie::broadcast<float, V>(RMS_STEP_V);
     const uint16_t* slots = (const uint16_t*)buf;
     for (int i = 0; i < n; i += V) {
         const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
         const aie::vector<uint16_t, V> code =
             aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0x1F));
-        const aie::vector<bf16, V> cb = lookup.fetch(code);
-        aie::accum<accfloat, V> cb_acc;
-        cb_acc.from_vector(cb);
-        const aie::vector<float, V> cb_f = cb_acc.to_vector<float>();
-        const aie::vector<uint16_t, V> rmsq = aie::downshift(s, 5);
-        const aie::vector<float, V> rms =
-            aie::mul(aie::to_float(rmsq), vstep).to_vector<float>();
-        const aie::accum<accfloat, V> val = aie::mul(cb_f, rms);
-        aie::store_v(buf + i, val.to_vector<bf16>());
+        // Codebook only: the kv core applies the key's rms to its
+        // probabilities before the P*V mmul.
+        aie::store_v(buf + i, lookup.fetch(code));
     }
 }
 
@@ -349,7 +287,7 @@ inline int nearest_code(float x) {
 }
 
 /// Pack one 256-dim bf16 row in place: rms header + 4-bit codes in the rotated
-/// domain, exactly the layout `dequant_slots` reads back.
+/// domain, exactly the layout `dequant_slots_lut` reads back.
 inline void pack_row_bf16(bf16* row) {
     float ss = 0.0f;
     for (int c = 0; c < DIM; ++c) {

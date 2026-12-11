@@ -686,3 +686,37 @@ Package `/tmp/opencode/flm_tq`: `attention_prefill.xclbin` is the base
 275995 build, `attention_layer.xclbin` is the TQ4 verify 449242 build
 (RTP 57408), wrapper exports `FLM_TQ4=1`, `FLM_TQ4_VERIFY=1`,
 `FLM_TQ4_PREFILL_BF16=1`, `FLM_DISABLE_SPECULATION=0`.
+
+## Session 9 (2026-12-11): dequant -- rms off the per-slot path
+
+Peano lowers `aie::parallel_lookup` to a software select tree (the
+disassembly has no `vlut`), and replacing it with arithmetic was slower
+(1.93 vs 1.82 s/token, no-spec 8.4k context).  The measurable split was:
+rms conversion + multiply 0.43 s/token, LUT and loop 1.39.
+
+The rms scale is per key, not per dimension, so it moved out of the
+dequant entirely:
+
+* `dequant_slots_lut` / `dequant_slots_v` now store the codebook value
+  only (`lookup.fetch(code)`).
+* `slot_rms16()` reads the 16 headers from the packed tile **before** the
+  dequant overwrites the slots (layout is [dim block 8][16 keys][8 dims],
+  so the header of key j is at slot j*8).
+* attn_qk multiplies each 16-key score row by that vector before the
+  softmax (one bf16 mul per score, same rounding the old per-element
+  dequant already had).
+* attn_kv scales S0/S1 before the P*V mmul; `filter_even/odd(step=8)`
+  already splits keys 0-7 / 8-15, which is the V tile's half order.
+
+Results on the exact 8426 prompt:
+
+| run | verify | decode |
+|---|---|---|
+| before | 238.2 ms/row | 3.44 tps (MTP), 3.96 tps (DFlash2) |
+| after | **191.9 ms/row** | **4.14 tps (MTP), 4.90 tps (DFlash2)** |
+| bf16 control | 123.2 ms/row | 6.28 tps (MTP) |
+
+No-spec decode (batch 1): 1.82 -> 1.48 s/token.  Quality unchanged:
+391 / BANANA / Paris / coherent poem, exact answer identical.  The base
+verify build still compiles to 413354 B, RTP 57344/36864 (non-TQ path
+untouched); the TQ4 verify build is 461530 B, RTP 57408.

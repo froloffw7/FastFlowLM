@@ -11,7 +11,11 @@
 typedef float y_acc_dtype;
 void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
-void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c);
+void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c
+#if defined(TQ4_KV)
+             , const aie::vector<bf16, 16>& rms
+#endif
+);
 template <unsigned N>
 void scale_div_aie(bf16 *a, bf16* o, float *l);
 template <typename T_in, typename T_out, int N>
@@ -114,13 +118,20 @@ void attn_kv(
         bf16 *s = is_svc_ping ? s_ping : s_pong;
         bf16 *v = is_svc_ping ? v_ping : v_pong;
 #if defined(TQ4_KV)
+        // Headers first: the dequant overwrites every slot in place.
+        const aie::vector<bf16, 16> rms =
+            tq4aie::slot_rms16(v, 5, tq4aie::RMS_STEP_V);
         tq4aie::dequant_slots_v(v, 16 * KV_HEADS_PER_CU * DH,
                                            (const uint16_t*)lutv_ab,
                                            (const uint16_t*)lutv_cd);
 #endif
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         calculate_l(s, c, l);
+#if defined(TQ4_KV)
+        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c, rms);
+#else
         attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c);
+#endif
         _down_lock_release(s_prod_lock);
         _lock_release(v_prod_lock);
     }
@@ -212,7 +223,11 @@ void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l) 
 
 typedef float y_acc_dtype;
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
-void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c) {
+void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c
+#if defined(TQ4_KV)
+             , const aie::vector<bf16, 16>& rms
+#endif
+) {
     using MMUL = aie::mmul<r, s, t, bf16, bf16, accfloat>;
 
 #if !defined(__chess__)
@@ -223,6 +238,21 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
     aie::vector<bf16, 64> S_down = aie::load_v<64>(pS + 64);
     aie::vector<bf16, MMUL::size_A> S0 = aie::concat(aie::filter_even(S_up, 8), aie::filter_even(S_down, 8));
     aie::vector<bf16, MMUL::size_A> S1 = aie::concat(aie::filter_odd(S_up, 8), aie::filter_odd(S_down, 8));
+#if defined(TQ4_KV)
+    // V is codebook-only; the key's rms rides on its probabilities. S0 is
+    // keys 0-7 and S1 keys 8-15 (filter_even/odd take contiguous 8-chunks),
+    // each repeated across the 8 query heads.
+    {
+        const aie::vector<bf16, 8> r0 = rms.template extract<8>(0);
+        const aie::vector<bf16, 8> r1 = rms.template extract<8>(8);
+        const aie::vector<bf16, MMUL::size_A> R0 =
+            aie::concat(r0, r0, r0, r0, r0, r0, r0, r0);
+        const aie::vector<bf16, MMUL::size_A> R1 =
+            aie::concat(r1, r1, r1, r1, r1, r1, r1, r1);
+        S0 = aie::mul(S0, R0).template to_vector<bf16>(0);
+        S1 = aie::mul(S1, R1).template to_vector<bf16>(0);
+    }
+#endif
     // c[h] is exactly 1.0f whenever head h's running max did not move.
     bool need_correct = false;
     for (int h = 0; h < 8; h++)
