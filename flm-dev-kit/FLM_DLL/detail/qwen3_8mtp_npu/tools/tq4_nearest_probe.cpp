@@ -28,11 +28,12 @@ constexpr int DIM = qwen38::tq4::DIM;
 
 // The kernel's table (kernels/tq4_aie.h CB4), float constants.
 constexpr float KCB4[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+    -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f,
+    -0.388671875f, -0.1279296875f, 0.1279296875f, 0.388671875f, 0.65625f,
+    0.94140625f, 1.2578125f, 1.6171875f, 2.0625f, 2.734375f,
 };
 // The dequantiser looks codes up in a bf16 LUT (CB4_BITS), i.e. the engine
-// table rounded to bf16 -- not the float table above.
+// table rounded to bf16 -- and the kernel's float table is now the same values.
 constexpr float KCB4_LUT[16] = {
     -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f,
     -0.388671875f, -0.1279296875f, 0.1279296875f, 0.388671875f, 0.65625f,

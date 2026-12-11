@@ -59,9 +59,16 @@ inline void to_domain(float* a, int n, uint32_t seed) {
 }
 
 /// Lloyd-Max 4-bit codebook, N(0,1); constant per model.
+///
+/// These are exactly the values of CB4_BITS below / the host `tq4_cb`
+/// (verify/npu/attn_layer.hpp): the packer's decision boundaries must sit on
+/// the centroids the dequantiser's bf16 LUT actually returns.  The old table
+/// was the same Lloyd-Max fit rounded to 5 decimal digits, i.e. up to one bf16
+/// ulp off the LUT, which moved 0.14% of the codes to a neighbour.
 constexpr float CB4[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+    -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f,
+    -0.388671875f, -0.1279296875f, 0.1279296875f, 0.388671875f, 0.65625f,
+    0.94140625f, 1.2578125f, 1.6171875f, 2.0625f, 2.734375f,
 };
 
 /// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = RMS_MIN + rms_q*step.
