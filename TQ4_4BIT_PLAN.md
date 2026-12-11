@@ -4,7 +4,9 @@
 4-битный V держит качество (ответы byte-identical V5), целевой формат
 4.0625 бит/элемент подтверждён.  M1 пройден 2026-12-11: DMA-зонд дал
 byte-exact 128 B/ключ/head, 160/256 B и rms-поток; **GO** для 4-битной
-плоскости, fallback на 8-бит не нужен.
+плоскости, fallback на 8-бит не нужен.  M3-spike (2026-12-12): packed
+codes/rms, ragged append и scoring прошли byte-exact / production-паритет;
+остались replay-repeat, `_receive_kv_cache` и engine-интеграция.
 Источник: анализ кода и сгенерированного MLIR, Session 10.
 
 ## 0. Вердикт
@@ -183,6 +185,44 @@ id); у каждого тайла своя пара кредитов, поток
 | | **Итого** | | | | **13–19 дней** |
 
 Проверяемо **без engine** (важно для M1–M3): `tools/tq4_plane_test.cpp` (чистый хост), `gated_attention_verify`: `make host && ./run.exe` — уже сейчас скорит `gated/attention/k/v` против CPU-голдена на seeded KV и читает k/v прямо из кэша; `gated_attention_prefill`: `run_tq4.exe -l 128 -b 0` (cos 0.9985, 8 ms); зонд-DMA с дампом.
+
+### 6.1 Результат M3-spike (2026-12-12)
+
+Копия реального verify-графа в `/tmp/opencode/m3` (два CU, настоящий
+memtile chunk-loop, packed qk/kv CT + expand):
+
+| gate | результат |
+|---|---|
+| K/V codes через chunk-loop (chunk 0/16, 4 головы) | **BYTE-EXACT** |
+| K/V rms (raw u16) | **BYTE-EXACT** |
+| ragged append: 8 строк не на границе 16-key группы, 2 BD по 16 B (offset 16/48) | **BYTE-EXACT** |
+| s после `_attn_qk` | **cos 0.9999929** |
+| y после `attn_fv`/`from_domain`/`scale_div` | **production-паритет: 0/1536, cos 1.0** |
+| V tile expand vs 16-bit `dequant_slots_v` | **0/4096 mismatches** |
+
+Что выяснилось и что важно для M3 proper:
+
+- q layout в `_attn_qk` — **`[db][head][8]`**, ключи в s — натуральные
+  0..15; реальных q-голов **6** (`Q_HEADS_PER_CU`), s-строки h6/h7 нулевые,
+  o имеет layout `[db 32][head 6][8] = 1536`, а не 8x256.  Независимый
+  golden с 8 головами давал ложные 0.82/0.875.
+- `aie::le(idx, 16)` на Peano constant-folded в all-zero mask.  В
+  production маска только runtime (`aie::le(idx, valid)`), такие
+  константные варианты не использовать.
+- `parallel_lookup` требует LUT-пары в разных банках (0/3); статические
+  LUT в одном банке дали 50 V-mismatch, IRON-буферы 0/3 — 0.
+- Два CT MM2S на один shim сливаются; одной output-BD с `next_bd` на
+  себя срабатывает один раз (нужен ping-pong); S2MM iteration-count
+  захватывает только первую запись (надёжнее один BD на запись);
+  8256 B не влезает в 10-битный `size[3]` (писать `129 x 64 B`).
+- В 4-shim spike RTP = 24640 (bank 1); в production-сборке сдвинется,
+  поэтому адреса извлекать из MLIR, не хардкодить.
+
+Осталось для M3 proper: replay-repeat (multi-chunk `sizes[0]` и порядок
+ping-pong записей), `_receive_kv_cache` в engine (RoPE-producer и полная
+запись плоскости), RTP-lock, интеграция `attn_sequence.cpp` /
+`attn_layer.hpp`.  Secondary golden: production `attn_kv`/`attn_fv` —
+эталон, независимый CPU-golden — только cross-check.
 
 ## 7. Риски и подводные камни
 
