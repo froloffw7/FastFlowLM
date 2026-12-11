@@ -1016,7 +1016,10 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
     std::vector<int> ids = verify_ids;
     const std::vector<int32_t> input_idx = get_input_idx(ids, nullptr);
 
+    DPROF_RESET();
+    DPROF_B(vpass);
     out_argmax      = verify_mod->run(ids, input_idx.data());
+    DPROF_REPORT(vpass, "spec verify " + std::to_string(L) + " rows");
     last_hidden     = verify_mod->hidden();
     last_window_len = L;
 
@@ -1768,7 +1771,10 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
         else
             stack.to_bf16_attn_caches();
     }
+    DPROF_RESET();
+    DPROF_B(vpass);
     verify_mod->run(ids, input_idx.data());
+    DPROF_REPORT(vpass, "verify " + std::to_string(n) + " row(s)");
     last_hidden     = verify_mod->hidden();
     last_window_len = n;
 

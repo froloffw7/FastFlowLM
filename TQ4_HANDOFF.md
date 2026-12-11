@@ -751,3 +751,26 @@ Note while measuring: `-c 32768` reports `context 36864 exceeds the MTP
 head's 16384-row layout cap` and silently uses the long-context lookup
 drafter.  0.14 at capacity 16000 and our `-c 12288` runs are the real
 MTP numbers; anything at 32k labelled "MTP" in an older log is lookup.
+
+### Addendum: DECODE_PROFILE on the NPU verify
+
+`make DECODE_PROFILE=1` plus a `DPROF_B/REPORT` around `verify_mod->run`
+gives per-pass device numbers (no-spec, 8490 keys):
+
+| build | attn.dispatch / token | per layer |
+|---|---|---|
+| bf16 base | 355 ms | 22.2 ms |
+| TQ full | 874 ms | 54.7 ms |
+| TQ empty dequant + const rms | 585 ms | 36.5 ms |
+| TQ empty dequant, scalar rms | 681 ms | 42.6 ms |
+
+So: dequant loop ~193 ms/token, `slot_rms16` ~96 ms, rope pack ~80 ms,
+and ~150-230 ms left in the scaling / `from_domain_rows` / schedule.
+Note the base no-spec figure is ~0.95 s/token; an earlier 0.166 came
+from a spec-on run and is not comparable.
+
+Tried to vectorise `slot_rms16` with two `load_v<64>` + `transpose(8,8)`
+(64-vector 16-bit transpose); the header order came out wrong and the
+model answered `"3!!!!..."`. Reverted to the scalar strided loads. The
+next candidate is a known-good shuffle pattern for every-8th-element,
+or writing the 16 RMS values as a contiguous header when packing.
