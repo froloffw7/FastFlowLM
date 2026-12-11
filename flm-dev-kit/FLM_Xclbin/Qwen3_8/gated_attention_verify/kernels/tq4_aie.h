@@ -64,18 +64,14 @@ constexpr float CB4[16] = {
      0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
 };
 
-/// 32-level Lloyd-Max codebook for the 5-bit V slots.
-constexpr float CB5[32] = {
-    -3.1832f, -2.6029f, -2.2229f, -1.9298f, -1.6865f, -1.4758f, -1.2882f, -1.1178f,
-    -0.9609f, -0.8144f, -0.6764f, -0.5450f, -0.4187f, -0.2964f, -0.1768f, -0.0587f,
-     0.0587f,  0.1768f,  0.2964f,  0.4187f,  0.5450f,  0.6764f,  0.8144f,  0.9609f,
-     1.1178f,  1.2882f,  1.4758f,  1.6865f,  1.9298f,  2.2229f,  2.6029f,  3.1832f,
-};
-
 /// Slot layout: `slot = [12-bit rms_q][4-bit code]`, rms = RMS_MIN + rms_q*step.
 /// The real model's per-head K/V rms spans ~0.28 .. 5.4 (K ~1.1-1.6), so the
 /// range is [0, 16]: step 0.0039, relative error <= 0.4% at rms 0.5.  The old
 /// [0.02, 0.8] range saturated every K vector and large V vectors.
+///
+/// M0: V used to carry a 5-bit code and an 11-bit rms in the same 16-bit slot;
+/// both planes now use this layout so the target 4-bit plane can share the
+/// dequantiser and the rms stream.
 constexpr float RMS_MIN  = 0.0f;
 constexpr float RMS_STEP = 16.0f / 4095.0f;
 
@@ -85,32 +81,11 @@ constexpr uint16_t CB4_BITS[16] = {
     0x3E03, 0x3EC7, 0x3F28, 0x3F71, 0x3FA1, 0x3FCF, 0x4004, 0x402F,
 };
 
-/// 32-level Lloyd-Max codebook, N(0,1), for the 5-bit V slots.
-constexpr uint16_t CB5_BITS[32] = {
-    0xC04C, 0xC027, 0xC00E, 0xBFF7, 0xBFD8, 0xBFBD, 0xBFA5, 0xBF8F,
-    0xBF76, 0xBF50, 0xBF2D, 0xBF0C, 0xBED6, 0xBE98, 0xBE35, 0xBD71,
-    0x3D71, 0x3E35, 0x3E98, 0x3ED6, 0x3F0C, 0x3F2D, 0x3F50, 0x3F76,
-    0x3F8F, 0x3FA5, 0x3FBD, 0x3FD8, 0x3FF7, 0x400E, 0x4027, 0x404C,
-};
-constexpr float RMS_STEP_V = 16.0f / 2047.0f;
-
-/// Fill the 16-entry K table pair: [v0..v15][v0..v15].
+/// Fill the 16-entry table pair used by both planes: [v0..v15][v0..v15].
 inline void init_lut(uint16_t* ab, uint16_t* cd) {
     for (int i = 0; i < 16; i++) {
         ab[i] = ab[i + 16] = CB4_BITS[i];
         cd[i] = cd[i + 16] = CB4_BITS[i];
-    }
-}
-
-/// Fill the 32-entry V table pair: [v0..v15][v0..v15][v16..v31][v16..v31].
-inline void init_lut5(uint16_t* ab, uint16_t* cd) {
-    for (int i = 0; i < 16; i++) {
-        const uint16_t lo = CB5_BITS[i];
-        const uint16_t hi = CB5_BITS[16 + i];
-        ab[i] = ab[i + 16] = lo;
-        ab[32 + i] = ab[48 + i] = hi;
-        cd[i] = cd[i + 16] = lo;
-        cd[32 + i] = cd[48 + i] = hi;
     }
 }
 
@@ -150,20 +125,20 @@ inline aie::vector<bf16, 16> slot_rms16(const bf16* buf, int shift, float step) 
     return acc.to_vector<bf16>();
 }
 
-/// 5-bit V dequant via the 32-entry LUT.
+/// V dequant via the same 16-entry LUT as K (M0: V is 4-bit now).
 __attribute__((noinline)) void dequant_slots_v(bf16* buf, int n,
                                                const uint16_t* ab,
                                                const uint16_t* cd) {
     constexpr int V = 32;
     using lut_t = aie::lut<4, bf16>;
-    const lut_t lut(32, (const bf16*)ab, (const bf16*)cd);
+    const lut_t lut(16, (const bf16*)ab, (const bf16*)cd);
     aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
         lookup(lut, /*step_bits=*/0);
     const uint16_t* slots = (const uint16_t*)buf;
     for (int i = 0; i < n; i += V) {
         const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
         const aie::vector<uint16_t, V> code =
-            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0x1F));
+            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
         // Codebook only: the kv core applies the key's rms to its
         // probabilities before the P*V mmul.
         aie::store_v(buf + i, lookup.fetch(code));
@@ -311,22 +286,7 @@ inline void rotate_row_f32(bf16* row) {
     for (int c = 0; c < DIM; ++c) row[c] = (bf16)w[c];
 }
 
-inline uint16_t rms_to_q_v(float rms) {
-    int q = (int)(rms / RMS_STEP_V + 0.5f);
-    q = q < 0 ? 0 : (q > 2047 ? 2047 : q);
-    return (uint16_t)q;
-}
-
-inline int nearest_code5(float x) {
-    int lo = 0, hi = 31;
-    while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (x > CB5[mid]) lo = mid + 1; else hi = mid;
-    }
-    return lo;
-}
-
-/// Pack one V row with 5-bit codes and an 11-bit rms (decode path).
+/// Pack one V row exactly like a K row: 4-bit codes and a 12-bit rms.
 inline void pack_row_f32_v(bf16* row) {
     static float w[DIM];
     float ss = 0.0f;
@@ -335,10 +295,10 @@ inline void pack_row_f32_v(bf16* row) {
     const float inv = rms > 0.0f ? 1.0f / rms : 0.0f;
     for (int c = 0; c < DIM; ++c) w[c] *= inv;
     to_domain(w, DIM, 0x1234u);
-    const uint16_t rq = rms_to_q_v(rms);
+    const uint16_t rq = rms_to_q(rms);
     uint16_t* slots = reinterpret_cast<uint16_t*>(row);
     for (int c = 0; c < DIM; ++c)
-        slots[c] = (uint16_t)((rq << 5) | (uint16_t)nearest_code5(w[c]));
+        slots[c] = (uint16_t)((rq << 4) | (uint16_t)nearest_code(w[c]));
 }
 
 inline void pack_row_f32(bf16* row) {

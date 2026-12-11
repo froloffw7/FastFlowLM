@@ -245,7 +245,9 @@ class kv_tile(AIE_CT_IP):
 
         self.L_buffer = ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
 
-        # The 32-entry V table pair; same bank rule as the K pair.
+        # The 16-entry table pair; same bank rule as the K pair.  M0: V is
+        # 4-bit too, so only the first 16 of these 64 entries are filled; the
+        # buffer keeps its old size so the RTP layout does not move.
         if self.TQ4:
             self.lutv_ab = ctx.buffer(tile = self.located_tile,
                                       dtype = self.lut5_ty,

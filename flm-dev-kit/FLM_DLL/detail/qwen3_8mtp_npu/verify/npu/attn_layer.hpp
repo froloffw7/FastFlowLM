@@ -43,13 +43,9 @@ inline constexpr float    tq4_cb[16] = {
     -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f, -0.388671875f, -0.1279296875f,
      0.1279296875f, 0.388671875f, 0.65625f, 0.94140625f, 1.2578125f, 1.6171875f, 2.0625f, 2.734375f,
 };
-/// 32-level Lloyd-Max codebook for the 5-bit V slots (same normal, N(0,1)).
-inline constexpr float    tq4_cb5[32] = {
-    -3.1875f, -2.609375f, -2.21875f, -1.9296875f, -1.6875f, -1.4765625f, -1.2890625f, -1.1171875f,
-    -0.9609375f, -0.8125f, -0.67578125f, -0.546875f, -0.41796875f, -0.296875f, -0.1767578125f, -0.05883789062f,
-     0.05883789062f, 0.1767578125f, 0.296875f, 0.41796875f, 0.546875f, 0.67578125f, 0.8125f, 0.9609375f,
-     1.1171875f, 1.2890625f, 1.4765625f, 1.6875f, 1.9296875f, 2.21875f, 2.609375f, 3.1875f,
-};
+/// M0: the 5-bit V codebook is gone -- V now uses `tq4_cb` like K.  Kept as a
+/// note for the 5-bit fallback: it was the 32-level Lloyd-Max table for N(0,1).
+
 inline constexpr uint32_t tq4_seed = 0x1234u;
 
 // ==========================================================================
@@ -420,7 +416,7 @@ public:
                                    (size_t)h * t.DH));
                     const float rv = qwen38::tq4::pack_row_v(
                         v + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed,
-                        tq4_cb5,
+                        tq4_cb,
                         (uint8_t*)(cache_.data() + t.v_at(seen_ + r) +
                                    (size_t)h * t.DH));
                     static const bool log_rms =
@@ -477,7 +473,7 @@ public:
                             (uint8_t*)(row + (size_t)h * t.DH));
                     else
                         qwen38::tq4::pack_row_v(
-                            vv, tq4_seed, tq4_cb5,
+                            vv, tq4_seed, tq4_cb,
                             (uint8_t*)(row + (size_t)h * t.DH));
                 }
             }
@@ -503,7 +499,7 @@ public:
                             cc, &rms);
                     else
                         qwen38::tq4::unpack_row_v(
-                            (const uint8_t*)(row + (size_t)h * t.DH), tq4_cb5,
+                            (const uint8_t*)(row + (size_t)h * t.DH), tq4_cb,
                             cc, &rms);
                     qwen38::tq4::from_domain(cc, t.DH, tq4_seed);
                     for (int c = 0; c < t.DH; c++)

@@ -83,7 +83,7 @@ void attn_kv(
 )
 {
 #if defined(TQ4_KV)
-    tq4aie::init_lut5((uint16_t*)lutv_ab, (uint16_t*)lutv_cd);
+    tq4aie::init_lut((uint16_t*)lutv_ab, (uint16_t*)lutv_cd);
 #endif
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
 #if defined(__chess__)
@@ -120,7 +120,7 @@ void attn_kv(
 #if defined(TQ4_KV)
         // Headers first: the dequant overwrites every slot in place.
         const aie::vector<bf16, 16> rms =
-            tq4aie::slot_rms16(v, 5, tq4aie::RMS_STEP_V);
+            tq4aie::slot_rms16(v, 4, tq4aie::RMS_STEP);
         tq4aie::dequant_slots_v(v, 16 * KV_HEADS_PER_CU * DH,
                                            (const uint16_t*)lutv_ab,
                                            (const uint16_t*)lutv_cd);
