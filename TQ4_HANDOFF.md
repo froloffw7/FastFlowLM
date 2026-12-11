@@ -791,3 +791,30 @@ Conclusion for the remaining ~69 ms/row over bf16: the dequant loop is
 ~26 ms/row, the rest is the distributed TQ-kernel cost.  Neither is
 addressable by micro-optimising one function; the next real step is
 either a cheaper dequant structure or the actual 4-bit plane format.
+
+## Session 11 (2026-12-11): M0 -- V is 4-bit, quality holds
+
+M0 from `TQ4_4BIT_PLAN.md`: V moved from `[11-bit rms][5-bit code]` to the
+same `[12-bit rms][4-bit code]` slot as K.  The 32-level `CB5` table,
+`init_lut5`, `nearest_code5` and all V-specific rms helpers are gone; the
+IRON buffer type stays 64 i16 so the RTP is still qk 57408 / kv 36864.
+
+Results on the exact 8426 request:
+
+| | V5 | V4 |
+|---|---|---|
+| 17*23 / BANANA / Paris / poem | 391, BANANA, Paris, poem | **byte-identical** |
+| exact 512 croft | 1497 chars, 5 NOTE | **byte-identical** (4 runs) |
+| list-128 | ITEM0001... | **byte-identical** |
+| acceptance | 6.20 | 6.20 |
+| verify ms/row | 191.3-193.7 | 190.9-193.8 |
+| decode tps | 4.10-4.15 | 4.10-4.16 |
+
+The V reconstruction error is real: SNR 25.99 -> 20.28 dB (cos 0.9984 ->
+0.9957), but the P*V averaging across keys hides it on every end-to-end
+test.  A control run (V4 engine + old V5 xclbin) immediately changes the
+answers (393, different poem), which proves the V path is exercised.
+
+Artifacts: `tools/tq4_v4_probe.cpp` (the numerical probe).  The package
+`/tmp/opencode/flm_tq` now carries the V4 pair: xclbin 462634 B, engine
+1810200 B.
