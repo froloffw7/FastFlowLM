@@ -774,3 +774,20 @@ Tried to vectorise `slot_rms16` with two `load_v<64>` + `transpose(8,8)`
 model answered `"3!!!!..."`. Reverted to the scalar strided loads. The
 next candidate is a known-good shuffle pattern for every-8th-element,
 or writing the 16 RMS values as a contiguous header when packing.
+
+### Addendum 2: vectorised rms extraction is correct but slower
+
+The 16 headers can be extracted with two `load_v<32>(uint32)` and
+`transpose(8, 4)`: row 0 is every 4th word, i.e. the 16 headers.  The
+16-lane `downshift` + `to_float` path then produced garbage (`"3!!!!"`),
+so the shift/convert has to stay scalar C++ on the extracted 16 values --
+but with that fix the answer is correct (391 / BANANA / Paris) and the
+cost is 1.50 s/token no-spec against 1.48 for the sixteen strided scalar
+loads, and 191.6 vs 191.9 ms/row in spec (noise).  Reverted: the scalar
+loads win, and in spec the whole extraction is amortised over the pass's
+rows anyway.
+
+Conclusion for the remaining ~69 ms/row over bf16: the dequant loop is
+~26 ms/row, the rest is the distributed TQ-kernel cost.  Neither is
+addressable by micro-optimising one function; the next real step is
+either a cheaper dequant structure or the actual 4-bit plane format.
