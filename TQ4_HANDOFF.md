@@ -720,3 +720,34 @@ No-spec decode (batch 1): 1.82 -> 1.48 s/token.  Quality unchanged:
 391 / BANANA / Paris / coherent poem, exact answer identical.  The base
 verify build still compiles to 413354 B, RTP 57344/36864 (non-TQ path
 untouched); the TQ4 verify build is 461530 B, RTP 57408.
+
+## Session 10 (2026-12-11): what the verify dequant does *not* cost
+
+Ablations on the no-spec 8.4k path (base 0.166 s/token):
+
+| build | s/token |
+|---|---|
+| TQ4 verify (rms on scores, committed) | 1.481 |
+| dequant bodies empty | 1.287 |
+| empty + LUT args/buffers removed (`TQ4_NO_LUT`) | 1.287 |
+| full dequant, rope pack disabled | 1.403 |
+| LUT buffers padded to 1 KiB (base layout, RTP 58368) | 1.49 |
+| base engine + TQ no-LUT kernel | 1.679 |
+| TQ engine + TQ kernel | 1.685 |
+
+So the dequant loop itself is ~0.19 s, the rope pack ~0.08, and the
+rms-on-scores change is the committed 238 -> 192 ms/row.  The other
+~1.0 s is in the TQ xclbin itself, not the engine (base engine + TQ
+kernel is the same 1.68), and it survives every one of: empty dequant,
+removed LUT arguments and buffers, 1 KiB buffer alignment, no pack.
+What remains in the kernel is `slot_rms16`, the score/probability
+scaling and `from_domain_rows`; none of them accounts for 1 s by op
+count.  Prime suspects are register/stack pressure from the TQ code path
+(the qk tile's IRON stack is 1 KiB) changing the whole kernel schedule,
+or a Peano scheduling difference between the TQ and base compiles --
+needs NPU-side cycle counters or a trace, not more host guessing.
+
+Note while measuring: `-c 32768` reports `context 36864 exceeds the MTP
+head's 16384-row layout cap` and silently uses the long-context lookup
+drafter.  0.14 at capacity 16000 and our `-c 12288` runs are the real
+MTP numbers; anything at 32k labelled "MTP" in an older log is lookup.
