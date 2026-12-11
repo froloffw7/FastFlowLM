@@ -1,0 +1,788 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file tools/tq4_plane4_test.cpp
+/// \brief M2 host gate for `verify/npu/tq4_plane4.hpp`: the true 4-bit KV
+///        plane (128 B of codes + 16-bit RMS per head/key, 1040 B per key).
+///
+/// No NPU, no engine: this checks the format the shim/kernels will consume.
+///   - layout: regions tile the BO exactly (every byte addressed once),
+///     contract addresses, 64-B region/key alignment, MAX_L_LIMIT edges;
+///   - golden bytes: a known pattern row against a hard-coded 128-byte array
+///     and an independent O(n^2) Hadamard reference; a single-spike vector
+///     pins the nibble order (low nibble = even dim) and the RMS byte order;
+///   - round-trip: N(0,1), K-like and V-like vectors against the bf16 truth,
+///     compared with the current 16-bit slot (`tq4_plane.hpp`, same 4-bit
+///     codebook) on SNR/cos;
+///   - boundaries: t = 0/15/16/MAX_L-1, the last RMS slot, zero vector;
+///   - full-plane pack/unpack of 8426 rows x 4 heads (OpenMP) for timing and
+///     for sentinel checks that no plane writes outside its own region.
+///
+/// Build (from tools/):
+///   g++ -O2 -std=c++20 -fopenmp -I../../../include -I../../q4nx -I..
+///       tq4_plane4_test.cpp -o /tmp/tq4_plane4_test
+
+#include "verify/npu/tq4.hpp"
+#include "verify/npu/tq4_plane.hpp"
+#include "verify/npu/tq4_plane4.hpp"
+#include "typedef.hpp"
+
+#include <omp.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+// The engine / kernel codebook (`verify/npu/attn_layer.hpp` tq4_cb), bf16-exact.
+constexpr float CB[16] = {
+    -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f,
+    -0.388671875f, -0.1279296875f, 0.1279296875f, 0.388671875f, 0.65625f,
+    0.94140625f, 1.2578125f, 1.6171875f, 2.0625f, 2.734375f,
+};
+
+int g_failures = 0;
+
+template <typename... A>
+void check(bool ok, const char* fmt, A... a) {
+    if (ok) return;
+    std::printf("  FAIL: ");
+    if constexpr (sizeof...(A) == 0)
+        std::printf("%s", fmt);
+    else
+        std::printf(fmt, a...);
+    std::printf("\n");
+    ++g_failures;
+}
+
+void section(const char* name) { std::printf("\n== %s ==\n", name); }
+
+// ---------------------------------------------------------------------------
+// Independent scalar reference: a direct O(n^2) Hadamard sum plus the same
+// LCG, written out here so the golden check does not reuse tq4.hpp's in-place
+// WHT (it would hide a wrong transform order).
+// ---------------------------------------------------------------------------
+uint32_t ref_lcg(uint32_t& s) {
+    s = s * 1664525u + 1013904223u;
+    return s;
+}
+
+// g = signs, WHT, 1/sqrt(n), with WHT[k] = sum_d (-1)^popcount(k&d) x[d].
+void ref_to_domain(const double* a, int n, uint32_t seed, double* y) {
+    std::vector<double> x(a, a + n);
+    uint32_t s = seed;
+    for (int i = 0; i < n; ++i)
+        if (ref_lcg(s) & 0x80000000u) x[i] = -x[i];
+    const double k = 1.0 / std::sqrt((double)n);
+    for (int r = 0; r < n; ++r) {
+        double acc = 0.0;
+        for (int c = 0; c < n; ++c)
+            acc += (std::popcount((unsigned)(r & c)) & 1) ? -x[c] : x[c];
+        y[r] = acc * k;
+    }
+}
+
+// f = WHT, 1/sqrt(n), signs.
+void ref_from_domain(const double* a, int n, uint32_t seed, double* y) {
+    const double k = 1.0 / std::sqrt((double)n);
+    for (int r = 0; r < n; ++r) {
+        double acc = 0.0;
+        for (int c = 0; c < n; ++c)
+            acc += (std::popcount((unsigned)(r & c)) & 1) ? -a[c] : a[c];
+        y[r] = acc * k;
+    }
+    uint32_t s = seed;
+    for (int i = 0; i < n; ++i)
+        if (ref_lcg(s) & 0x80000000u) y[i] = -y[i];
+}
+
+// `tq4::nearest` picks the lower index on a tie in the binary search but then
+// keeps the higher one unless the lower is strictly closer; a linear scan with
+// `<=` reproduces that.
+int ref_nearest(const float* cb, double x) {
+    int best = 0;
+    double best_d = std::fabs(x - (double)cb[0]);
+    for (int i = 1; i < 16; ++i) {
+        const double d = std::fabs(x - (double)cb[i]);
+        if (d <= best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+uint16_t ref_rms16(double rms) {
+    long q = std::lround(rms / (16.0 / 65535.0));
+    if (q < 0) q = 0;
+    if (q > 65535) q = 65535;
+    return (uint16_t)q;
+}
+
+// ===========================================================================
+// 1. Layout: the four regions tile the BO, contract addresses, alignment.
+// ===========================================================================
+void test_layout() {
+    section("layout / addressing");
+
+    // Small planes: mark every byte each (t, h, d) names. A perfect tiling
+    // means no overlaps AND no holes, which is the real "regions don't
+    // intersect" check.
+    for (size_t max_l : {size_t(32), size_t(64)}) {
+        const auto lay = qwen38::tq4::plane4_layout::build(max_l);
+        check(lay.bytes() == max_l * 1040,
+              "max_l=%zu: bytes()=%zu, want %zu", max_l, lay.bytes(),
+              max_l * 1040);
+        check(lay.k_codes == 0 && lay.v_codes == max_l * 512 &&
+                  lay.k_rms == 2 * max_l * 512 &&
+                  lay.v_rms == lay.k_rms + max_l * 8,
+              "max_l=%zu: region bases %zu/%zu/%zu/%zu", max_l, lay.k_codes,
+              lay.v_codes, lay.k_rms, lay.v_rms);
+
+        std::vector<uint8_t> hits(lay.bytes(), 0);
+        for (int t = 0; t < (int)max_l; ++t) {
+            for (int h = 0; h < 4; ++h) {
+                const size_t kc = lay.k_code_at(t) + h * 128;
+                const size_t vc = lay.v_code_at(t) + h * 128;
+                for (size_t b = 0; b < 128; ++b) {
+                    hits[kc + b]++;
+                    hits[vc + b]++;
+                }
+                hits[lay.k_rms_at(t, h)]++;
+                hits[lay.k_rms_at(t, h) + 1]++;
+                hits[lay.v_rms_at(t, h)]++;
+                hits[lay.v_rms_at(t, h) + 1]++;
+            }
+        }
+        bool once = true;
+        for (size_t b = 0; b < hits.size(); ++b)
+            if (hits[b] != 1) once = false;
+        check(once, "max_l=%zu: regions do not tile the BO exactly", max_l);
+        check(lay.k_rms_at((int)max_l - 1, 3) + 2 <= lay.v_rms &&
+                  lay.v_rms_at((int)max_l - 1, 3) + 2 <= lay.bytes(),
+              "max_l=%zu: last RMS slot falls outside its region", max_l);
+        std::printf("  max_l=%-3zu: bytes %zu, tiling OK, last K rms +2 = %zu "
+                    "(V rms %zu)\n",
+                    max_l, lay.bytes(), lay.k_rms_at((int)max_l - 1, 3) + 2,
+                    lay.v_rms);
+    }
+
+    // The literal contract at the engine's cap.
+    constexpr size_t MAXL = 130944; // attn_layout::MAX_L_LIMIT
+    const auto big = qwen38::tq4::plane4_layout::build(MAXL);
+    check(big.bytes() == MAXL * 1040, "MAX_L_LIMIT: bytes()=%zu", big.bytes());
+    check(big.k_code_at(0) == 0 && big.k_code_at(8426) == 8426ull * 512,
+          "k_code_at is not t*512");
+    check(big.v_code_at(0) == MAXL * 512 &&
+              big.v_code_at(17) == MAXL * 512 + 17ull * 512,
+          "v_code_at is not KC + t*512");
+    check(big.k_rms_at(0, 0) == 2 * MAXL * 512,
+          "k_rms_at(0,0)=%zu", big.k_rms_at(0, 0));
+    check(big.k_rms_at(16, 0) == big.k_rms_at(0, 0) + 128,
+          "k_rms_at(16,0) is not the next 128-B block");
+    check(big.k_rms_at(15, 3) + 2 == big.k_rms_at(0, 0) + 128,
+          "head 3 of key 15 does not close the first RMS block");
+    check(big.v_rms_at(MAXL - 1, 3) + 2 == big.bytes(),
+          "last V rms slot does not end at bytes()");
+    check(big.k_code_at((int)MAXL - 1) + 512 == big.v_codes &&
+              big.v_code_at((int)MAXL - 1) + 512 == big.k_rms,
+          "last code rows overrun their regions");
+    std::printf("  MAX_L_LIMIT=%zu: bytes %zu (%.2f MiB); old bf16 plane "
+                "%.2f MiB\n",
+                MAXL, big.bytes(), big.bytes() / 1048576.0,
+                (double)MAXL * 4096 / 1048576.0);
+
+    // 64-B alignment of the region bases and of every key's code row. The
+    // V-rms base is *8-B* aligned by the literal contract (MAX_L*8); it is
+    // 64-B aligned whenever MAX_L % 8 == 0, which MAX_L % 128 guarantees.
+    for (size_t max_l : {size_t(8432), MAXL}) {
+        const auto lay = qwen38::tq4::plane4_layout::build(max_l);
+        check(lay.k_codes % 64 == 0 && lay.v_codes % 64 == 0 &&
+                  lay.k_rms % 64 == 0 && lay.v_rms % 64 == 0 &&
+                  lay.bytes() % 64 == 0,
+              "max_l=%zu: a region base / total is not 64-B aligned "
+              "(%zu/%zu/%zu/%zu/%zu)",
+              max_l, lay.k_codes, lay.v_codes, lay.k_rms, lay.v_rms,
+              lay.bytes());
+        for (int t : {0, 1, 15, 16, (int)max_l - 1}) {
+            check(lay.k_code_at(t) % 64 == 0 &&
+                      lay.v_code_at(t) % 64 == 0 &&
+                      lay.rms_block_at(t) % 64 == 0,
+                  "max_l=%zu t=%d: code row / rms block is not 64-B aligned",
+                  max_l, t);
+            for (int h = 0; h < 4; ++h)
+                check(lay.k_rms_at(t, h) % 2 == 0 &&
+                          lay.v_rms_at(t, h) % 2 == 0,
+                      "max_l=%zu t=%d h=%d: rms slot is not 2-B aligned",
+                      max_l, t, h);
+        }
+    }
+    std::printf("  region bases and code rows are 64-B aligned; v_rms base "
+                "%% 64 = %zu (MAX_L %% 8 == 0)\n",
+                big.v_rms % 64);
+
+    // MAX_L % 16 != 0 is the one illegal height: the last [t/16] RMS block
+    // would spill into the V-RMS region. build() must reject it, not corrupt.
+    bool threw = false;
+    try {
+        (void)qwen38::tq4::plane4_layout::build(8426);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "build(8426) did not reject a MAX_L that is not a multiple "
+                 "of 16");
+}
+
+// ===========================================================================
+// 2. Golden bytes: one pattern row against a hard-coded array + reference.
+// ===========================================================================
+void test_golden_pattern() {
+    section("golden bytes (pattern row)");
+    using namespace qwen38::tq4;
+
+    // v[d] = 1.6 for d % 4 == 0, -1.6 for d % 4 == 2, zero for odd d.
+    float v[256];
+    for (int d = 0; d < 256; ++d)
+        v[d] = 1.6f * ((d & 1) ? 0.0f : ((d & 2) ? -1.0f : 1.0f));
+
+    uint8_t codes[128];
+    uint16_t rq = 0;
+    const float rms = pack_row_k4(v, PLANE4_SEED, CB, codes, &rq);
+
+    // Pinned bytes: code row and the little-endian RMS (0x121a = 4634).
+    static const uint8_t GOLD[128] = {
+        0xdd, 0x55, 0xbb, 0x88, 0x44, 0x77, 0xaa, 0x77,
+        0x55, 0x55, 0x55, 0xbb, 0xcc, 0x77, 0x44, 0x44,
+        0xcc, 0xcc, 0xee, 0xee, 0xbb, 0xbb, 0xbb, 0x11,
+        0x77, 0x44, 0xcc, 0xaa, 0x55, 0x88, 0x33, 0x55,
+        0x22, 0xcc, 0x77, 0xcc, 0xbb, 0xbb, 0x88, 0xdd,
+        0xee, 0xcc, 0x22, 0x44, 0xdd, 0x55, 0x88, 0x55,
+        0x33, 0x55, 0x88, 0xbb, 0xaa, 0x22, 0x77, 0xaa,
+        0x33, 0xdd, 0xbb, 0xbb, 0x44, 0xaa, 0xaa, 0x44,
+        0xdd, 0x88, 0x88, 0x88, 0xee, 0x11, 0xcc, 0xcc,
+        0x55, 0x88, 0x88, 0x55, 0xff, 0x44, 0x77, 0xaa,
+        0xcc, 0x44, 0x77, 0xaa, 0x55, 0x88, 0x33, 0x55,
+        0x77, 0x77, 0xaa, 0xaa, 0x55, 0xbb, 0x55, 0xbb,
+        0xee, 0xcc, 0xcc, 0x44, 0x88, 0x55, 0x33, 0x55,
+        0x22, 0x77, 0x77, 0x77, 0xbb, 0xbb, 0x88, 0x33,
+        0xbb, 0x11, 0x33, 0x33, 0x77, 0x77, 0x77, 0x77,
+        0x55, 0xdd, 0x55, 0x33, 0xcc, 0x44, 0x44, 0x77,
+    };
+    check(std::memcmp(codes, GOLD, sizeof(GOLD)) == 0,
+          "code row does not match the pinned golden bytes");
+    check(rq == 0x121a, "rms q=%u, want 0x121a (4634)", rq);
+    uint8_t raw[2];
+    std::memcpy(raw, &rq, 2);
+    check(raw[0] == 0x1a && raw[1] == 0x12,
+          "rms bytes are %02x %02x, want 1a 12 (little-endian)",
+          raw[0], raw[1]);
+
+    // Independent reference for the same row: rotation, centroid choice, rms.
+    // The centroids are chosen in the RMS-normalised domain, so the reference
+    // must normalise first -- exactly what `pack` does.
+    double vd[256], rot[256];
+    double ss = 0.0;
+    for (int d = 0; d < 256; ++d) {
+        vd[d] = v[d];
+        ss += (double)v[d] * (double)v[d];
+    }
+    const double ref_rms = std::sqrt(ss / 256.0);
+    check(std::fabs((double)rms - ref_rms) < 1e-6,
+          "packed rms %.9f != reference %.9f", (double)rms, ref_rms);
+    check(rq == ref_rms16(ref_rms), "rms16 %u != reference %u", rq,
+          ref_rms16(ref_rms));
+    for (int d = 0; d < 256; ++d) vd[d] /= ref_rms;
+    ref_to_domain(vd, 256, PLANE4_SEED, rot);
+    int code_mismatch = 0;
+    for (int d = 0; d < 256; ++d) {
+        const int got = (codes[d >> 1] >> (4 * (d & 1))) & 0xF;
+        const int want = ref_nearest(CB, rot[d]);
+        if (got != want) ++code_mismatch;
+    }
+    check(code_mismatch == 0, "%d/256 codes disagree with the reference",
+          code_mismatch);
+    // The reference must be comfortably away from every centroid midpoint;
+    // otherwise float-vs-double could flip a code and this golden would flake.
+    double margin = 1e9;
+    for (int d = 0; d < 256; ++d)
+        for (int c = 0; c < 15; ++c) {
+            const double mid = 0.5 * ((double)CB[c] + (double)CB[c + 1]);
+            margin = std::min(margin, std::fabs(rot[d] - mid));
+        }
+    check(margin > 1e-3, "golden row is only %.3g from a centroid midpoint",
+          margin);
+
+    // V uses the identical format: same bytes, same rms.
+    uint8_t vcodes[128];
+    uint16_t vrq = 0;
+    const float vrms = pack_row_v4(v, PLANE4_SEED, CB, vcodes, &vrq);
+    check(vrms == rms && vrq == rq &&
+              std::memcmp(vcodes, codes, sizeof(codes)) == 0,
+          "pack_row_v4 differs from pack_row_k4");
+
+    std::printf("  rms=%.9f q=%u (0x%04x) bytes=%02x %02x; codes[0..7]=", 
+                (double)rms, rq, rq, raw[0], raw[1]);
+    for (int i = 0; i < 8; ++i) std::printf("%02x%s", codes[i], i == 7 ? "\n" : " ");
+    std::printf("  reference: %d/256 codes agree, min midpoint margin %.4f\n",
+                256 - code_mismatch, margin);
+
+    // Write exactly 128 B of codes and one u16: canaries on both sides.
+    uint8_t guarded[128 + 32];
+    std::memset(guarded, 0x5A, sizeof(guarded));
+    uint16_t rms_guard[3] = {0xBEEF, 0, 0xBEEF};
+    pack_row_k4(v, PLANE4_SEED, CB, guarded, &rms_guard[1]);
+    bool canary_ok = true;
+    for (size_t i = 128; i < sizeof(guarded); ++i)
+        canary_ok &= guarded[i] == 0x5A;
+    canary_ok &= rms_guard[0] == 0xBEEF && rms_guard[2] == 0xBEEF;
+    canary_ok &= std::memcmp(guarded, GOLD, 128) == 0 && rms_guard[1] == rq;
+    check(canary_ok, "pack_row_k4 wrote outside its 128 B + 2 B slots");
+}
+
+// ===========================================================================
+// 3. Golden nibble order: a single spike in the rotated domain.
+// ===========================================================================
+void test_golden_spike() {
+    section("golden nibble order (single spike)");
+    using namespace qwen38::tq4;
+
+    // u = 2*e_j is the (normalised) rotated vector after RMS scaling, so the
+    // row is a+b*... : every code is 8 (zero) except j, which saturates at 15.
+    for (int j : {6, 7, 100}) {
+        double u[256] = {0.0}, vd[256];
+        u[j] = 2.0;
+        ref_from_domain(u, 256, PLANE4_SEED, vd);
+        float v[256];
+        for (int d = 0; d < 256; ++d) v[d] = (float)vd[d];
+
+        uint8_t codes[128];
+        uint16_t rq = 0;
+        const float rms = pack_row_k4(v, PLANE4_SEED, CB, codes, &rq);
+        int bad = 0;
+        for (int b = 0; b < 128; ++b) {
+            const uint8_t want = (b == j / 2) ? ((j & 1) ? 0xF8 : 0x8F) : 0x88;
+            if (codes[b] != want) ++bad;
+        }
+        check(bad == 0, "j=%d: %d/128 code bytes differ from 0x88/0x8f/0xf8",
+              j, bad);
+        check(rq == 512, "j=%d: rms q=%u, want 512 (rms 2/16 = 0.125)", j, rq);
+        check(std::fabs((double)rms - 0.125) < 1e-9,
+              "j=%d: rms %.9f, want exactly 0.125", j, (double)rms);
+        if (j == 6)
+            std::printf("  j=6: codes 0xdd-style row -> 0x88 everywhere except "
+                        "byte 3 = 0x8f; rms q=512\n");
+        if (j == 7)
+            std::printf("  j=7: byte 3 = 0xf8 (high nibble = odd dim); "
+                        "even/odd nibble order pinned\n");
+    }
+}
+
+// ===========================================================================
+// 4. Round-trip vs bf16 truth, new plane vs the current 16-bit slot.
+// ===========================================================================
+struct stats {
+    double sn = 0, se_new = 0, se_old = 0;
+    double dot_new = 0, dot_old = 0, nn_new = 0, nn_old = 0;
+    int nvec = 0;
+};
+
+void run_distribution(const char* name, int nvec, double rms_lo, double rms_hi,
+                      std::mt19937& rng) {
+    using namespace qwen38::tq4;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<double> ud(rms_lo, rms_hi);
+    stats st;
+    uint8_t oldrow[ROW_BYTES];
+    int code_mismatch = 0;
+
+    for (int it = 0; it < nvec; ++it) {
+        float v[256], ref[256], rec[256], old[256];
+        double ss = 0.0;
+        for (int d = 0; d < 256; ++d) {
+            float x = nd(rng);
+            v[d] = x;
+            ss += (double)x * (double)x;
+        }
+        if (rms_hi > 0.0) {
+            const double target = ud(rng);
+            const double scale = target / std::sqrt(ss / 256.0);
+            for (int d = 0; d < 256; ++d) v[d] *= (float)scale;
+        }
+        // The engine stages bf16 rows before packing; make the truth bf16 too.
+        for (int d = 0; d < 256; ++d) {
+            ref[d] = (float)(bf16)v[d];
+            v[d] = ref[d];
+        }
+
+        uint8_t codes[128];
+        uint16_t rq = 0;
+        pack_row_k4(v, PLANE4_SEED, CB, codes, &rq);
+        unpack_row4(codes, rq, CB, rec);
+
+        // The current 16-bit slot, dequantised exactly like attn_layer::to_bf16.
+        const float old_rms_raw = pack_row(v, PLANE4_SEED, CB, oldrow);
+        (void)old_rms_raw;
+        float cent[256], old_rms = 0.0f;
+        unpack_row(oldrow, CB, cent, &old_rms);
+        from_domain(cent, 256, PLANE4_SEED);
+        for (int d = 0; d < 256; ++d)
+            old[d] = (float)(bf16)(cent[d] * old_rms);
+
+        // Code bits must be unchanged: only the packaging got denser.
+        for (int d = 0; d < 256; ++d) {
+            const int a = (codes[d >> 1] >> (4 * (d & 1))) & 0xF;
+            const int b = oldrow[2 * d] & 0xF;
+            if (a != b) ++code_mismatch;
+        }
+
+        for (int d = 0; d < 256; ++d) {
+            st.sn += (double)ref[d] * (double)ref[d];
+            st.se_new += (double)(ref[d] - rec[d]) * (double)(ref[d] - rec[d]);
+            st.se_old += (double)(ref[d] - old[d]) * (double)(ref[d] - old[d]);
+            st.dot_new += (double)ref[d] * (double)rec[d];
+            st.dot_old += (double)ref[d] * (double)old[d];
+            st.nn_new += (double)rec[d] * (double)rec[d];
+            st.nn_old += (double)old[d] * (double)old[d];
+        }
+        st.nvec++;
+    }
+
+    const auto snr = [](double sn, double se) {
+        return 10.0 * std::log10(sn / (se + 1e-300));
+    };
+    const auto cos = [](double dot, double sn, double nn) {
+        return dot / std::sqrt((sn + 1e-300) * (nn + 1e-300));
+    };
+    const double snr_new = snr(st.sn, st.se_new);
+    const double snr_old = snr(st.sn, st.se_old);
+    const double cos_new = cos(st.dot_new, st.sn, st.nn_new);
+    const double cos_old = cos(st.dot_old, st.sn, st.nn_old);
+
+    std::printf("  %-9s %4d vec | new 4.0625b: SNR %6.2f dB cos %.6f | "
+                "slot16: SNR %6.2f dB cos %.6f | dSNR %+5.2f | relL2 %.4f\n",
+                name, st.nvec, snr_new, cos_new, snr_old, cos_old,
+                snr_new - snr_old, std::sqrt(st.se_new / st.sn));
+    check(snr_new >= snr_old - 0.01,
+          "%s: new plane is %.2f dB below the 16-bit slot", name,
+          snr_old - snr_new);
+    check(cos_new >= 0.995, "%s: cos %.6f unexpectedly low", name, cos_new);
+    check(code_mismatch == 0, "%s: %d code nibbles differ from the slot",
+          name, code_mismatch);
+}
+
+void test_roundtrip() {
+    section("round-trip (bf16 truth)");
+    std::mt19937 rng(11);
+    run_distribution("N(0,1)", 2000, 0.0, 0.0, rng);
+    run_distribution("K-like", 1000, 0.9, 1.8, rng);
+    run_distribution("V-like", 1000, 2.0, 5.4, rng);
+    std::printf("  (code nibbles are bit-identical between the two formats; "
+                "16-bit RMS only improves the scale)\n");
+}
+
+// ===========================================================================
+// 5. Boundaries: t = 0/15/16/MAX_L-1, last slot, zero vector.
+// ===========================================================================
+void test_boundaries() {
+    section("boundaries / zero");
+    using namespace qwen38::tq4;
+    constexpr size_t max_l = 8432; // multiple of 16; 8426 real rows + 6 spare
+    const auto lay = plane4_layout::build(max_l);
+
+    // The slack after the last RMS slot: written slots must end exactly where
+    // the next region starts, and the last token's key must close its region.
+    check(lay.k_code_at((int)max_l - 1) + 512 == lay.v_codes,
+          "last K code row does not end at VC");
+    check(lay.v_code_at((int)max_l - 1) + 512 == lay.k_rms,
+          "last V code row does not end at the K rms region");
+    check(lay.k_rms_at((int)max_l - 1, 3) + 2 == lay.v_rms,
+          "last K rms slot does not end at the V rms region");
+    check(lay.v_rms_at((int)max_l - 1, 3) + 2 == lay.bytes(),
+          "last V rms slot does not end at bytes()");
+
+    // Sentinel: pack one row at each boundary token, then require that exactly
+    // the code row (512 B) and the four 2-B rms slots changed -- nothing else.
+    std::vector<uint8_t> bo(lay.bytes(), 0xAB);
+    std::vector<uint8_t> changed(lay.bytes(), 0);
+    const int ts[4] = {0, 15, 16, (int)max_l - 1};
+    for (int ti = 0; ti < 4; ++ti) {
+        const int t = ts[ti];
+        float row[256];
+        for (int d = 0; d < 256; ++d)
+            row[d] = std::sin(0.013f * (float)(t * 256 + d)) * 1.7f +
+                     0.25f * (float)((d + t) % 7);
+        for (int h = 0; h < 4; ++h) {
+            uint8_t codes[128];
+            uint16_t rq = 0;
+            pack_row_k4(row, PLANE4_SEED, CB, codes, &rq);
+            std::memcpy(bo.data() + lay.k_code_at(t) + h * 128, codes, 128);
+            std::memcpy(bo.data() + lay.k_rms_at(t, h), &rq, 2);
+            std::memset(changed.data() + lay.k_code_at(t) + h * 128, 1, 128);
+            std::memset(changed.data() + lay.k_rms_at(t, h), 1, 2);
+        }
+    }
+    int stray = 0;
+    for (size_t b = 0; b < bo.size(); ++b) {
+        // Only "a byte changed where nothing should have been written" is a
+        // bug; a written byte that happens to equal the sentinel is not.
+        if (!changed[b] && bo[b] != 0xAB) ++stray;
+    }
+    check(stray == 0, "%d bytes written outside the addressed slots", stray);
+    check(lay.k_rms_at(15, 3) + 2 == lay.k_rms_at(16, 0),
+          "key 15 head 3 and key 16 head 0 do not meet at a block boundary");
+    check(lay.rms_block_at(15) != lay.rms_block_at(16),
+          "keys 15 and 16 share an RMS block");
+    std::printf("  4 boundary rows wrote exactly %d B (4 x (512 + 8)); "
+                "block 15|16 split OK\n", 4 * (512 + 8));
+
+    // Batch append path: pack 2 rows at t0 = 16 (first key of the second RMS
+    // block), leave 15 and 18 sentinel, and match the row-wise pack.
+    {
+        std::vector<uint8_t> p(lay.bytes(), 0xCD);
+        float rows2[2 * 1024];
+        for (int r = 0; r < 2; ++r)
+            for (int d = 0; d < 1024; ++d)
+                rows2[r * 1024 + d] =
+                    std::cos(0.021f * (float)(r * 1024 + d)) * 2.0f;
+        pack_plane(lay, rows2, 2, PLANE4_SEED, CB, p.data(), 16);
+        int bad = 0;
+        for (int r = 0; r < 2; ++r)
+            for (int h = 0; h < 4; ++h) {
+                uint8_t codes[128];
+                uint16_t rq = 0;
+                pack_row_k4(rows2 + r * 1024 + h * 256, PLANE4_SEED, CB, codes,
+                            &rq);
+                bad += std::memcmp(p.data() + lay.k_code_at(16 + r) + h * 128,
+                                   codes, 128) != 0;
+                bad += load_rms16(p.data() + lay.k_rms_at(16 + r, h)) != rq;
+            }
+        for (int t : {15, 18}) {
+            for (int h = 0; h < 4; ++h) {
+                for (size_t b = 0; b < 128; ++b)
+                    bad += p[lay.k_code_at(t) + h * 128 + b] != 0xCD;
+                bad += p[lay.k_rms_at(t, h)] != 0xCD ||
+                       p[lay.k_rms_at(t, h) + 1] != 0xCD;
+            }
+        }
+        check(bad == 0, "t0=16 batch append: %d wrong/overwritten bytes", bad);
+        std::printf("  batch append at t0=16 matches row pack; t=15/18 "
+                    "untouched\n");
+    }
+
+    // Zero and sub-threshold vectors: zero codes, zero rms, zero output.
+    {
+        float zero[256] = {0.0f}, out[256];
+        uint8_t codes[128];
+        std::memset(codes, 0xEE, sizeof(codes));
+        uint16_t rq = 0xFFFF;
+        const float rms = pack_row_k4(zero, PLANE4_SEED, CB, codes, &rq);
+        int nz = 0;
+        for (int b = 0; b < 128; ++b) nz += codes[b] != 0;
+        check(rms == 0.0f && rq == 0 && nz == 0,
+              "zero vector: rms=%g q=%u nonzero code bytes=%d", (double)rms, rq,
+              nz);
+        unpack_row4(codes, rq, CB, out);
+        int nz_out = 0;
+        for (int d = 0; d < 256; ++d) nz_out += out[d] != 0.0f;
+        check(nz_out == 0, "zero vector unpacked to %d nonzero values", nz_out);
+    }
+    {
+        float tiny[256];
+        for (int d = 0; d < 256; ++d) tiny[d] = 1e-9f;
+        uint8_t codes[128];
+        uint16_t rq = 0xFFFF;
+        const float rms = pack_row_k4(tiny, PLANE4_SEED, CB, codes, &rq);
+        check(rms == 0.0f && rq == 0, "sub-threshold vector: rms=%g q=%u",
+              (double)rms, rq);
+    }
+
+    // RMS field: round-trip and saturation.
+    for (float r : {0.0f, 0.125f, 1.0f, 5.4f, 15.999f, 16.0f, 100.0f}) {
+        const uint16_t q = rms_to_q16(r);
+        const float back = q16_to_rms(q);
+        check(std::fabs(back - std::min(r, 16.0f)) <=
+                  0.5f * PLANE4_RMS_STEP + 1e-6f,
+              "rms %g -> q %u -> %g is outside half a step", (double)r,
+              q, (double)back);
+    }
+    check(rms_to_q16(100.0f) == 65535 && q16_to_rms(65535) == 16.0f,
+          "rms saturation: q=%u, back=%g", rms_to_q16(100.0f),
+          (double)q16_to_rms(65535));
+    std::printf("  zero/tiny vector -> rms 0, codes 0, output 0; rms 16-bit "
+                "saturates at 16.0\n");
+}
+
+// ===========================================================================
+// 6. Full-plane pack/unpack: integrity, sentinels, timing (8426 x 4 heads).
+// ===========================================================================
+void test_plane_throughput() {
+    section("full plane 8426 rows x 4 heads (OpenMP)");
+    using namespace qwen38::tq4;
+    constexpr int ROWS = 8426;
+    constexpr size_t max_l = 8432; // multiple of 16; ROWS + 6 spare tokens
+    const auto lay = plane4_layout::build(max_l);
+    const size_t row_elems = (size_t)ROWS * 4 * 256;
+
+    std::vector<float> krows(row_elems), vrows(row_elems);
+    std::vector<float> kout(row_elems), vout(row_elems);
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (size_t i = 0; i < row_elems; ++i) {
+        krows[i] = (float)(bf16)(nd(rng) * 1.2f);
+        vrows[i] = (float)(bf16)(nd(rng) * 3.0f);
+    }
+
+    std::vector<uint8_t> bo(lay.bytes() + 64, 0xAB);
+
+    // K first: the V codes and V rms regions must stay untouched. Note the
+    // regions are interleaved (K codes | V codes | K rms | V rms), so the K
+    // pack legitimately writes the K-rms region that sits between them.
+    double t0 = omp_get_wtime();
+    pack_plane(lay, krows.data(), ROWS, PLANE4_SEED, CB, bo.data());
+    const double pack_k_s = omp_get_wtime() - t0;
+    size_t untouched_v = 0;
+    for (size_t b = lay.v_codes; b < lay.k_rms; ++b) untouched_v += bo[b] == 0xAB;
+    for (size_t b = lay.v_rms; b < lay.bytes(); ++b) untouched_v += bo[b] == 0xAB;
+    check(untouched_v == (lay.k_rms - lay.v_codes) + (lay.bytes() - lay.v_rms),
+          "K pack wrote %zu bytes into a V region",
+          ((lay.k_rms - lay.v_codes) + (lay.bytes() - lay.v_rms)) -
+              untouched_v);
+
+    t0 = omp_get_wtime();
+    pack_plane_v(lay, vrows.data(), ROWS, PLANE4_SEED, CB, bo.data());
+    const double pack_v_s = omp_get_wtime() - t0;
+    size_t tail_ok = 0;
+    for (size_t b = lay.bytes(); b < bo.size(); ++b) tail_ok += bo[b] == 0xAB;
+    check(tail_ok == 64, "%zu/64 bytes past the BO changed", 64 - tail_ok);
+
+    // Tokens 8426..8431 are spare: their code rows and rms slots must still be
+    // sentinel. This catches a row stride that rounds the loop up.
+    int spare_bad = 0;
+    for (int t = ROWS; t < (int)max_l; ++t) {
+        for (size_t b = 0; b < 512; ++b) {
+            spare_bad += bo[lay.k_code_at(t) + b] != 0xAB;
+            spare_bad += bo[lay.v_code_at(t) + b] != 0xAB;
+        }
+        for (int h = 0; h < 4; ++h) {
+            // The last 16-key block has slots 10..15 free for t = 8426..8431.
+            spare_bad += bo[lay.k_rms_at(t, h)] != 0xAB ||
+                         bo[lay.k_rms_at(t, h) + 1] != 0xAB;
+            spare_bad += bo[lay.v_rms_at(t, h)] != 0xAB ||
+                         bo[lay.v_rms_at(t, h) + 1] != 0xAB;
+        }
+    }
+    check(spare_bad == 0, "%d spare-token bytes were written", spare_bad);
+
+    t0 = omp_get_wtime();
+    unpack_plane(lay, bo.data(), ROWS, CB, kout.data());
+    const double unpack_k_s = omp_get_wtime() - t0;
+    t0 = omp_get_wtime();
+    unpack_plane_v(lay, bo.data(), ROWS, CB, vout.data());
+    const double unpack_v_s = omp_get_wtime() - t0;
+
+    // Batch output must equal the row-wise path bit for bit, including the
+    // 15/16 block boundary.
+    int row_bad = 0;
+    const int probes[6] = {0, 1, 15, 16, ROWS / 2, ROWS - 1};
+    for (int pi = 0; pi < 6; ++pi) {
+        const int t = probes[pi];
+        for (int h = 0; h < 4; ++h) {
+            float rec[256], rms_f = 0.0f;
+            unpack_row4(bo.data() + lay.k_code_at(t) + h * 128,
+                        load_rms16(bo.data() + lay.k_rms_at(t, h)), CB, rec,
+                        &rms_f);
+            row_bad += std::memcmp(rec, kout.data() + (size_t)t * 1024 + h * 256,
+                                   1024) != 0;
+            unpack_row4(bo.data() + lay.v_code_at(t) + h * 128,
+                        load_rms16(bo.data() + lay.v_rms_at(t, h)), CB, rec);
+            row_bad += std::memcmp(rec, vout.data() + (size_t)t * 1024 + h * 256,
+                                   1024) != 0;
+        }
+    }
+    check(row_bad == 0, "%d sampled rows differ between batch and row unpack",
+          row_bad);
+
+    // Reconstructing the bf16 input is the only quality claim here; the code
+    // comparison at the top already pins the format.
+    double sn = 0, se = 0, dot = 0, nn = 0;
+    for (size_t i = 0; i < row_elems; ++i) {
+        sn += (double)krows[i] * krows[i];
+        se += (double)(krows[i] - kout[i]) * (double)(krows[i] - kout[i]);
+        dot += (double)krows[i] * kout[i];
+        nn += (double)kout[i] * kout[i];
+    }
+    const double cos = dot / std::sqrt(sn * nn);
+    check(cos > 0.99, "full-plane K cos %.6f", cos);
+
+    const double rows_total = 2.0 * 4.0 * ROWS;
+    std::printf("  threads=%d rows=%d plane=%.2f MiB (1040 B/key)\n",
+                omp_get_max_threads(), ROWS, lay.bytes() / 1048576.0);
+    std::printf("  pack   K %7.1f ms  V %7.1f ms  (%.2f M row-packs, %.0f MB/s)\n",
+                pack_k_s * 1e3, pack_v_s * 1e3, rows_total / 1e6,
+                (2.0 * 512 * ROWS) / (pack_k_s + pack_v_s) / 1e6);
+    std::printf("  unpack K %7.1f ms  V %7.1f ms  (same rows, %.0f MB/s)\n",
+                unpack_k_s * 1e3, unpack_v_s * 1e3,
+                (2.0 * 512 * ROWS) / (unpack_k_s + unpack_v_s) / 1e6);
+    std::printf("  K cos vs bf16 staging %.6f; batch == row-wise unpack "
+                "(%d probes)\n", cos, 12);
+
+    // One-thread pass for scaling, and a repeated two-plane pass for the
+    // steady-state number (first touch of the output buffers is counted above).
+    const int saved = omp_get_max_threads();
+    omp_set_num_threads(1);
+    t0 = omp_get_wtime();
+    pack_plane(lay, krows.data(), ROWS, PLANE4_SEED, CB, bo.data());
+    pack_plane_v(lay, vrows.data(), ROWS, PLANE4_SEED, CB, bo.data());
+    const double pack_1t = omp_get_wtime() - t0;
+    t0 = omp_get_wtime();
+    unpack_plane(lay, bo.data(), ROWS, CB, kout.data());
+    unpack_plane_v(lay, bo.data(), ROWS, CB, vout.data());
+    const double unpack_1t = omp_get_wtime() - t0;
+    omp_set_num_threads(saved);
+
+    double best_pack = 1e9, best_unpack = 1e9;
+    for (int rep = 0; rep < 3; ++rep) {
+        t0 = omp_get_wtime();
+        pack_plane(lay, krows.data(), ROWS, PLANE4_SEED, CB, bo.data());
+        pack_plane_v(lay, vrows.data(), ROWS, PLANE4_SEED, CB, bo.data());
+        best_pack = std::min(best_pack, omp_get_wtime() - t0);
+        t0 = omp_get_wtime();
+        unpack_plane(lay, bo.data(), ROWS, CB, kout.data());
+        unpack_plane_v(lay, bo.data(), ROWS, CB, vout.data());
+        best_unpack = std::min(best_unpack, omp_get_wtime() - t0);
+    }
+    std::printf("  best of 3 (K+V): pack %.1f ms, unpack %.1f ms; "
+                "1 thread: pack %.1f ms, unpack %.1f ms\n",
+                best_pack * 1e3, best_unpack * 1e3, pack_1t * 1e3,
+                unpack_1t * 1e3);
+    check(best_pack < 5.0 && best_unpack < 5.0,
+          "pack %.2f s / unpack %.2f s, expected about 1 s", best_pack,
+          best_unpack);
+}
+
+} // namespace
+
+int main() {
+    std::printf("TQ4 4-bit plane (M2) host test\n");
+    std::printf("plane4_layout::build(8432).bytes() = %zu\n",
+                qwen38::tq4::plane4_layout::build(8432).bytes());
+    test_layout();
+    test_golden_pattern();
+    test_golden_spike();
+    test_roundtrip();
+    test_boundaries();
+    test_plane_throughput();
+
+    if (g_failures == 0) {
+        std::printf("\nM2 GATE: PASS (all checks)\n");
+        return 0;
+    }
+    std::printf("\nM2 GATE: FAIL (%d checks)\n", g_failures);
+    return 1;
+}
