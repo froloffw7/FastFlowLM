@@ -307,7 +307,9 @@ private:
 
         npu_app_manager* mgr = npu->register_xclbin(path);
         q38npu::prefill_attn_rtp_addresses rtp{};
-        if (qwen38::tq4::enabled())
+        // FLM_TQ4_PREFILL_BF16: the base xclbin, so the base RTP -- the TQ4
+        // bank shift would move every buffer the base core reads.
+        if (qwen38::tq4::enabled() && !qwen38::tq4::prefill_bf16())
             // The TQ4 prefill xclbin adds two 64-byte LUT buffers, which the
             // allocator places at the start of banks 0 and 3; every buffer in
             // those banks shifts by 64 bytes.  Keep in step with

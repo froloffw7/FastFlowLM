@@ -857,15 +857,32 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
 
     time_utils::time_point start = time_utils::now();
     const bool tq4 = qwen38::tq4::enabled();
+    // FLM_TQ4_PREFILL_BF16: the prefill attention core is the BASE bf16 build
+    // and the TQ4 cache is produced once, after the last chunk, by the first
+    // verify dispatch (_verify_window -> to_packed_attn_caches). The TQ4
+    // prefill core dequantises every KV tile inside every CT (O(L^2) work per
+    // layer) and cost 40 s of a 136 s 8.4k prompt; the base core does the same
+    // attention in 4.7 s, and packing 8.4k rows in one parallel sweep costs
+    // about a second. It also makes prefill hidden states -- the DFlash2 taps
+    // -- bit-identical to the base model.
+    const bool tq4_bf16_prefill = tq4 && qwen38::tq4::prefill_bf16();
     if (tq4) {
-        // The prefill core reads packed slots. Repack anything a verify pass
-        // left in bf16 first (a rollback or a chunked insert can get here
-        // after decode), then let the 16 attention layers append packed rows.
-        stack.to_packed_attn_caches();
-        stack.set_tq4_write(true);
+        if (tq4_bf16_prefill) {
+            // A previous decode left the cache packed; the base core needs
+            // bf16 rows, and appends in this phase stay bf16.
+            stack.to_bf16_attn_caches();
+            stack.set_tq4_write(false);
+        } else {
+            // The prefill core reads packed slots. Repack anything a verify
+            // pass left in bf16 first (a rollback or a chunked insert can get
+            // here after decode), then let the 16 attention layers append
+            // packed rows.
+            stack.to_packed_attn_caches();
+            stack.set_tq4_write(true);
+        }
     }
     prefill_mod->run(L_in);
-    if (tq4) stack.set_tq4_write(false);
+    if (tq4 && !tq4_bf16_prefill) stack.set_tq4_write(false);
     DEBUG_BLOCK(1,
         time_utils::time_with_unit d =
             time_utils::re_unit(time_utils::duration_us(start, time_utils::now()));
@@ -982,6 +999,12 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
     // long-context lookup path sets so last_speculation_logits() reads the
     // right buffer.
     spec_logits_prefill = false;
+
+    // The TQ4 verify core reads packed slots; under FLM_TQ4_PREFILL_BF16 the
+    // prefill left the cache in bf16, so this is where the single lazy pack
+    // happens (to_packed() is O(1) on every later cycle).
+    if (qwen38::tq4::enabled() && qwen38::tq4::verify_tq4())
+        stack.to_packed_attn_caches();
 
     // Before the batch: once the 48 delta-net layers have folded these tokens
     // there is no way back, because the fold is destructive.
@@ -1342,8 +1365,9 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate(int last_token, int max_draft) 
     if (qwen38::tq4::enabled() && !qwen38::tq4::verify_tq4())
         throw std::runtime_error(
             "FLM_TQ4=1 without FLM_TQ4_VERIFY=1: the MTP draft and decode "
-            "cores read bf16 K/V. Run with FLM_DISABLE_SPECULATION=1 or "
-            "FLM_TQ4_VERIFY=1.");
+            "cores read bf16 K/V, but the installed attention_layer.xclbin is "
+            "the TQ4 one. Run with FLM_DISABLE_SPECULATION=1, or install the "
+            "bf16 verify build, or set FLM_TQ4_VERIFY=1.");
     std::vector<int> committed = speculate_inner(last_token, max_draft);
     if (committed.empty()) spec_declines++;
     return committed;
@@ -1735,9 +1759,15 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
     const int ctx_before = current_context_length;
     const std::vector<int32_t> input_idx = get_input_idx(ids, nullptr);
     // A bf16 verify core needs the cache repacked; the TQ4 verify core reads
-    // the slots directly, so the cache stays packed.
-    if (qwen38::tq4::enabled() && !qwen38::tq4::verify_tq4())
-        stack.to_bf16_attn_caches();
+    // the slots directly, so the cache stays packed. Under
+    // FLM_TQ4_PREFILL_BF16 this is also the single, lazy pack of a cache the
+    // prefill left in bf16: to_packed() is O(1) once `packed_` is set.
+    if (qwen38::tq4::enabled()) {
+        if (qwen38::tq4::verify_tq4())
+            stack.to_packed_attn_caches();
+        else
+            stack.to_bf16_attn_caches();
+    }
     verify_mod->run(ids, input_idx.data());
     last_hidden     = verify_mod->hidden();
     last_window_len = n;
@@ -2078,6 +2108,11 @@ std::string qwen3_8mtp_npu::Impl::spec_timing_block() const {
 void qwen3_8mtp_npu::Impl::report_spec_stats() const {
     const std::string line = spec_stats_line();
     if (!line.empty()) header_print("FLM", line);
+    const char* prof = std::getenv("FLM_SPEC_PROFILE");
+    if (prof && prof[0] && prof[0] != '0') {
+        const std::string block = spec_timing_block();
+        if (!block.empty()) header_print("FLM", block);
+    }
 }
 
 // ===============================================
@@ -2198,7 +2233,16 @@ uint64_t qwen3_8mtp_npu::speculation_cycles() const {
 }
 
 std::string qwen3_8mtp_npu::speculation_stats() const {
-    return this->_impl->spec_stats_line();
+    std::string line = this->_impl->spec_stats_line();
+    const char* prof = std::getenv("FLM_SPEC_PROFILE");
+    if (prof && prof[0] && prof[0] != '0' && !line.empty()) {
+        const std::string block = this->_impl->spec_timing_block();
+        if (!block.empty()) {
+            if (!line.empty() && line.back() == '.') line.pop_back();
+            line += "\n" + block;
+        }
+    }
+    return line;
 }
 
 void qwen3_8mtp_npu::report_speculation_stats() const {

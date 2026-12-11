@@ -618,3 +618,71 @@ The verify IRON gates the LUT buffers on `TQ4_KV=1`, which the Makefile
 derives from `KERNEL_ARGS`; the base build keeps the old kernel signature
 and its qk RTP at 57344 (rebuilt: 413354 B, RTP 57344/36864).  The TQ4
 verify build is 449242 B, RTP 57408/36864.
+
+## Session 8 (2026-12-11): speed -- where TQ4 loses, and the bf16-prefill hybrid
+
+### What the format actually is
+
+A TQ4 slot is 16 bits per dimension (`[12-bit rms][4-bit code]` for K,
+`[11-bit rms][5-bit code]` for V), chosen because the memtile S2MM only
+delivers the base bf16 plane shape (128 keys x 256 bf16).  **The TQ4 cache
+is therefore the same size as bf16 -- it saves no memory**; its only cost
+is the per-tile dequant.  Real 4-bit packing needs the DMA plane geometry
+changed, not just the codebook.
+
+### Profile (exact croft request, 8426 prompt, `FLM_SPEC_PROFILE=1`)
+
+| stage | bf16 | TQ4 |
+|---|---|---|
+| prefill `attn:gate` | 4.68 s (dev 3.66) | 44.05 s (dev 40.74) |
+| prefill `attn:append_rows` | 3.69 s | 11.63 s (host 8.90) |
+| prefill total | 88.1 s / 95.6 tps | 136.5 s / 61.7 tps |
+| verify | 124.7 ms/row | 235.7 ms/row |
+
+The gate delta is the dequant running inside every CT on every KV tile --
+O(L^2) work per layer.  `Draft` is 0.0 ms in the profile because the NPU
+queue serialises it behind verify; the cycle total is what matters.
+
+### MTP head vs long-context lookup
+
+With `-c 32768` the engine prints `context 36864 exceeds the MTP head's
+16384-row layout cap -- MTP head off, long-context lookup drafter enabled`.
+Every earlier "MTP" number at 32k was the **lookup** drafter (acceptance
+6.5), not the learned head.  To exercise the real MTP head use `-c 12288`
+(capacity 16384); the exact 8426+1542 prompt fits.  The 0.14 reference log
+ran at capacity 16000, i.e. also the real head.
+
+### Hybrid: bf16 prefill attention, TQ4 verify
+
+`FLM_TQ4_PREFILL_BF16=1` runs the **base** attention_prefill.xclbin while
+append_rows writes bf16 rows, then packs the whole cache once, lazily,
+before the first verify (`prefill_verify` / `_verify_window` ->
+`to_packed_attn_caches`).  The pack is OpenMP over rows (~1 s at 8.4k).
+
+Two host paths had to be gated on `!prefill_bf16()` or the base core gets
+TQ4 parameters: the prefill RTP bank shift (`layer_stack`) and the q
+rotation into the codebook domain (`prefill_attn_op`).  With those gated,
+the hybrid prefill hidden states are bit-identical to bf16 (verified by a
+checksum), so the DFlash2 taps are exact too.
+
+Prefix-cache snapshots (`read_rows`/`write_rows`) now always store packed
+rows: `read_rows` packs first, `write_rows` packs the untouched prefix and
+sets `packed_`, and a bf16 append into a packed plane unpacks first.
+
+### Results, exact 8426 prompt, same drafter
+
+| run | prefill | decode | acceptance |
+|---|---|---|---|
+| 0.14 MTP (8044 prompt, capacity 16000) | 97.4 tps | 2.29 tps | 1.75 |
+| **TQ hybrid MTP, full 1542** | **100.1 tps** | **3.31 tps** | 6.05 |
+| 0.14 DFlash2, 512 | 92.5 tps | 5.34 tps | 6.41 |
+| **TQ hybrid DFlash2, full 1542** | **94.2 tps** | **3.96 tps** | 6.68 |
+
+Quality unchanged: 391 / BANANA / Paris / poem coherent; the exact answer
+is character-identical to bf16 control and to 0.14 DFlash2.  The remaining
+decode gap to bf16 is exactly the TQ verify dequant (238 vs 123 ms/row).
+
+Package `/tmp/opencode/flm_tq`: `attention_prefill.xclbin` is the base
+275995 build, `attention_layer.xclbin` is the TQ4 verify 449242 build
+(RTP 57408), wrapper exports `FLM_TQ4=1`, `FLM_TQ4_VERIFY=1`,
+`FLM_TQ4_PREFILL_BF16=1`, `FLM_DISABLE_SPECULATION=0`.

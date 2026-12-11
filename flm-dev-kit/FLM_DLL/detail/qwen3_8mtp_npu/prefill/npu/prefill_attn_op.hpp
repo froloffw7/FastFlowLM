@@ -141,7 +141,9 @@ public:
             // layers x L x 6144 per window, and it was the fpclassify
             // constructor one element at a time.
             const size_t n = (size_t)L * DQ_;
-            if (qwen38::tq4::enabled()) {
+            // FLM_TQ4_PREFILL_BF16 runs the base core, which wants a plain q
+            // row: the rotation belongs to the TQ4 core's codebook domain.
+            if (qwen38::tq4::enabled() && !qwen38::tq4::prefill_bf16()) {
                 // The TQ4 core expects q in the stored (rotated) domain; the
                 // centroids live in that domain, so q is rotated head by head.
                 const int heads = (int)(DQ_ / 256);

@@ -37,6 +37,18 @@ inline bool enabled() {
     return on;
 }
 
+/// FLM_TQ4_PREFILL_BF16=1: run the prefill attention on the base bf16 core
+/// while still writing the TQ4 cache. The cache is packed once, lazily, before
+/// the first verify dispatch -- so prefill pays no per-tile dequant and its
+/// hidden states (the DFlash2 taps) are bit-identical to the base model.
+inline bool prefill_bf16() {
+    static const bool on = [] {
+        const char* e = std::getenv("FLM_TQ4_PREFILL_BF16");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on;
+}
+
 /// FLM_TQ4_VERIFY=1: the attention_layer.xclbin is also the TQ4 build (K
 /// 4-bit, V 5-bit), so the verify/decode path reads slots and the cache stays
 /// packed.  Without it the packed cache is repacked to bf16 before verify.

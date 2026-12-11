@@ -40,15 +40,15 @@ namespace q38npu {
 /// packing helper (verify/npu/tq4_plane.hpp). One seed for every head/layer:
 /// the kernel's inverse transform uses the same constant.
 inline constexpr float    tq4_cb[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f,
+    -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f, -0.388671875f, -0.1279296875f,
+     0.1279296875f, 0.388671875f, 0.65625f, 0.94140625f, 1.2578125f, 1.6171875f, 2.0625f, 2.734375f,
 };
 /// 32-level Lloyd-Max codebook for the 5-bit V slots (same normal, N(0,1)).
 inline constexpr float    tq4_cb5[32] = {
-    -3.1832f, -2.6029f, -2.2229f, -1.9298f, -1.6865f, -1.4758f, -1.2882f, -1.1178f,
-    -0.9609f, -0.8144f, -0.6764f, -0.5450f, -0.4187f, -0.2964f, -0.1768f, -0.0587f,
-     0.0587f,  0.1768f,  0.2964f,  0.4187f,  0.5450f,  0.6764f,  0.8144f,  0.9609f,
-     1.1178f,  1.2882f,  1.4758f,  1.6865f,  1.9298f,  2.2229f,  2.6029f,  3.1832f,
+    -3.1875f, -2.609375f, -2.21875f, -1.9296875f, -1.6875f, -1.4765625f, -1.2890625f, -1.1171875f,
+    -0.9609375f, -0.8125f, -0.67578125f, -0.546875f, -0.41796875f, -0.296875f, -0.1767578125f, -0.05883789062f,
+     0.05883789062f, 0.1767578125f, 0.296875f, 0.41796875f, 0.546875f, 0.67578125f, 0.8125f, 0.9609375f,
+     1.1171875f, 1.2890625f, 1.4765625f, 1.6875f, 1.9296875f, 2.21875f, 2.609375f, 3.1875f,
 };
 inline constexpr uint32_t tq4_seed = 0x1234u;
 
@@ -306,6 +306,11 @@ public:
     void read_rows(int from, int to, void* k, void* v) override {
         const attn_layout& t = eng_->t;
         const size_t DKV = (size_t)t.DK;
+        // A prefix-cache snapshot stores raw rows with no format tag, so it is
+        // always taken packed: the hybrid bf16 prefill leaves the cache in
+        // bf16, and a snapshot that kept that would be restored into an engine
+        // whose `packed_` says otherwise. to_packed() is O(1) when packed.
+        to_packed();
         cache_.sync_from_device();
         for (int r = from; r < to; r++) {
             std::memcpy(static_cast<bf16*>(k) + (size_t)(r - from) * DKV, cache_.data() + t.k_at(r), DKV * sizeof(bf16));
@@ -317,12 +322,17 @@ public:
         if (from < 0 || to > (int)t.plane_rows())
             throw std::runtime_error("npu_attn_layer::write_rows: rows past the cache");
         const size_t DKV = (size_t)t.DK;
+        // Snapshots are packed (see read_rows). A partial restore can land on
+        // a hybrid cache that is still bf16: pack the untouched prefix first so
+        // the whole plane is one format, then the snapshot rows slot in.
+        to_packed();
         cache_.sync_from_device();
         for (int r = from; r < to; r++) {
             std::memcpy(cache_.data() + t.k_at(r), static_cast<const bf16*>(k) + (size_t)(r - from) * DKV, DKV * sizeof(bf16));
             std::memcpy(cache_.data() + t.v_at(r), static_cast<const bf16*>(v) + (size_t)(r - from) * DKV, DKV * sizeof(bf16));
         }
         cache_.sync_to_device();
+        if (qwen38::tq4::enabled()) packed_ = true;
     }
     void zero_rows(int from, int to) override {
         const attn_layout& t = eng_->t;
@@ -421,12 +431,16 @@ public:
                 }
             packed_ = true;
         } else {
+            // A bf16 append into a packed plane would leave the cache in two
+            // formats under one flag; unpack first so the whole plane is bf16.
+            if (packed_) to_bf16();
             for (int r = 0; r < n; r++) {
                 q38simd::f32_to_bf16(cache_.data() + t.k_at(seen_ + r),
                                      k + (size_t)r * DKV, DKV);
                 q38simd::f32_to_bf16(cache_.data() + t.v_at(seen_ + r),
                                      v + (size_t)r * DKV, DKV);
             }
+            packed_ = false;
         }
         cache_.sync_to_device();
         seen_ += n;
@@ -444,6 +458,12 @@ public:
         const size_t DKV = (size_t)t.DK;
         const int H = (int)(DKV / (size_t)t.DH);
         cache_.sync_from_device();
+        // Rows are independent and this runs once per prompt (the lazy pack
+        // before the first verify), so it is the one place the serial host
+        // pack cannot hide behind an NPU dispatch. OpenMP over rows: 8.4k
+        // rows go from ~9 s to ~1 s, which is what keeps the bf16-prefill
+        // hybrid at the base model's prefill rate.
+        #pragma omp parallel for schedule(static)
         for (int r = 0; r < seen_; r++)
             for (int plane = 0; plane < 2; plane++) {
                 bf16* row = cache_.data() + (plane ? t.v_at(r) : t.k_at(r));
