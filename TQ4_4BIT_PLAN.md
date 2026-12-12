@@ -287,3 +287,32 @@ producer/полная запись плоскости, RTP-lock, engine-инте
 - **A. Слоты + непрерывный rms-заголовок** (без смены геометрии): те же 16 бит/элемент (память не выигрывает), но `slot_rms16` → один вектор: 1–2 сессии, риск низкий.
 - **B. 8-битные коды, 256 B/ключ**: 2× памяти, геометрия почти как сегодня, run 256 B (в 4 раза дальше от границ). Хороший промежуточный шаг: доказав 256 B, вдвое сложнее ошибиться на 128 B.
 - **C. 4 бита только для K, V оставить 16-битным слотом** (K = 128 B + rms, V = 512 B): 2.1× памяти, половина работы по DMA и нулевой риск по качеству V — но самый уродливый код (два формата в одном кэше), не рекомендуется.
+
+### 6.3 M3 proper: status 2026-12-12 (parked)
+
+Реализовано под `FLM_TQ4_PLANE4=1` (коммит `8066f660`), default V4 не
+тронут:
+
+- host layout `[t/16][col][codes 4096 B | rms 128 B]`, **1056 B/ключ =
+  4.125 бит** (rms-слот 4 B из-за word-aligned DMA), pack/unpack,
+  append/replay дескрипторы, packed IRON qk/kv tiles, expand, rope
+  producer, plane4 xclbin (467946 B, RTP qk 43008 / kv 20768).
+- **byte-exact**: prefill pack, rope-строки, append (ragged, ctx%16 =
+  0/8/9/14/15), pass-2 evolution, replay реальной плоскости (chunk
+  0/1/2, обе головы), expand, rms.
+- **one-CT real-q probe PASS**: s cos 0.9998408, y cos 0.9999151 —
+  q-арифметика/layout/rotation и qk/kv верны; CPU формат A layer-63
+  Y cos 0.9989.
+- plane4 verify **132 ms/row** (V4 194); default V4: 391, exact-512
+  byte-identical, RTP 57408.
+
+Открыто: реальный граф даёт плоский attention (layer-3 h2 rms 0.2409
+vs V4 0.3398), а q/k/v-tap'ы в IT3 висят (`ert state 8`); синтетические
+`qkv_stage+RoPE+column` графы (one/two-column) тоже виснут на
+q-through-rope handshake. Не изолированы rope q production/timing и
+K/V memtile pairing.
+
+Следующая сессия: production layer xclbin с родной host-последовательно-
+стью + инжект реального q на стадии проекции (наименее синтетический
+путь), либо минимальный qkv_stage→RoPE handshake; затем memtile
+pairing; C16 (5 бит) — только если качества всё ещё мало.
