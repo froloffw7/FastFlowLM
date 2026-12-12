@@ -34,6 +34,7 @@ from glu import glu_tile
 from gate import gate_tile
 from RoPE import RoPE
 from attn import attn_column
+from RoPE import PLANE4_DUMP, P4_DUMP_PKT
 from utils import dma_port, connect_port, comment_print
 
 def flow_arch(model_type: str = "QWEN3_8_27B"):
@@ -382,6 +383,12 @@ def flow_arch(model_type: str = "QWEN3_8_27B"):
             for cu_id, (column, cu_in_column) in enumerate(
                     [(c, i) for c in range(len(attn_columns)) for i in range(model_config.cus_per_column)]):
                 connect_port(rope_core.Q_out, attn_columns[column].Q_in[cu_in_column], pkt_id = cu_id)
+
+            # Debug tap on the build define -DPLANE4_DUMP: the rope emits one
+            # more packet per pass (the pass-buffer codes+rms) to IT3's free
+            # S2MM channel. Nothing exists without the define.
+            if PLANE4_DUMP:
+                connect_port(rope_core.KV_out, IT[3].S2MM[0], pkt_id = P4_DUMP_PKT)
 
             # ---- the attention columns -------------------------------------
             # route() makes each column's internals: its shim's two MM2S into

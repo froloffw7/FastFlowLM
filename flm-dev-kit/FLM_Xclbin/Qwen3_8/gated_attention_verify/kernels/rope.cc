@@ -5,7 +5,7 @@
 #include "aie_kernel_utils.h"
 #include "typedef.hpp"
 #include "flm_rsqrt.h"
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
 #include "tq4_aie.h"
 #endif
 
@@ -149,6 +149,21 @@ void pseduo_rope_kv(
     bf16 *k_norm_weight = rope_w + L_TOKENS * ROPE_DIM + DH;
     #endif
     const int DH_2 = ROPE_DIM / 2;
+#if defined(PLANE4_KV)
+    // The pass buffer: [0, 2048) bf16 rotated rows, then the codes of both
+    // columns (2048 + col*2048, token t at +t*256, head h%2 at +128), then the
+    // 64-B rms block (6144 + col*32 + (h%2)*16 + t*2). See tq4_plane4.hpp.
+    constexpr int P4_BF16_BYTES = NUM_KV_HEADS * DH * 2;        // 2048
+    // Plane4 pass buffer, one col block per column so the shim can read
+    // codes+rms with a SINGLE transfer (the plane's chunk order):
+    //   [0, 2048)                 bf16 rotated rows (packing source)
+    //   [2048 + c*2112, +2048)    col c codes (8 keys x 2 heads x 128 B)
+    //   [2048 + c*2112 + 2048, +64) col c rms, 4-B slots [head][8 keys]
+    constexpr int P4_CODES_OFF = P4_BF16_BYTES;                 // 2048
+    constexpr int P4_COL_BYTES = L_TOKENS * DH + 2 * L_TOKENS * 4;   // 2112
+    constexpr int P4_COL_CODE_BYTES = L_TOKENS * DH;           // 2048
+    constexpr int P4_RMS_HEAD_BYTES = L_TOKENS * 4;            // 32
+#endif
 
     bf16* cos_val = it_rope;
     bf16* sin_val = it_rope + ROPE_DIM / 2;
@@ -161,7 +176,7 @@ void pseduo_rope_kv(
         it_k += DH;
         it_qkv += DH;
     }
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) && !defined(PLANE4_KV)
     // The cache stores packed slots; this is where the decode path writes its
     // new rows.  Same layout the prefill host packer produces.
     for (int h = 0; h < NUM_KV_HEADS; h++) tq4aie::pack_row_f32(k + h * DH);
@@ -174,8 +189,28 @@ void pseduo_rope_kv(
         it_v += 32;
         it_qkv += 32;
     }
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) && !defined(PLANE4_KV)
     for (int h = 0; h < NUM_KV_HEADS; h++) tq4aie::pack_row_f32_v(v + h * DH);
+#endif
+#if defined(PLANE4_KV)
+    // The 4-bit plane: codes into the column's 2 KiB block, rms into its 64-B
+    // block.  Both planes use the same layout; the shim reads one column's
+    // 2048-B code run and its 32-B rms run per pass.
+    uint8_t* kb = reinterpret_cast<uint8_t*>(k);
+    uint8_t* vb = reinterpret_cast<uint8_t*>(v);
+    for (int h = 0; h < NUM_KV_HEADS; h++) {
+        const int col = h / 2;
+        const int hi = h % 2;
+        const int base = P4_CODES_OFF + col * P4_COL_BYTES;
+        tq4aie::pack_row_plane4(
+            k + h * DH, kb + base + t * 256 + hi * 128,
+            reinterpret_cast<uint16_t*>(kb + base + P4_COL_CODE_BYTES +
+                                        hi * P4_RMS_HEAD_BYTES + t * 4));
+        tq4aie::pack_row_plane4(
+            v + h * DH, vb + base + t * 256 + hi * 128,
+            reinterpret_cast<uint16_t*>(vb + base + P4_COL_CODE_BYTES +
+                                        hi * P4_RMS_HEAD_BYTES + t * 4));
+    }
 #endif
 }
 
@@ -279,6 +314,9 @@ void rope(
     bf16* restrict q_in,
     bf16* restrict kv_in,
     bf16* restrict rope_w
+#if defined(PLANE4_DUMP)
+    , int8_t* restrict dump
+#endif
 )
 {
     constexpr int qkv_prod_lock = 0;
@@ -293,15 +331,26 @@ void rope(
     constexpr int rope_cons_lock = 9;
 
     _lock_acquire(rope_cons_lock);
+#if defined(PLANE4_KV)
+    // The pass writes one 4160-B block per plane, so the buffer is held for
+    // the whole token loop and released as four DMA credits per plane: codes
+    // for each column and rms for each column (iron/RoPE.py).
+    _lock_acquire(k_prod_lock, 1);
+    _lock_acquire(v_prod_lock, 1);
+#endif
 
     for (int t = 0; t < L_TOKENS; t++) {
         _lock_acquire(qkv_cons_lock);
+#if !defined(PLANE4_KV)
         _lock_acquire(k_prod_lock, 1);
         _lock_acquire(v_prod_lock, 1);
+#endif
         pseduo_rope_kv(k, v, kv_in, rope_w, t);
         _lock_release(qkv_prod_lock);
+#if !defined(PLANE4_KV)
         _lock_release(v_cons_lock, 1);
         _lock_release(k_cons_lock, 1);
+#endif
 
         _lock_acquire(qkv_cons_lock);
         _lock_acquire(q_prod_lock);
@@ -310,6 +359,20 @@ void rope(
         _lock_release(qkv_prod_lock);
     }
 
+#if defined(PLANE4_KV)
+#if defined(PLANE4_DUMP)
+    // Debug tap: the pass buffers' [2048,6272) -- the codes and rms the shim
+    // will write -- to DDR, once per pass. Written before the credit release
+    // that starts the shim's transfers, so the dump is ordered first.
+    {
+        const uint8_t* kb = (const uint8_t*)k;
+        for (int i = 2048; i < 6272; i++) dump[i - 2048] = (int8_t)kb[i];
+    }
+    _lock_release(11, 1);          // dump_ready
+#endif
+    _lock_release(k_cons_lock, 1);
+    _lock_release(v_cons_lock, 1);
+#endif
     _lock_release(rope_prod_lock);
 }
 

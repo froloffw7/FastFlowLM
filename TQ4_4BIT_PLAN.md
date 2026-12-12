@@ -7,6 +7,11 @@ byte-exact 128 B/ключ/head, 160/256 B и rms-поток; **GO** для 4-б�
 плоскости, fallback на 8-бит не нужен.  M3-spike (2026-12-12): packed
 codes/rms, ragged append и scoring прошли byte-exact / production-паритет;
 остались replay-repeat, `_receive_kv_cache` и engine-интеграция.
+M3-engine (2026-12-12): host layout, `to_packed`/`to_bf16` через bf16
+staging, replay/append-дескрипторы и флаг `FLM_TQ4_PLANE4=1` внедрены;
+default V4 не изменён (512 exact byte-identical, 4.05 tps).  Блокер —
+plane4-xclbin: у shim по 2 MM2S-канала на колонку, а packed replay требует
+4 потока (K/V codes + K/V rms); см. отчёт M3_PLANE4_ENGINE_REPORT.md.
 Источник: анализ кода и сгенерированного MLIR, Session 10.
 
 ## 0. Вердикт

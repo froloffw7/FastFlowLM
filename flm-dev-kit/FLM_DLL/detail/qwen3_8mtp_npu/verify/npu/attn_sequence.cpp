@@ -11,11 +11,36 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace q38npu {
 
 using namespace attn_tiles;
+
+attn_rtp_addresses attn_rtp_addresses::plane4_from_env() {
+    const char* e = std::getenv("FLM_Q38_PLANE4_RTP");
+    if (!e || !e[0])
+        throw std::runtime_error(
+            "FLM_TQ4_PLANE4=1 needs the 4-bit-plane attention_layer.xclbin and "
+            "its RTP words. That build does not exist yet in this tree (it "
+            "needs iron/attn.py's packed tiles); when it does, pass its "
+            "xclbins/rtp_addresses.txt as FLM_Q38_PLANE4_RTP=qk:kv -- guessing "
+            "a word hangs the pass instead of failing it.");
+    const char* colon = std::strchr(e, ':');
+    if (!colon)
+        throw std::runtime_error(
+            "FLM_Q38_PLANE4_RTP must be \"<qk>:<kv>\" (two decimals), got \"" +
+            std::string(e) + "\"");
+    const unsigned long qk = std::strtoul(e, nullptr, 10);
+    const unsigned long kv = std::strtoul(colon + 1, nullptr, 10);
+    if (qk == 0 || kv == 0 || qk > 0xFFFFFFFFul || kv > 0xFFFFFFFFul)
+        throw std::runtime_error("FLM_Q38_PLANE4_RTP: a word is out of range");
+    attn_rtp_addresses r;
+    r.qk = (uint32_t)qk;
+    r.kv = (uint32_t)kv;
+    return r;
+}
 
 namespace {
 
@@ -114,6 +139,23 @@ void _send_rope_weights(npu_sequence* seq, const attn_layout& t) {
     );
 }
 
+/// Debug tap (FLM_PLANE4_DUMP): the rope's pass-buffer copy, once per pass.
+///
+/// The rope tile emits one extra packet per pass on its k/v MM2S channel
+/// (packet id 8, routed to IT3's free S2MM channel by iron/layer_aie.py); the
+/// host writes it into the x BO past `x_words`. The confirmation wait is at
+/// the end of the sequence.
+void _receive_rope_dump(npu_sequence* seq, const attn_layout& t) {
+    const uint32_t bytes = (uint32_t)(attn_layout::ROPE_DUMP_WORDS * sizeof(uint16_t));
+    seq->npu_dma_memcpy_nd(
+        1, x_arg_id, S2MM, attn_tile, bd_0, it_channel_0,
+        {0, 0, 0, (uint32_t)(t.x_words * sizeof(uint16_t))},
+        {1, 1, bytes / 64, 64},
+        {0, 0, 64, 1},
+        -1, 0, true
+    );
+}
+
 /// k and v into the two-plane DDR cache, in one descriptor per column.
 ///
 /// The RoPE tile emits k then v for each token, alternating, but stamps each
@@ -159,6 +201,128 @@ void _receive_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offs
     assert(t.v_at(context_offset + t.L_TOKENS - 1) + (size_t)t.DV <= t.kv_cache_size &&
            "the append walks past the end of the cache");
     assert(t.L_TOKENS <= 1023 && width <= 1023 * 2);   // 10-bit dim, doubled for bf16
+
+    // **Plane4 (Fix A): each column's 16-key chunk is one contiguous block.**
+    //
+    // The plane interleaves a column's codes and its rms inside the 16-key
+    // group (see tq4_plane4.hpp), so a chunk is 4096 B of codes followed by
+    // 64 B of rms and the replay reads it with ONE descriptor.  The append is
+    // the same shape cut to L_TOKENS rows.
+    //
+    // **The pass can straddle a 16-key group.**  Prefill leaves the cursor
+    // wherever the prompt ended, so `context_offset % 16` is arbitrary; the 8
+    // rows then split into `n1 = 16 - within` rows in the current group and
+    // `n2 = 8 - n1` in the next.  Two code descriptors and four rms runs (two
+    // heads x two parts) per plane cover it, in *stream order*: the RoPE tile
+    // emits the column's 2048 code bytes then its 32 rms bytes
+    // ([head0 8 keys][head1 8 keys]), so the BDs consume code p1, code p2,
+    // then head0 p1, head0 p2, head1 p1, head1 p2 -- each a contiguous run.
+    //
+    // BD ids: the append and the replay share a shim, but the append is
+    // *waited on* before the replay is posted, so ids may be reconfigured.  The
+    // split form needs 12 distinct ids among its own (still pending) BDs, the
+    // non-split form 6.
+    if (t.plane4) {
+        const int within = context_offset % (int)qwen38::tq4::PLANE4_CHUNK_KEYS;
+        const int n1 = std::min(t.L_TOKENS,
+                                 (int)qwen38::tq4::PLANE4_CHUNK_KEYS - within);
+        const int n2 = t.L_TOKENS - n1;
+        assert(n1 > 0 && n2 >= 0 && n2 < (int)qwen38::tq4::PLANE4_CHUNK_KEYS);
+        assert((size_t)context_offset + (size_t)t.L_TOKENS <= t.p4.max_l);
+
+        const uint32_t code_run =
+            (uint32_t)(qwen38::tq4::PLANE4_HEADS_PER_COL *
+                       qwen38::tq4::PLANE4_CODE_BYTES);           // 256
+        const uint32_t head_stride = (uint32_t)qwen38::tq4::PLANE4_RMS_HEAD_BYTES;
+        const int next_off = context_offset + n1;
+
+        // Emit one plane's append: codes p1/p2 and rms head0/head1 per part.
+        auto append_plane = [&](bool k_plane, int c, npu_bd_id bd_code1,
+                                npu_bd_id bd_code2, npu_bd_id bd_rms_h0p1,
+                                npu_bd_id bd_rms_h0p2, npu_bd_id bd_rms_h1p1,
+                                npu_bd_id bd_rms_h1p2, npu_it_channel channel) {
+            const size_t chunk = k_plane ? t.p4.k_chunk_at(context_offset, c)
+                                         : t.p4.v_chunk_at(context_offset, c);
+            const size_t rms = k_plane ? t.p4.k_rms_chunk_at(context_offset, c)
+                                       : t.p4.v_rms_chunk_at(context_offset, c);
+            seq->npu_dma_memcpy_nd(
+                1, kv_cache_arg_id, S2MM, attn_col_tiles[c], bd_code1, channel,
+                {0, 0, 0, (uint32_t)chunk + (uint32_t)within * code_run},
+                {1, 1, (uint32_t)n1, code_run},
+                {0, 0, code_run, 1},
+                -1, 0, false
+            );
+            if (n2) {
+                const size_t chunk2 = k_plane ? t.p4.k_chunk_at(next_off, c)
+                                              : t.p4.v_chunk_at(next_off, c);
+                seq->npu_dma_memcpy_nd(
+                    1, kv_cache_arg_id, S2MM, attn_col_tiles[c], bd_code2,
+                    channel,
+                    {0, 0, 0, (uint32_t)chunk2},
+                    {1, 1, (uint32_t)n2, code_run},
+                    {0, 0, code_run, 1},
+                    -1, 0, false
+                );
+            }
+            // 4-byte rms slots: the offset is within*4 (word-aligned for any
+            // within, which the byte-element DMA requires) and a run is n*4 B.
+            const uint32_t h0 = (uint32_t)rms +
+                                (uint32_t)within * (uint32_t)qwen38::tq4::PLANE4_RMS_KEY_STRIDE;
+            seq->npu_dma_memcpy_nd(
+                1, kv_cache_arg_id, S2MM, attn_col_tiles[c], bd_rms_h0p1,
+                channel,
+                {0, 0, 0, h0},
+                {1, 1, 1, (uint32_t)(n1 * (int)qwen38::tq4::PLANE4_RMS_KEY_STRIDE)},
+                {0, 0, 0, 1},
+                -1, 0, false
+            );
+            const uint32_t h1 = h0 + head_stride;
+            // **In stream order.** The RoPE tile emits [head0 8 keys][head1 8
+            // keys], so head0's two parts are consumed back to back before
+            // head1's. Non-split: h0 then h1 (h1 carries the issue token);
+            // split: h0p1, h0p2, h1p1, h1p2 (h1p2 carries it).
+            const size_t rms2 = n2 ? (k_plane ? t.p4.k_rms_chunk_at(next_off, c)
+                                              : t.p4.v_rms_chunk_at(next_off, c))
+                                   : 0;
+            if (n2) {
+                seq->npu_dma_memcpy_nd(
+                    1, kv_cache_arg_id, S2MM, attn_col_tiles[c], bd_rms_h0p2,
+                    channel,
+                    {0, 0, 0, (uint32_t)rms2},
+                    {1, 1, 1, (uint32_t)(n2 * (int)qwen38::tq4::PLANE4_RMS_KEY_STRIDE)},
+                    {0, 0, 0, 1},
+                    -1, 0, false
+                );
+            }
+            seq->npu_dma_memcpy_nd(
+                1, kv_cache_arg_id, S2MM, attn_col_tiles[c], bd_rms_h1p1,
+                channel,
+                {0, 0, 0, h1},
+                {1, 1, 1, (uint32_t)(n1 * (int)qwen38::tq4::PLANE4_RMS_KEY_STRIDE)},
+                {0, 0, 0, 1},
+                -1, 0, n2 == 0
+            );
+            if (n2) {
+                seq->npu_dma_memcpy_nd(
+                    1, kv_cache_arg_id, S2MM, attn_col_tiles[c], bd_rms_h1p2,
+                    channel,
+                    {0, 0, 0, (uint32_t)rms2 + head_stride},
+                    {1, 1, 1, (uint32_t)(n2 * (int)qwen38::tq4::PLANE4_RMS_KEY_STRIDE)},
+                    {0, 0, 0, 1},
+                    -1, 0, true
+                );
+            }
+        };
+
+        for (int c = 0; c < 2; c++) {
+            append_plane(true, c, bd_3, bd_10, bd_5, bd_12, bd_6, bd_14,
+                         it_channel_0);
+            append_plane(false, c, bd_4, bd_11, bd_7, bd_15, bd_9, bd_2,
+                         it_channel_1);
+        }
+        return;
+    }
+
     // The only strides left are one row of one plane. Both are constants of the
     // model, not of MAX_L, so there is nothing here to overflow however deep
     // the cache gets -- which is the entire point of the two channels.
@@ -309,6 +473,94 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
         ((uint32_t)(context_offset + t.L_TOKENS) + L_CHUNK - 1) / L_CHUNK;
     assert(chunks == kernel_chunks && "sent != consumed; see kernels/attn_qk.cc");
     (void)kernel_chunks;
+
+    // **Plane4 (Fix A): one descriptor per chunk per plane.**
+    //
+    // A column's chunk is contiguous by construction -- 4096 B of codes then
+    // 64 B of rms inside the 16-key group -- so the replay is a single stream
+    // of 4160-B chunks with an 8320-B group stride. The inner run is written
+    // as 65 x 64 B so no dimension is anywhere near its 10-bit count limit.
+    // The memtile splits each 4160-B chunk into its code and rms buffers with
+    // two BDs on the same channel; nothing has to be paired across streams.
+    if (t.plane4) {
+        uint32_t bd_cap = (uint32_t)(attn_cache::CHUNKS_LIMIT - 1);
+        // Diagnostic only: force the split at a smaller context so a short
+        // prompt can exercise it without a 17k prefill. Never set in production.
+        if (const char* e = std::getenv("FLM_Q38_REPLAY_BD_CHUNKS")) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v > 0 && v < (long)bd_cap) bd_cap = (uint32_t)v;
+        }
+        const uint32_t group_stride = (uint32_t)qwen38::tq4::PLANE4_GROUP_BYTES;
+        const uint32_t inner = 64;   // 4224 = 66 x 64; rms slots are 4-B words
+        const uint32_t inner_n =
+            (uint32_t)(qwen38::tq4::PLANE4_CHUNK_BYTES / inner);
+        static_assert(qwen38::tq4::PLANE4_CHUNK_BYTES % 64 == 0,
+                      "a plane4 chunk must be a whole number of 64-B runs");
+
+        if (chunks > bd_cap) {
+            // The 10-bit chunk count: split token-major into ranges, exactly
+            // as the bf16 path does. One BD pair per column here, not two:
+            // codes and rms travel together.
+            static const npu_bd_id k_bd[4] = {bd_0, bd_8, bd_10, bd_12};
+            static const npu_bd_id v_bd[4] = {bd_1, bd_9, bd_11, bd_13};
+            for (uint32_t tok = 0; tok < (uint32_t)t.L_TOKENS; tok++) {
+                for (uint32_t c0 = 0; c0 < chunks; c0 += 4 * bd_cap) {
+                    const uint32_t group_end =
+                        (chunks - c0 < 4 * bd_cap) ? chunks : c0 + 4 * bd_cap;
+                    uint32_t r = 0;
+                    for (uint32_t at = c0; at < group_end && r < 4;
+                         at += bd_cap, r++) {
+                        const uint32_t n =
+                            (chunks - at < bd_cap) ? chunks - at : bd_cap;
+                        const bool last = (at + bd_cap >= group_end);
+                        for (int c = 0; c < 2; c++) {
+                            seq->npu_dma_memcpy_nd(
+                                1, kv_cache_arg_id, MM2S, attn_col_tiles[c],
+                                k_bd[r], it_channel_0,
+                                {0, 0, 0, (uint32_t)t.p4.k_chunk_at(0, c) +
+                                              at * group_stride},
+                                {1, n, inner_n, inner},
+                                {0, group_stride, inner, 1},
+                                -1, 0, last, no_cache
+                            );
+                            seq->npu_dma_memcpy_nd(
+                                1, kv_cache_arg_id, MM2S, attn_col_tiles[c],
+                                v_bd[r], it_channel_1,
+                                {0, 0, 0, (uint32_t)t.p4.v_chunk_at(0, c) +
+                                              at * group_stride},
+                                {1, n, inner_n, inner},
+                                {0, group_stride, inner, 1},
+                                -1, 0, last, no_cache
+                            );
+                        }
+                    }
+                    for (int c = 0; c < 2; c++) {
+                        seq->npu_dma_wait(attn_col_tiles[c], MM2S, it_channel_0);
+                        seq->npu_dma_wait(attn_col_tiles[c], MM2S, it_channel_1);
+                    }
+                }
+            }
+            return;
+        }
+
+        for (int c = 0; c < 2; c++) {
+            seq->npu_dma_memcpy_nd(
+                1, kv_cache_arg_id, MM2S, attn_col_tiles[c], bd_0, it_channel_0,
+                {0, 0, 0, (uint32_t)t.p4.k_chunk_at(0, c)},
+                {(uint32_t)t.L_TOKENS, chunks, inner_n, inner},
+                {0, group_stride, inner, 1},
+                -1, 0, false, no_cache
+            );
+            seq->npu_dma_memcpy_nd(
+                1, kv_cache_arg_id, MM2S, attn_col_tiles[c], bd_1, it_channel_1,
+                {0, 0, 0, (uint32_t)t.p4.v_chunk_at(0, c)},
+                {(uint32_t)t.L_TOKENS, chunks, inner_n, inner},
+                {0, group_stride, inner, 1},
+                -1, 0, false, no_cache
+            );
+        }
+        return;
+    }
 
     // **One descriptor cannot walk more than 1023 chunks** (10-bit dim1,
     // 1024 wraps to zero). Above that the pass is split at a chunk boundary,
@@ -530,6 +782,7 @@ void gen_attn_layer_seq(npu_sequence* seq, const attn_layout& t,
     _send_rms_weights(seq, t);
     _send_rope_weights(seq, t);
     _receive_kv_cache(seq, t, context_offset);
+    if (t.rope_dump) _receive_rope_dump(seq, t);
     _receive_h2(seq, t);
 
     _move_weights(seq, t.qkv_out, t.D, 0);
@@ -569,6 +822,7 @@ void gen_attn_layer_seq(npu_sequence* seq, const attn_layout& t,
     _move_weights(seq, t.D, t.intermediate_size, t.w_down_words());
 
     seq->npu_dma_wait(xyr_tile, S2MM, it_channel_1);
+    if (t.rope_dump) seq->npu_dma_wait(attn_tile, S2MM, it_channel_0);
 
     seq->cmds2seq();
 }

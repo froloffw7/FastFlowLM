@@ -3,7 +3,7 @@
 #include "lut_based_ops.h"
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
 #include "tq4_aie.h"
 #endif
 
@@ -11,7 +11,7 @@
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
               , const aie::vector<bf16, 16>& rms
 #endif
 );
@@ -29,6 +29,87 @@ constexpr int l_cons_lock = 7;
 
 extern "C"{
 
+#if defined(PLANE4_KV)
+///@brief q . k^T for one kv head, one query row per invocation (4-bit plane).
+///
+/// Same arithmetic as the slot build, but the chunk arrives as 2 KiB of codes
+/// plus a 32-B rms vector and is expanded into the bf16 scratch the mmul
+/// consumes. The DMA credits are the codes pair (2/3) and the rms pair (8/9);
+/// s/l are the production handshake with the kv tile to the north.
+void attn_qk(
+    bf16 *__restrict q_0,
+    bf16 *__restrict q_1,
+    bf16 *__restrict q_2,
+    bf16 *__restrict q_3,
+    bf16 *__restrict q_4,
+    bf16 *__restrict q_5,
+    bf16 *__restrict q_6,
+    bf16 *__restrict q_7,
+    int8_t *__restrict code_ping,
+    int8_t *__restrict code_pong,
+    int8_t *__restrict rms_ping,
+    int8_t *__restrict rms_pong,
+    bf16 *__restrict k_scratch,
+    bf16 *__restrict s_ping,
+    bf16 *__restrict s_pong,
+    int* L,
+    int16_t * lut_ab,
+    int16_t * lut_cd
+)
+{
+    tq4aie::init_lut((uint16_t*)lut_ab, (uint16_t*)lut_cd);
+    static_assert(L_TOKENS == 8, "the q buffer list is unrolled to L_TOKENS = 8");
+    bf16 *const q_bufs[8] = {q_0, q_1, q_2, q_3, q_4, q_5, q_6, q_7};
+
+    AIE_PERSIST_ZERO static bool is_ksc_ping = false;
+    alignas(aie::vector_decl_align) static  bf16 m[16] = {};
+    alignas(aie::vector_decl_align) static float c_local[8] = {};
+    const aie::vector<bf16, 16> neg_inf = aie::broadcast<bf16, 16>(-0x1.FEp127f);
+    const aie::vector<int, 16> idx = aie::vector<int, 16>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+
+    AIE_PERSIST_ZERO static int token = 0;
+
+    _lock_acquire(q_cons_lock);
+    bf16 *q = q_bufs[token];
+    aie::store_v(m, neg_inf);
+    const int l_max = L[0];
+    const int keys = l_max - (L_TOKENS - 1) + token;
+    const int n_chunks = (l_max + 15) >> 4;
+    token = (token + 1 == L_TOKENS) ? 0 : token + 1;
+    _lock_release(l_cons_lock);
+    int i = keys;
+    for (AIE_LOCK_LOOP_CTR j = 0; j < n_chunks; j++)
+    chess_loop_range(1, ) {
+        _lock_acquire(2);          // codes_ready: one 2 KiB code transfer
+        _lock_acquire(8);          // rms_ready: this chunk's 32-B vector
+        _lock_acquire(s_prod_lock);
+        is_ksc_ping = !is_ksc_ping;
+        int8_t *codes = is_ksc_ping ? code_ping : code_pong;
+        int8_t *rms_in = is_ksc_ping ? rms_ping : rms_pong;
+        bf16 *s = is_ksc_ping ? s_ping : s_pong;
+        // rms first: `expand_codes` overwrites nothing the rms vector aliases
+        // (separate buffers), but reading it before the tile keeps the load
+        // ordered against the DMA release.
+        const aie::vector<bf16, 16> rms =
+            tq4aie::rms16_plane4((const uint16_t*)rms_in);
+        tq4aie::expand_codes((const uint8_t*)codes, k_scratch);
+
+        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+        bool is_first = (j == 0);
+        const int valid = (i > 16) ? 16 : ((i > 0) ? i : 0);
+        aie::mask<16> mask = aie::le(idx, valid);
+        _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k_scratch, s, m, c_local, mask,
+                                              is_first, rms);
+        aie::vector<float, 8> c_vec = aie::load_v<8>(c_local);
+        aie::store_v(c, c_vec);
+        _lock_release(3);          // codes_free
+        _lock_release(9);          // rms_free
+        _lock_release(s_cons_lock);
+        i -= 16;
+    }
+    _lock_release(q_prod_lock);
+}
+#else
 ///@brief q . k^T for one kv head, one query row per invocation.
 ///@param q_0..q_7 the pass's q rows, one per token -- see the deadlock note in
 ///       iron/attn.py's qk_tile. Indexed by the token counter, not ping-ponged.
@@ -146,6 +227,7 @@ void attn_qk(
     }
 	_lock_release(q_prod_lock);
 }
+#endif  // PLANE4_KV
 
 }
 
@@ -179,7 +261,7 @@ inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& ou
 
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
               , const aie::vector<bf16, 16>& rms
 #endif
 ) {
@@ -242,7 +324,7 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
         out[7] = mout3.extract<16>(3);
 
         for (int h = 0; h < Q_HEADS_PER_CU; h++) {
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
             // Scores come out of a codebook-only K tile; fold the key rms in
             // before the softmax. One bf16 multiply per score, and the same
             // rounding the old per-dimension dequant already had.

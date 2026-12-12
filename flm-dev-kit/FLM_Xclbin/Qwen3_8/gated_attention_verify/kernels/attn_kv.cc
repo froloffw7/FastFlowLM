@@ -4,7 +4,7 @@
 #include "lut_based_ops.h"
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
 #include "tq4_aie.h"
 #endif
 
@@ -12,7 +12,7 @@ typedef float y_acc_dtype;
 void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
              , const aie::vector<bf16, 16>& rms
 #endif
 );
@@ -68,6 +68,65 @@ __attribute__((always_inline)) inline aie::accum<accfloat, 32> mul_by_one(aie::v
 
 extern "C"{
 
+#if defined(PLANE4_KV)
+///@brief softmax(s) . v for one kv head, one 16-key chunk per iteration, with
+///       the 4-bit plane's codes + 32-B rms instead of 16-bit slots.
+void attn_kv(
+    bf16 *__restrict s_ping,
+    bf16 *__restrict s_pong,
+    int8_t *__restrict code_ping,
+    int8_t *__restrict code_pong,
+    int8_t *__restrict rms_ping,
+    int8_t *__restrict rms_pong,
+    bf16 *__restrict v_scratch,
+    bf16 *__restrict o_ping,
+    bf16 *__restrict o_pong,
+    int* L,
+    int16_t * lutv_ab,
+    int16_t * lutv_cd
+)
+{
+    tq4aie::init_lut((uint16_t*)lutv_ab, (uint16_t*)lutv_cd);
+    alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
+    alignas(aie::vector_decl_align) static float l[16] = {};
+    const aie::vector<float, 16> zero = aie::broadcast<float, 16>(0);
+
+    AIE_PERSIST_ZERO static bool is_svc_ping = false;
+    AIE_PERSIST_ZERO static bool is_lo_ping = false;
+
+    zero_vectorized<y_acc_dtype, 8*DH>(y);
+    aie::store_v(l, zero);
+    _down_lock_acquire(l_cons_lock);
+    const int n_chunks = (L[0] + 15) >> 4;
+    for (AIE_LOCK_LOOP_CTR j = 0; j < n_chunks; j++)
+    chess_loop_range(1, ) {
+        _down_lock_acquire(s_cons_lock);
+        _lock_acquire(8);          // codes_ready
+        _lock_acquire(6);          // rms_ready
+        is_svc_ping = !is_svc_ping;
+        bf16 *s = is_svc_ping ? s_ping : s_pong;
+        int8_t *codes = is_svc_ping ? code_ping : code_pong;
+        int8_t *rms_in = is_svc_ping ? rms_ping : rms_pong;
+        const aie::vector<bf16, 16> rms =
+            tq4aie::rms16_plane4((const uint16_t*)rms_in);
+        tq4aie::expand_codes((const uint8_t*)codes, v_scratch);
+
+        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+        calculate_l(s, c, l);
+        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v_scratch, y, c, rms);
+        _lock_release(9);          // codes_free
+        _lock_release(7);          // rms_free
+        _down_lock_release(s_prod_lock);
+    }
+    tq4aie::from_domain_rows(y, 8, DH, 0x1234u);
+    bf16 *y_bf16 = to_bf16_in_place<8 * DH>(y);
+    is_lo_ping = !is_lo_ping;
+    bf16 *o = is_lo_ping ? o_ping : o_pong;
+    _lock_acquire(o_prod_lock);
+    scale_div_aie<8 * DH>(y_bf16, o, l);
+    _lock_release(o_cons_lock);
+}
+#else
 void attn_kv(
     bf16 *__restrict s_ping,
     bf16 *__restrict s_pong,
@@ -151,6 +210,7 @@ void attn_kv(
     scale_div_aie<8 * DH>(y_bf16, o, l);
     _lock_release(o_cons_lock);
 }
+#endif  // PLANE4_KV
 }
 
 
@@ -224,7 +284,7 @@ void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l) 
 typedef float y_acc_dtype;
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
              , const aie::vector<bf16, 16>& rms
 #endif
 ) {
@@ -238,7 +298,7 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
     aie::vector<bf16, 64> S_down = aie::load_v<64>(pS + 64);
     aie::vector<bf16, MMUL::size_A> S0 = aie::concat(aie::filter_even(S_up, 8), aie::filter_even(S_down, 8));
     aie::vector<bf16, MMUL::size_A> S1 = aie::concat(aie::filter_odd(S_up, 8), aie::filter_odd(S_down, 8));
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
     // V is codebook-only; the key's rms rides on its probabilities. S0 is
     // keys 0-7 and S1 keys 8-15 (filter_even/odd take contiguous 8-chunks),
     // each repeated across the 8 query heads.

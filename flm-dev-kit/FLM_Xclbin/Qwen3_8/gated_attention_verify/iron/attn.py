@@ -28,6 +28,16 @@ from constants import L_TOKENS
 # is baked into the kernel and this constant only names it.
 L_CHUNK = 16
 
+# The 4-bit plane build (-DPLANE4_KV): codes and rms arrive inside one 4160-B
+# chunk per column (see verify/npu/tq4_plane4.hpp), the CT expands codes into an
+# 8 KiB bf16 scratch and the kernels take the rms as a contiguous u16 vector.
+PLANE4 = os.environ.get("PLANE4_KV") == "1"
+P4_CHUNK_CODE_BYTES = L_CHUNK * 2 * (256 // 2)   # 4096: 16 keys x 2 heads x 128 B
+P4_CHUNK_RMS_BYTES = 2 * L_CHUNK * 4             # 128:  2 heads x 16 keys x u32 slot
+P4_CU_CODE_BYTES = L_CHUNK * (256 // 2)          # 2048: one head's 16 keys
+P4_CU_RMS_BYTES = L_CHUNK * 4                    # 64:   one head's 16 keys x u32
+P4_SCRATCH_BYTES = L_CHUNK * 256                 # 4096 bf16 = 8192 B
+
 
 class qk_tile(AIE_CT_IP):
     """q . k^T for one kv head, one query token at a time, chunk by chunk.
@@ -73,8 +83,6 @@ class qk_tile(AIE_CT_IP):
         self.lc = L_CHUNK
 
         self.attn_q_ty = np.ndarray[(self.Q_HEADS_PER_CU_PADDED * self.DH,), self.dtype]
-        self.attn_k_ty = np.ndarray[(self.lc, self.KV_HEADS_PER_CU * self.DH), self.dtype]
-        comment_print(f"\tattn_q_ty shape: ({self.Q_HEADS_PER_CU_PADDED * self.DH},), attn_k_ty shape: ({self.lc}, {self.KV_HEADS_PER_CU * self.DH})")
         self.attn_s_ty = s_ty
         self.L_ty = ctx.data_tys["L_ty"]
 
@@ -84,15 +92,37 @@ class qk_tile(AIE_CT_IP):
         # old signature and RTP layout.
         TQ4 = os.environ.get("TQ4_KV") == "1"
         self.TQ4 = TQ4
+        self.PLANE4 = PLANE4
         self.lut_ty = np.ndarray[(32,), np.dtype[np.int16]]
-        qk_args = [self.attn_q_ty] * L_TOKENS + [self.attn_k_ty, self.attn_k_ty,
-                  self.attn_s_ty, self.attn_s_ty, self.L_ty]
-        if TQ4:
+        if PLANE4:
+            # Plane4: the row is 2 KiB of 4-bit codes + a 32-B rms vector, and
+            # the expanded bf16 tile lives in a per-core scratch (the kernel
+            # expands chunk by chunk, so one 8 KiB buffer is enough).
+            self.code_ty = np.ndarray[(P4_CU_CODE_BYTES,), np.dtype[np.int8]]
+            self.rms_ty = np.ndarray[(P4_CU_RMS_BYTES,), np.dtype[np.int8]]
+            self.scratch_ty = np.ndarray[(P4_SCRATCH_BYTES,), self.dtype]
+            qk_args = [self.attn_q_ty] * L_TOKENS + [self.code_ty, self.code_ty,
+                      self.rms_ty, self.rms_ty, self.scratch_ty,
+                      self.attn_s_ty, self.attn_s_ty, self.L_ty]
             qk_args += [self.lut_ty, self.lut_ty]
+        else:
+            self.attn_k_ty = np.ndarray[(self.lc, self.KV_HEADS_PER_CU * self.DH), self.dtype]
+            comment_print(f"\tattn_q_ty shape: ({self.Q_HEADS_PER_CU_PADDED * self.DH},), attn_k_ty shape: ({self.lc}, {self.KV_HEADS_PER_CU * self.DH})")
+            qk_args = [self.attn_q_ty] * L_TOKENS + [self.attn_k_ty, self.attn_k_ty,
+                      self.attn_s_ty, self.attn_s_ty, self.L_ty]
+            if TQ4:
+                qk_args += [self.lut_ty, self.lut_ty]
         self.attn_qk = ctx.func("attn_qk", qk_args)
 
-        self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
-        self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
+        if PLANE4:
+            self.k_code_0 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"k_code_0_{self.ct_row}_{self.ct_col}")
+            self.k_code_1 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"k_code_1_{self.ct_row}_{self.ct_col}")
+            self.k_rms_0 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"k_rms_0_{self.ct_row}_{self.ct_col}")
+            self.k_rms_1 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"k_rms_1_{self.ct_row}_{self.ct_col}")
+            self.k_scratch = ctx.buffer(tile = self.located_tile, dtype = self.scratch_ty, name = f"k_scratch_{self.ct_row}_{self.ct_col}")
+        else:
+            self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
+            self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
 
         q_bytes = self.Q_HEADS_PER_CU_PADDED * self.DH * 2
         assert q_bytes <= 16 * 1024, f"a q buffer is {q_bytes} B, past one 16 KiB bank"
@@ -121,12 +151,20 @@ class qk_tile(AIE_CT_IP):
 
         self.q_prod_lock = aie.lock(self.ct, lock_id = 0, init = L_TOKENS)
         self.q_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
-        self.k_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
-        self.k_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
         self.s_prod_lock = aie.lock(self.ct, lock_id = 4, init = 2)
         self.s_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
         self.l_prod_lock = aie.lock(self.ct, lock_id = 6, init = 2)
         self.l_cons_lock = aie.lock(self.ct, lock_id = 7, init = 0)
+        if PLANE4:
+            # Codes and rms arrive on two credits per chunk. The kernel's names
+            # are the ones in kernels/attn_qk.cc.
+            self.codes_ready = aie.lock(self.ct, lock_id = 2, init = 0)
+            self.codes_free  = aie.lock(self.ct, lock_id = 3, init = 2)
+            self.rms_ready   = aie.lock(self.ct, lock_id = 8, init = 0)
+            self.rms_free    = aie.lock(self.ct, lock_id = 9, init = 2)
+        else:
+            self.k_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
+            self.k_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
         self.s_buffer_0 = shared_s_buffers[0]
         self.s_buffer_1 = shared_s_buffers[1]
 
@@ -137,7 +175,7 @@ class qk_tile(AIE_CT_IP):
         # aie::parallel_lookup reads ab and cd in the same cycle, so the two
         # K tables must sit in different banks.  The kernel fills them at
         # entry; they are buffers only for the mem_bank placement.
-        if TQ4:
+        if TQ4 or PLANE4:
             self.lut_ab = ctx.buffer(tile = self.located_tile,
                                      dtype = self.lut_ty,
                                      name = f"lut_ab_{self.ct_row}_{self.ct_col}")
@@ -155,7 +193,12 @@ class qk_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                if self.TQ4:
+                if self.PLANE4:
+                    self.attn_qk(*self.q_buffers, self.k_code_0, self.k_code_1,
+                                 self.k_rms_0, self.k_rms_1, self.k_scratch,
+                                 self.s_buffer_0, self.s_buffer_1, self.L_buffer,
+                                 self.lut_ab, self.lut_cd)
+                elif self.TQ4:
                     self.attn_qk(*self.q_buffers, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer, self.lut_ab, self.lut_cd)
                 else:
                     self.attn_qk(*self.q_buffers, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer)
@@ -177,23 +220,58 @@ class qk_tile(AIE_CT_IP):
                     aie.next_bd(block[10 + (t + 1) % L_TOKENS])
 
             # ---- S2MM ch1: k, one L_CHUNK of context per firing --------------
-            with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            if self.PLANE4:
+                # Three BDs per two chunks: code0, rms, code1.  The rms of
+                # chunk j belongs to code buffer j, so the order is fixed and
+                # the single 32-B rms buffer is refilled only after the kernel
+                # released it for the chunk it just consumed.
+                with block[3]:
+                    s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[7])
 
-            with block[4]:
-                lock_acquire(self.k_prod_lock, 1)
-                aie.dma_bd(self.k_buffer_0)
-                lock_release(self.k_cons_lock, 1)
-                aie.next_bd(block[5])
+                with block[4]:
+                    lock_acquire(self.codes_free, 1)
+                    aie.dma_bd(self.k_code_0)
+                    lock_release(self.codes_ready, 1)
+                    aie.next_bd(block[5])
 
-            with block[5]:
-                lock_acquire(self.k_prod_lock, 1)
-                aie.dma_bd(self.k_buffer_1)
-                lock_release(self.k_cons_lock, 1)
-                aie.next_bd(block[4])
+                with block[5]:
+                    lock_acquire(self.rms_free, 1)
+                    aie.dma_bd(self.k_rms_0)
+                    lock_release(self.rms_ready, 1)
+                    aie.next_bd(block[6])
 
-            with block[6]:
-                aie.EndOp()
+                with block[6]:
+                    lock_acquire(self.codes_free, 1)
+                    aie.dma_bd(self.k_code_1)
+                    lock_release(self.codes_ready, 1)
+                    aie.next_bd(block[8])
+
+                with block[8]:
+                    lock_acquire(self.rms_free, 1)
+                    aie.dma_bd(self.k_rms_1)
+                    lock_release(self.rms_ready, 1)
+                    aie.next_bd(block[4])
+
+                with block[7]:
+                    aie.EndOp()
+            else:
+                with block[3]:
+                    s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+
+                with block[4]:
+                    lock_acquire(self.k_prod_lock, 1)
+                    aie.dma_bd(self.k_buffer_0)
+                    lock_release(self.k_cons_lock, 1)
+                    aie.next_bd(block[5])
+
+                with block[5]:
+                    lock_acquire(self.k_prod_lock, 1)
+                    aie.dma_bd(self.k_buffer_1)
+                    lock_release(self.k_cons_lock, 1)
+                    aie.next_bd(block[4])
+
+                with block[6]:
+                    aie.EndOp()
 
     @property
     def Q_in(self):
@@ -228,19 +306,29 @@ class kv_tile(AIE_CT_IP):
         self.DH = model_config.DH
         self.lc = L_CHUNK
 
-        self.attn_v_ty = np.ndarray[(self.lc, self.KV_HEADS_PER_CU * self.DH), self.dtype]
-        # Padded: attn_kv.cc stores Q_HEADS_PER_GROUP_PADDED * DH into this.
         self.attn_o_ty = np.ndarray[(self.DH * self.NQ_PER_CU_PADDED, ), self.dtype]
-        comment_print(f"\tattn_v_ty shape: ({self.lc}, {self.KV_HEADS_PER_CU * self.DH}), attn_o_ty shape: {(self.DH * self.NQ_PER_CU_PADDED, )} (padded; {self.NQ_PER_CU} heads leave)")
         self.attn_s_ty = s_ty
         self.L_ty = ctx.data_tys["L_ty"]
         self.s_ty = s_ty
         self.TQ4 = os.environ.get("TQ4_KV") == "1"
+        self.PLANE4 = PLANE4
         self.lut5_ty = np.ndarray[(64,), np.dtype[np.int16]]
-        kv_args = [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty,
-                   self.attn_v_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty]
-        if self.TQ4:
+        if PLANE4:
+            self.code_ty = np.ndarray[(P4_CU_CODE_BYTES,), np.dtype[np.int8]]
+            self.rms_ty = np.ndarray[(P4_CU_RMS_BYTES,), np.dtype[np.int8]]
+            self.scratch_ty = np.ndarray[(P4_SCRATCH_BYTES,), self.dtype]
+            kv_args = [self.attn_s_ty, self.attn_s_ty,
+                       self.code_ty, self.code_ty, self.rms_ty, self.rms_ty,
+                       self.scratch_ty,
+                       self.attn_o_ty, self.attn_o_ty, self.L_ty]
             kv_args += [self.lut5_ty, self.lut5_ty]
+        else:
+            self.attn_v_ty = np.ndarray[(self.lc, self.KV_HEADS_PER_CU * self.DH), self.dtype]
+            comment_print(f"\tattn_v_ty shape: ({self.lc}, {self.KV_HEADS_PER_CU * self.DH}), attn_o_ty shape: {(self.DH * self.NQ_PER_CU_PADDED, )} (padded; {self.NQ_PER_CU} heads leave)")
+            kv_args = [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty,
+                       self.attn_v_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty]
+            if self.TQ4:
+                kv_args += [self.lut5_ty, self.lut5_ty]
         self.attn_kv = ctx.func("attn_kv", kv_args)
 
         self.L_buffer = ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
@@ -248,7 +336,7 @@ class kv_tile(AIE_CT_IP):
         # The 16-entry table pair; same bank rule as the K pair.  M0: V is
         # 4-bit too, so only the first 16 of these 64 entries are filled; the
         # buffer keeps its old size so the RTP layout does not move.
-        if self.TQ4:
+        if self.TQ4 or PLANE4:
             self.lutv_ab = ctx.buffer(tile = self.located_tile,
                                       dtype = self.lut5_ty,
                                       name = f"lutv_ab_{self.ct_row}_{self.ct_col}")
@@ -263,18 +351,33 @@ class kv_tile(AIE_CT_IP):
         # that tile's coordinates so the two agree on which buffer is which.
         self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         self.s_buffer_1 = ctx.buffer(f"s_shared_buffer_1_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
-        self.v_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}")
-        self.v_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_1_{self.ct_row}_{self.ct_col}")
+        if PLANE4:
+            self.v_code_0 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"v_code_0_{self.ct_row}_{self.ct_col}")
+            self.v_code_1 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"v_code_1_{self.ct_row}_{self.ct_col}")
+            self.v_rms_0 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"v_rms_0_{self.ct_row}_{self.ct_col}")
+            self.v_rms_1 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"v_rms_1_{self.ct_row}_{self.ct_col}")
+            self.v_scratch = ctx.buffer(tile = self.located_tile, dtype = self.scratch_ty, name = f"v_scratch_{self.ct_row}_{self.ct_col}")
+        else:
+            self.v_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}")
+            self.v_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_1_{self.ct_row}_{self.ct_col}")
 
         self.o_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_0_{self.ct_row}_{self.ct_col}")
         self.o_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_1_{self.ct_row}_{self.ct_col}")
 
         self.o_prod_lock = aie.lock(self.ct, lock_id = 0, init = 2)
         self.o_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
-        self.v_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
-        self.v_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
         self.s_proj_lock = aie.lock(self.ct, lock_id = 4, init = 2)
         self.s_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
+        if PLANE4:
+            # The kernel's names; 8/9 are the codes pair, 6/7 the rms pair (the
+            # qk tile's 6/7 are its own locks, reached only by _down_*).
+            self.codes_ready = aie.lock(self.ct, lock_id = 8, init = 0)
+            self.codes_free  = aie.lock(self.ct, lock_id = 9, init = 2)
+            self.rms_ready   = aie.lock(self.ct, lock_id = 6, init = 0)
+            self.rms_free    = aie.lock(self.ct, lock_id = 7, init = 2)
+        else:
+            self.v_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
+            self.v_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
 
         # o is dense but dim-block major, so it needs transposing on the way out.
         #
@@ -304,7 +407,14 @@ class kv_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                if self.TQ4:
+                if self.PLANE4:
+                    self.attn_kv(self.s_buffer_0, self.s_buffer_1,
+                                 self.v_code_0, self.v_code_1,
+                                 self.v_rms_0, self.v_rms_1,
+                                 self.v_scratch,
+                                 self.o_buffer_0, self.o_buffer_1, self.L_buffer,
+                                 self.lutv_ab, self.lutv_cd)
+                elif self.TQ4:
                     self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.o_buffer_0, self.o_buffer_1, self.L_buffer, self.lutv_ab, self.lutv_cd)
                 else:
                     self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.o_buffer_0, self.o_buffer_1, self.L_buffer)
@@ -312,40 +422,71 @@ class kv_tile(AIE_CT_IP):
         @aie.mem(self.ct)
         def mem_body(block):
             # ---- S2MM ch1: v, one L_CHUNK of context per firing --------------
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[1], chain=block[3])
+            if self.PLANE4:
+                s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[1], chain=block[10])
 
-            with block[1]:
-                lock_acquire(self.v_prod_lock, 1)
-                aie.dma_bd(self.v_buffer_0)
-                lock_release(self.v_cons_lock, 1)
-                aie.next_bd(block[2])
+                with block[1]:
+                    lock_acquire(self.codes_free, 1)
+                    aie.dma_bd(self.v_code_0)
+                    lock_release(self.codes_ready, 1)
+                    aie.next_bd(block[2])
 
-            with block[2]:
-                lock_acquire(self.v_prod_lock, 1)
-                aie.dma_bd(self.v_buffer_1)
-                lock_release(self.v_cons_lock, 1)
-                aie.next_bd(block[1])
+                with block[2]:
+                    lock_acquire(self.rms_free, 1)
+                    aie.dma_bd(self.v_rms_0)
+                    lock_release(self.rms_ready, 1)
+                    aie.next_bd(block[3])
+
+                with block[3]:
+                    lock_acquire(self.codes_free, 1)
+                    aie.dma_bd(self.v_code_1)
+                    lock_release(self.codes_ready, 1)
+                    aie.next_bd(block[9])
+
+                with block[9]:
+                    lock_acquire(self.rms_free, 1)
+                    aie.dma_bd(self.v_rms_1)
+                    lock_release(self.rms_ready, 1)
+                    aie.next_bd(block[1])
+            else:
+                s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[1], chain=block[3])
+
+                with block[1]:
+                    lock_acquire(self.v_prod_lock, 1)
+                    aie.dma_bd(self.v_buffer_0)
+                    lock_release(self.v_cons_lock, 1)
+                    aie.next_bd(block[2])
+
+                with block[2]:
+                    lock_acquire(self.v_prod_lock, 1)
+                    aie.dma_bd(self.v_buffer_1)
+                    lock_release(self.v_cons_lock, 1)
+                    aie.next_bd(block[1])
 
             # ---- MM2S ch0: o, one token's real q heads per firing ------------
             # The padded tail stays behind: len is the real heads only.
-            with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
+            if self.PLANE4:
+                o_base = 10
+            else:
+                o_base = 3
+            with block[o_base]:
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[o_base + 1], chain=block[o_base + 3])
 
-            with block[4]:
+            with block[o_base + 1]:
                 lock_acquire(self.o_cons_lock, 1)
                 aie.dma_bd(self.o_buffer_0, offset = 0, len = self.o_out_len,
                            dimensions = self.o_out_order)
                 lock_release(self.o_prod_lock, 1)
-                aie.next_bd(block[5])
+                aie.next_bd(block[o_base + 2])
 
-            with block[5]:
+            with block[o_base + 2]:
                 lock_acquire(self.o_cons_lock, 1)
                 aie.dma_bd(self.o_buffer_1, offset = 0, len = self.o_out_len,
                            dimensions = self.o_out_order)
                 lock_release(self.o_prod_lock, 1)
-                aie.next_bd(block[4])
+                aie.next_bd(block[o_base + 1])
 
-            with block[6]:
+            with block[o_base + 3]:
                 aie.EndOp()
 
     @property
@@ -456,15 +597,30 @@ class attn_memtile(AIE_MT_IP):
                       f"chunk {self.lc} x {self.kv_row} = {self.chunk_elems} bf16 "
                       f"({self.chunk_elems * 2 // 1024} KiB), {self.cus_per_column} CUs")
 
-        self.kv_chunk_ty = np.ndarray[(self.lc, self.kv_row), np.dtype[bfloat16]]
+        self.PLANE4 = PLANE4
         # One token of assembled output for the whole column.
         self.o_ty = np.ndarray[(self.cus_per_column * self.NQ_PER_CU * self.DH, ), np.dtype[bfloat16]]
-
-        self.k_buffer_0 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"k_mem_buffer_0_{self.mt_row}_{self.mt_col}")
-        self.k_buffer_1 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"k_mem_buffer_1_{self.mt_row}_{self.mt_col}")
-        self.v_buffer_0 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"v_mem_buffer_0_{self.mt_row}_{self.mt_col}")
-        self.v_buffer_1 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"v_mem_buffer_1_{self.mt_row}_{self.mt_col}")
         self.o_buffer   = aie.buffer(self.mt, self.o_ty,        name = f"o_buffer_{self.mt_row}_{self.mt_col}")
+
+        if PLANE4:
+            # A 4160-B chunk per column: 4096 B of codes + 64 B of rms. The
+            # shim sends it as one stream; the two BDs below split it.
+            self.p4_code_ty = np.ndarray[(P4_CHUNK_CODE_BYTES,), np.dtype[np.int8]]
+            self.p4_rms_ty = np.ndarray[(P4_CHUNK_RMS_BYTES,), np.dtype[np.int8]]
+            self.k_code_0 = aie.buffer(self.mt, self.p4_code_ty, name = f"k_code_mem_0_{self.mt_row}_{self.mt_col}")
+            self.k_code_1 = aie.buffer(self.mt, self.p4_code_ty, name = f"k_code_mem_1_{self.mt_row}_{self.mt_col}")
+            self.v_code_0 = aie.buffer(self.mt, self.p4_code_ty, name = f"v_code_mem_0_{self.mt_row}_{self.mt_col}")
+            self.v_code_1 = aie.buffer(self.mt, self.p4_code_ty, name = f"v_code_mem_1_{self.mt_row}_{self.mt_col}")
+            self.k_rms_0 = aie.buffer(self.mt, self.p4_rms_ty, name = f"k_rms_mem_0_{self.mt_row}_{self.mt_col}")
+            self.k_rms_1 = aie.buffer(self.mt, self.p4_rms_ty, name = f"k_rms_mem_1_{self.mt_row}_{self.mt_col}")
+            self.v_rms_0 = aie.buffer(self.mt, self.p4_rms_ty, name = f"v_rms_mem_0_{self.mt_row}_{self.mt_col}")
+            self.v_rms_1 = aie.buffer(self.mt, self.p4_rms_ty, name = f"v_rms_mem_1_{self.mt_row}_{self.mt_col}")
+        else:
+            self.kv_chunk_ty = np.ndarray[(self.lc, self.kv_row), np.dtype[bfloat16]]
+            self.k_buffer_0 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"k_mem_buffer_0_{self.mt_row}_{self.mt_col}")
+            self.k_buffer_1 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"k_mem_buffer_1_{self.mt_row}_{self.mt_col}")
+            self.v_buffer_0 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"v_mem_buffer_0_{self.mt_row}_{self.mt_col}")
+            self.v_buffer_1 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"v_mem_buffer_1_{self.mt_row}_{self.mt_col}")
 
         # Each chunk is consumed by both CUs, so a producer credit comes back
         # only after the second one has taken it: cons_0 -> cons_1 -> prod.
@@ -479,6 +635,14 @@ class attn_memtile(AIE_MT_IP):
         self.o_prod_lock_0 = aie.lock(self.mt, lock_id = 6, init = 1)
         self.o_prod_lock_1 = aie.lock(self.mt, lock_id = 7, init = 0)
         self.o_cons_lock   = aie.lock(self.mt, lock_id = 8, init = 0)
+        if PLANE4:
+            # The rms streams carry their own credit pairs (the spike's 9..14).
+            self.kr_prod_lock   = aie.lock(self.mt, lock_id = 9, init = 2)
+            self.kr_cons_lock_0 = aie.lock(self.mt, lock_id = 10, init = 0)
+            self.kr_cons_lock_1 = aie.lock(self.mt, lock_id = 11, init = 0)
+            self.vr_prod_lock   = aie.lock(self.mt, lock_id = 12, init = 2)
+            self.vr_cons_lock_0 = aie.lock(self.mt, lock_id = 13, init = 0)
+            self.vr_cons_lock_1 = aie.lock(self.mt, lock_id = 14, init = 0)
 
         # **k and v leave transposed, and differently from each other.** The two
         # kernels consume them as mmul B operands, not as rows: attn_qk wants k
@@ -496,9 +660,16 @@ class attn_memtile(AIE_MT_IP):
         #
         #   k: [d/8][t][d%8]      -> i * 8 + t * kv_row + j
         #   v: [half][d/8][t][d%8] with the half plane stride lc/2 * kv_row
-        self.k_order = [(self.cu_row // 8, 8), (self.lc, self.kv_row), (8, 1)]
-        self.v_order = [(self.lc // 8, self.lc // 2 * self.kv_row),
-                        (self.cu_row // 8, 8), (8, self.kv_row), (8, 1)]
+        if PLANE4:
+            # One head's 2048-B plane of the column chunk: 16 keys x 128 B,
+            # key stride 256 B. The spike's M1 recipe, byte-exact there.
+            self.k_order = [(16, 8), (self.lc, 256), (8, 1)]
+            self.v_order = self.k_order
+            self.p4_cu_len = self.lc * (self.DH // 2)          # 2048
+        else:
+            self.k_order = [(self.cu_row // 8, 8), (self.lc, self.kv_row), (8, 1)]
+            self.v_order = [(self.lc // 8, self.lc // 2 * self.kv_row),
+                            (self.cu_row // 8, 8), (8, self.kv_row), (8, 1)]
         self.kv_len_per_cu = self.lc * self.cu_row
         self.o_half = self.NQ_PER_CU * self.DH
         comment_print(f"\tk_order: {self.k_order}")
@@ -510,6 +681,138 @@ class attn_memtile(AIE_MT_IP):
     def __call__(self):
         @aie.memtile_dma(self.mt)
         def memtile_dma_body(block):
+            if self.PLANE4:
+                # ==================================================================
+                # Plane4: each inbound stream is 4160 B per chunk -- 4096 B of
+                # codes then the column's 64 B of rms -- and two BDs split it.
+                # The outbound side alternates code/rms on the same channel so
+                # the CT sees (code_j, rms_j) in order. Credit chains:
+                #   codes k_prod -> k_cons_0 -> k_cons_1 -> k_prod
+                #   rms   kr_prod -> kr_cons_0 -> kr_cons_1 -> kr_prod
+                # Identical for V. The o path below is the production one.
+                # ==================================================================
+
+                # ---- S2MM ch0: K codes + K rms ------------------------------
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[5])
+                for i, (c, r) in enumerate([(self.k_code_0, self.k_rms_0),
+                                            (self.k_code_1, self.k_rms_1)]):
+                    with block[1 + 2 * i]:
+                        lock_acquire(self.k_prod_lock, 1)
+                        aie.dma_bd(c)
+                        lock_release(self.k_cons_lock_0, 1)
+                        aie.next_bd(block[2 + 2 * i])
+                    with block[2 + 2 * i]:
+                        lock_acquire(self.kr_prod_lock, 1)
+                        aie.dma_bd(r)
+                        lock_release(self.kr_cons_lock_0, 1)
+                        aie.next_bd(block[1 + (2 * i + 2) % 4])
+
+                # ---- MM2S ch0: K to CU 0 (head 0) ---------------------------
+                with block[5]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[6], chain=block[10])
+                for i, (c, r) in enumerate([(self.k_code_0, self.k_rms_0),
+                                            (self.k_code_1, self.k_rms_1)]):
+                    with block[6 + 2 * i]:
+                        lock_acquire(self.k_cons_lock_0, 1)
+                        aie.dma_bd(c, offset = 0, len = self.p4_cu_len, dimensions = self.k_order)
+                        lock_release(self.k_cons_lock_1, 1)
+                        aie.next_bd(block[7 + 2 * i])
+                    with block[7 + 2 * i]:
+                        lock_acquire(self.kr_cons_lock_0, 1)
+                        aie.dma_bd(r, offset = 0, len = P4_CU_RMS_BYTES)
+                        lock_release(self.kr_cons_lock_1, 1)
+                        aie.next_bd(block[6 + (2 * i + 2) % 4])
+
+                # ---- MM2S ch1: K to CU 1 (head 1) ---------------------------
+                with block[10]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest=block[11], chain=block[15])
+                for i, (c, r) in enumerate([(self.k_code_0, self.k_rms_0),
+                                            (self.k_code_1, self.k_rms_1)]):
+                    with block[11 + 2 * i]:
+                        lock_acquire(self.k_cons_lock_1, 1)
+                        aie.dma_bd(c, offset = 128, len = self.p4_cu_len, dimensions = self.k_order)
+                        lock_release(self.k_prod_lock, 1)
+                        aie.next_bd(block[12 + 2 * i])
+                    with block[12 + 2 * i]:
+                        lock_acquire(self.kr_cons_lock_1, 1)
+                        aie.dma_bd(r, offset = P4_CU_RMS_BYTES, len = P4_CU_RMS_BYTES)
+                        lock_release(self.kr_prod_lock, 1)
+                        aie.next_bd(block[11 + (2 * i + 2) % 4])
+
+                # ---- S2MM ch1: V codes + V rms ------------------------------
+                with block[15]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[25], chain=block[29])
+                for i, (c, r) in enumerate([(self.v_code_0, self.v_rms_0),
+                                            (self.v_code_1, self.v_rms_1)]):
+                    with block[25 + 2 * i]:
+                        lock_acquire(self.v_prod_lock, 1)
+                        aie.dma_bd(c)
+                        lock_release(self.v_cons_lock_0, 1)
+                        aie.next_bd(block[26 + 2 * i])
+                    with block[26 + 2 * i]:
+                        lock_acquire(self.vr_prod_lock, 1)
+                        aie.dma_bd(r)
+                        lock_release(self.vr_cons_lock_0, 1)
+                        aie.next_bd(block[25 + (2 * i + 2) % 4])
+
+                # ---- MM2S ch2: V to CU 0 ------------------------------------
+                with block[29]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest=block[30], chain=block[34])
+                for i, (c, r) in enumerate([(self.v_code_0, self.v_rms_0),
+                                            (self.v_code_1, self.v_rms_1)]):
+                    with block[30 + 2 * i]:
+                        lock_acquire(self.v_cons_lock_0, 1)
+                        aie.dma_bd(c, offset = 0, len = self.p4_cu_len, dimensions = self.v_order)
+                        lock_release(self.v_cons_lock_1, 1)
+                        aie.next_bd(block[31 + 2 * i])
+                    with block[31 + 2 * i]:
+                        lock_acquire(self.vr_cons_lock_0, 1)
+                        aie.dma_bd(r, offset = 0, len = P4_CU_RMS_BYTES)
+                        lock_release(self.vr_cons_lock_1, 1)
+                        aie.next_bd(block[30 + (2 * i + 2) % 4])
+
+                # ---- MM2S ch3: V to CU 1 ------------------------------------
+                with block[34]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 3, dest=block[35], chain=block[39])
+                for i, (c, r) in enumerate([(self.v_code_0, self.v_rms_0),
+                                            (self.v_code_1, self.v_rms_1)]):
+                    with block[35 + 2 * i]:
+                        lock_acquire(self.v_cons_lock_1, 1)
+                        aie.dma_bd(c, offset = 128, len = self.p4_cu_len, dimensions = self.v_order)
+                        lock_release(self.v_prod_lock, 1)
+                        aie.next_bd(block[36 + 2 * i])
+                    with block[36 + 2 * i]:
+                        lock_acquire(self.vr_cons_lock_1, 1)
+                        aie.dma_bd(r, offset = P4_CU_RMS_BYTES, len = P4_CU_RMS_BYTES)
+                        lock_release(self.vr_prod_lock, 1)
+                        aie.next_bd(block[35 + (2 * i + 2) % 4])
+
+                # ---- S2MM ch2/ch3 + MM2S ch4: o, as in the production path ---
+                with block[39]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[19], chain=block[20])
+                with block[19]:
+                    lock_acquire(self.o_prod_lock_0, 1)
+                    aie.dma_bd(self.o_buffer, offset = 0, len = self.o_half)
+                    lock_release(self.o_prod_lock_1, 1)
+                    aie.next_bd(block[19])
+                with block[20]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 3, dest=block[21], chain=block[22])
+                with block[21]:
+                    lock_acquire(self.o_prod_lock_1, 1)
+                    aie.dma_bd(self.o_buffer, offset = self.o_half, len = self.o_half)
+                    lock_release(self.o_cons_lock, 1)
+                    aie.next_bd(block[21])
+                with block[22]:
+                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 4, dest=block[23], chain=block[24])
+                with block[23]:
+                    lock_acquire(self.o_cons_lock, 1)
+                    aie.dma_bd(self.o_buffer)
+                    lock_release(self.o_prod_lock_0, 1)
+                    aie.next_bd(block[23])
+                with block[24]:
+                    aie.EndOp()
+                return
+
             # ---- S2MM ch0: k chunks from the shim ----------------------------
             s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
 

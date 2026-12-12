@@ -330,6 +330,86 @@ inline void pack_row_f32(bf16* row) {
         slots[c] = (uint16_t)((rq << 4) | (uint16_t)nearest_code(w[c]));
 }
 
+#if defined(PLANE4_KV)
+// ==========================================================================
+// The true 4-bit plane (TQ4_4BIT_PLAN.md, Fix A layout).
+//
+// The CT receives one column chunk as 2 KiB of codes (16 keys x 2 heads x
+// 128 B, key stride 256 B, head offset 128) plus a 32-B rms vector for the
+// core's head. The memtile has already transposed the head's codes to
+// [db16][key][8 B], so `expand_codes` walks 16 x 16 groups of 16 codes and
+// writes the [db8=32][key=16][dim8] bf16 tile the mmuls consume.
+// ==========================================================================
+
+constexpr float RMS_STEP16 = 16.0f / 65535.0f;   ///< plane4 u16 rms step
+
+/// `round(rms / (16/65535))`, clamped to [0, 65535] -- the host `rms_to_q16`.
+inline uint16_t rms_to_q16(float rms) {
+    int q = (int)(rms * (65535.0f / 16.0f) + 0.5f);
+    q = q < 0 ? 0 : (q > 65535 ? 65535 : q);
+    return (uint16_t)q;
+}
+
+/// The 16 key rms values of one chunk, as the score/probability scale.
+/// Slots are 32-bit words (u16 in the low half) so every append offset and run
+/// stays word-aligned; `q` is the u16 at the start of a 64-B head block.
+inline aie::vector<bf16, 16> rms16_plane4(const uint16_t* q) {
+    float f[16];
+    for (int j = 0; j < 16; j++) f[j] = (float)q[2 * j] * RMS_STEP16;
+    aie::accum<accfloat, 16> acc;
+    acc.from_vector(aie::load_v<16>(f));
+    return acc.to_vector<bf16>();
+}
+
+/// 2 KiB of packed codes -> 8 KiB bf16 `[db8][key][dim8]`.
+///
+/// Byte `b` of key `t`'s 8-B group holds dims `16g+2b` (low nibble) and
+/// `16g+2b+1` (high nibble); `db8 = 2g + b/4`. This is the mapping
+/// `/tmp/opencode/m3`'s expand_probe proved byte-exact against the production
+/// `dequant_slots_*`, and it is what makes the LUT path and the codebook
+/// expansion agree.
+__attribute__((noinline)) void expand_codes(const uint8_t* __restrict codes,
+                                            bf16* __restrict out) {
+    constexpr int DB16 = DIM / 16;             // 16 groups of 16 dims
+    constexpr int DB8 = DIM / 8;               // 32 groups of 8 dims
+    uint16_t* out16 = (uint16_t*)out;
+    for (int g = 0; g < DB16; g++) {
+        for (int t = 0; t < 16; t++) {
+            const uint8_t* key = codes + g * (16 * 8) + t * 8;
+            for (int b = 0; b < 8; b++) {
+                const uint8_t v = key[b];
+                const int db8 = 2 * g + (b >> 2);
+                const int base = db8 * (16 * 8) + t * 8 + ((b & 3) * 2);
+                out16[base + 0] = CB4_BITS[v & 0xF];
+                out16[base + 1] = CB4_BITS[v >> 4];
+            }
+        }
+    }
+}
+
+/// Pack one 256-dim bf16 row into 128 B of codes + its u16 rms.
+/// Mirrors the host `pack_row_k4`: rms of the row, normalise, rotate with
+/// `to_domain`, nearest centroid, low nibble = even dim.
+inline void pack_row_plane4(const bf16* row, uint8_t* codes128,
+                            uint16_t* rms_slot) {
+    static float w[DIM];
+    float ss = 0.0f;
+    for (int c = 0; c < DIM; ++c) {
+        w[c] = (float)row[c];
+        ss += w[c] * w[c];
+    }
+    const float rms = ss > 0.0f ? 1.0f / flm_rsqrt(ss * (1.0f / (float)DIM)) : 0.0f;
+    const float inv = rms > 0.0f ? 1.0f / rms : 0.0f;
+    for (int c = 0; c < DIM; ++c) w[c] *= inv;
+    to_domain(w, DIM, 0x1234u);
+    *rms_slot = rms_to_q16(rms);
+    for (int c = 0; c < DIM / 2; ++c)
+        codes128[c] = (uint8_t)(nearest_code(w[2 * c]) |
+                                (nearest_code(w[2 * c + 1]) << 4));
+}
+
+#endif  // PLANE4_KV
+
 } // namespace tq4aie
 
 #endif // __TQ4_AIE_H__

@@ -84,7 +84,14 @@ public:
         if (!npu) throw std::runtime_error("layer_stack::build: no device");
         npu_app_manager* mgr = npu->register_xclbin(xclbin_path);
         q38npu::attn_rtp_addresses attn_rtp{};
-        if (qwen38::tq4::verify_tq4())
+        if (qwen38::tq4::plane4())
+            // The 4-bit plane's verify build is a different kernel: its RTP
+            // words are only known once that MLIR exists, so they are read from
+            // the build's own rtp_addresses.txt (threaded in as
+            // FLM_Q38_PLANE4_RTP) instead of being guessed here. A stale word
+            // does not fault -- it hangs the pass.
+            attn_rtp = q38npu::attn_rtp_addresses::plane4_from_env();
+        else if (qwen38::tq4::verify_tq4())
             // The TQ4 verify build adds two 64-byte LUT buffers to every qk
             // tile; only its RTP word moves (57408, kv stays 36864).
             attn_rtp.qk = 57408;
@@ -127,6 +134,31 @@ public:
         }
 
         _build_prefill_attn(w, npu, prefill_xclbin_path);
+        // FLM_PLANE4_DUMP_ROWS: one CPU reference layer (weights + a small
+        // cache) to compare the verify pass's appended k/v with the host's.
+        if (std::getenv("FLM_PLANE4_DUMP_ROWS")) {
+            // Which full-attention layer to compare against the CPU reference.
+            // "last" picks the deepest one, which shows whether the per-layer
+            // quantization error compounds; the default is the first.
+            const char* want = std::getenv("FLM_PLANE4_DEBUG_LAYER");
+            int pick = -1;
+            if (want && std::strcmp(want, "last") == 0) {
+                for (size_t i = npu_attn_.size(); i-- > 0;)
+                    if (npu_attn_[i]) { pick = (int)i; break; }
+            } else if (want && want[0] >= '0' && want[0] <= '9') {
+                const int idx = std::atoi(want);
+                if (idx >= 0 && (size_t)idx < npu_attn_.size() && npu_attn_[idx])
+                    pick = idx;
+            } else {
+                for (size_t i = 0; i < npu_attn_.size(); i++)
+                    if (npu_attn_[i]) { pick = (int)i; break; }
+            }
+            if (pick >= 0) {
+                dbg_attn_ = std::make_unique<cpu_ref::attention_layer>(
+                    w, pick, /*max_len=*/64);
+                npu_attn_[pick]->set_debug_half(dbg_attn_.get());
+            }
+        }
         _build_prefill8(npu, prefill8_xclbin_path);
         _build_prefill_headpar(npu, prefill_headpar_xclbin_path);
         _build_prefill_proj(npu, proj_xclbin_path);
@@ -566,6 +598,7 @@ private:
     std::unique_ptr<q38npu::attn_engine>        attn_eng_;
     /// Shared by all 16 as well, and holds no per-layer state of its own.
     /// Never null on a built stack.
+    std::unique_ptr<cpu_ref::attention_layer>   dbg_attn_;
     std::unique_ptr<q38npu::prefill_attn_op>    prefill_op_;
     /// Shared by all 16 too: the weight BO is a run() argument, so what is
     /// per-layer is the buffer and what is per-shape is the app. Null on the

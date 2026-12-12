@@ -452,6 +452,19 @@ public:
         float* x = bufs_.x.data();
         float* y = bufs_.y.data();
 
+        // FLM_PLANE4_DUMP_PREFILL_X: the real layer input for the prompt rows,
+        // so the CPU quantiser experiment can project the true K/V.
+        if (const char* pd = std::getenv("FLM_PLANE4_DUMP_PREFILL_X")) {
+            if (layer.is_full_attention()) {
+                const std::string fn = std::string(pd) + ".prefill.L" +
+                                       std::to_string(layer_idx);
+                if (FILE* fp = std::fopen(fn.c_str(), "wb")) {
+                    std::fwrite(x, sizeof(float), (size_t)L * desc_->D, fp);
+                    std::fclose(fp);
+                }
+            }
+        }
+
         if (layer.is_full_attention()) {
             attn_block_.forward(layer_idx, x, L, y);
             PREFILL8_PROF_TICK("layer:attn_block_total");

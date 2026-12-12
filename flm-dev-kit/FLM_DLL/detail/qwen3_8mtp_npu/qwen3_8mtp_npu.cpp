@@ -160,6 +160,28 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
             "decoder layers, both lm_heads, the draft head and the vision "
             "tower all run on the device.");
 
+    // **The 4-bit plane's configuration contract.** Each flag below is a
+    // separate bitstream or host layout, and each mismatch is silent at run
+    // time (wrong plane read, or a pass that deadlocks), so it is checked
+    // once, here.
+    //
+    //   FLM_TQ4=1              the engine's TQ4 arithmetic (packing, rotations)
+    //   FLM_TQ4_VERIFY=1       the verify xclbin reads packed rows
+    //   FLM_TQ4_PREFILL_BF16=1 the prefill core is the BASE bf16 build; the
+    //                          plane4 verify kernel does not read bf16 and the
+    //                          TQ4 prefill kernel reads 16-bit slots, which are
+    //                          neither format -- bf16 prefill + one compress is
+    //                          the only valid combination (plan §5)
+    if (qwen38::tq4::plane4()) {
+        if (!qwen38::tq4::enabled() || !qwen38::tq4::verify_tq4() ||
+            !qwen38::tq4::prefill_bf16())
+            throw std::runtime_error(
+                "FLM_TQ4_PLANE4=1 needs FLM_TQ4=1, FLM_TQ4_VERIFY=1 and "
+                "FLM_TQ4_PREFILL_BF16=1: the 4-bit plane is produced by the "
+                "host after a bf16 prefill and read by its own verify build. "
+                "See TQ4_4BIT_PLAN.md §5.");
+    }
+
     // Every design in this model builds to layer.xclbin and they all land in
     // one flat per-model directory, so each is deployed under a distinct name;
     // this one is attention_layer.xclbin (see the staging list in the runtime's
@@ -168,8 +190,11 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     // exec_path is how it says where.
     const std::string xclbin_dir =
         utils::path_join(config.exec_path, "xclbins", config.model_name);
-    const std::string attn_xclbin =
-        utils::path_join(xclbin_dir, "attention_layer.xclbin");
+    // FLM_PLANE4_DUMP selects the debug build with the rope tap; the engine
+    // and the bitstream must agree, so the file name is the switch.
+    const std::string attn_xclbin = utils::path_join(
+        xclbin_dir, qwen38::tq4::plane4_dump() ? "attention_layer_planedump.xclbin"
+                                               : "attention_layer.xclbin");
 
     // The prefill attention core, a second bitstream over the same cache.
     // Required, not optional: module 1 has no host path, so a missing file

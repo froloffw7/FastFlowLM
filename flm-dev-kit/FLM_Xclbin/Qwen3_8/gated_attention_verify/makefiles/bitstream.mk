@@ -26,7 +26,8 @@ endif
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 	mkdir -p ${@D}
 	@TQ4=$$(echo "$(KERNEL_ARGS)" | grep -q -- -DTQ4_KV && echo 1 || echo 0); \
-	 ENABLE_CHESSCC=$(ENABLE_CHESSCC) TQ4_KV=$$TQ4 python3 $< ${IRON_ARGS} > $@
+	 PLANE4=$$(echo "$(KERNEL_ARGS)" | grep -q -- -DPLANE4_KV && echo 1 || echo 0); \
+	 ENABLE_CHESSCC=$(ENABLE_CHESSCC) TQ4_KV=$$TQ4 PLANE4_KV=$$PLANE4 python3 $< ${IRON_ARGS} > $@
 
 # Build xclbin
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
@@ -38,12 +39,17 @@ ifneq ($(ENABLE_CHESSCC),1)
 	@# FLM_DLL writes the attention context length to fixed RTP addresses. A
 	@# Peano-only layout change that moves either buffer leaves those cores
 	@# reading a stale length, so fail the build instead.
-	@want_qk=$$(echo "$(KERNEL_ARGS)" | grep -q -- -DTQ4_KV && echo 57408 || echo 57344); \
-	 grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
-	  | sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' \
-	  | awk -v want_qk=$$want_qk '{ want = ($$2 == "RTP_L_attn_qk") ? want_qk : 36864; n++ } \
-	         $$1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $$2, $$3, $$1, want; bad = 1 } \
-	         END { if (n == 0) { print "error: no attention RTP buffers found"; bad = 1 } exit bad }'
+	@if echo "$(KERNEL_ARGS)" | grep -q -- -DPLANE4_KV; then \
+	  echo "note: plane4 build -- its RTP words are new; pass them to FLM_DLL as"; \
+	  echo "      FLM_Q38_PLANE4_RTP=\"<qk>:<kv>\" from build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt"; \
+	 else \
+	  want_qk=$$(echo "$(KERNEL_ARGS)" | grep -q -- -DTQ4_KV && echo 57408 || echo 57344); \
+	  grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' ${@D}/*/input_with_addresses.mlir \
+	   | sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' \
+	   | awk -v want_qk=$$want_qk '{ want = ($$2 == "RTP_L_attn_qk") ? want_qk : 36864; n++ } \
+	          $$1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $$2, $$3, $$1, want; bad = 1 } \
+	          END { if (n == 0) { print "error: no attention RTP buffers found"; bad = 1 } exit bad }'; \
+	 fi
 endif
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/

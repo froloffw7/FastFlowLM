@@ -17,6 +17,22 @@ from utils import mlir_context, tile_with_location, lock_acquire, lock_release, 
 from utils import AIE_CT_IP
 from constants import L_TOKENS
 
+# The 4-bit plane build: one block per column, [2048 B codes][64 B rms], after
+# the 2048 B of bf16 rotated rows the packer reads.  A column's block leaves as
+# a single 2112-B transfer, exactly the plane's chunk order.
+PLANE4 = os.environ.get("PLANE4_KV") == "1"
+P4_CODE_OFF = 256 * 4 * 2          # 2048: bf16 rows kept in front of the codes
+P4_COL = 8 * 2 * 128 + 2 * 8 * 4   # 2112: codes + rms for one column
+P4_BYTES = P4_CODE_OFF + 2 * P4_COL   # 6272
+# Debug tap (build define -DPLANE4_DUMP): one extra MM2S BD copies the pass
+# buffers' [2048,6272) -- codes + rms for both columns -- to DDR once per pass.
+# It shares the k/v MM2S channel (a third channel does not exist) and routes by
+# a packet id to IT3's free S2MM channel. Nothing is allocated without it.
+PLANE4_DUMP = os.environ.get("PLANE4_DUMP") == "1"
+P4_DUMP_PKT = 12
+P4_DUMP_BYTES = P4_BYTES - P4_CODE_OFF         # 4224: the K pass buffer
+
+
 class RoPE(AIE_CT_IP):
     """q/k RMSNorm and partial rotary, L_TOKENS tokens per invocation.
 
@@ -70,8 +86,12 @@ class RoPE(AIE_CT_IP):
         self.kv_in_ty = np.ndarray[(self.DK + self.DV,), self.dtype]
         comment_print(f"DQ: {self.DQ}, DK: {self.DK}, DV: {self.DV}, DQ_PADDED: {self.DQ_PADDED}")
         self.q_ty = np.ndarray[(self.DQ_PADDED,), self.dtype]
-        self.k_ty = np.ndarray[(self.DK,), self.dtype]
-        self.v_ty = np.ndarray[(self.DV,), self.dtype]
+        if PLANE4:
+            self.k_ty = np.ndarray[(P4_BYTES,), np.dtype[np.int8]]
+            self.v_ty = np.ndarray[(P4_BYTES,), np.dtype[np.int8]]
+        else:
+            self.k_ty = np.ndarray[(self.DK,), self.dtype]
+            self.v_ty = np.ndarray[(self.DV,), self.dtype]
 
         # L_TOKENS cos|sin pairs, then the two per-head norm weights. The L = 1
         # design sized this ROPE_DIM and put the weights straight after; both the
@@ -108,6 +128,19 @@ class RoPE(AIE_CT_IP):
         self.q_pass_lock = aie.lock(self.ct, lock_id = 10, init = 0)
         self.k_pass_lock = aie.lock(self.ct, lock_id = 11, init = 0)
         self.v_pass_lock = aie.lock(self.ct, lock_id = 12, init = 0)
+        # Plane4: three ordering credits shared by the eight per-pass transfers
+        # (all on one MM2S channel, so the chain itself serialises them).
+        self.p4_p1 = aie.lock(self.ct, lock_id = 13, init = 0)
+        self.p4_p2 = aie.lock(self.ct, lock_id = 14, init = 0)
+        self.p4_p3 = aie.lock(self.ct, lock_id = 15, init = 0)
+        if PLANE4_DUMP:
+            # 11/12 are the production k/v pass locks, unused under PLANE4, so
+            # the tap reuses them instead of claiming two more ids (16 total).
+            self.dump_ready = self.k_pass_lock
+            self.dump_prod  = self.v_pass_lock
+            self.dump_buffer = ctx.buffer(tile = self.located_tile,
+                                          dtype = np.ndarray[(P4_DUMP_BYTES,), np.dtype[np.int8]],
+                                          name = f"rope_dump_{self.ct_row}_{self.ct_col}")
 
         # q leaves in one packet per attention CU. A CU owns one kv head, so its
         # slice is that head's padded GQA group, contiguous because the padding
@@ -146,7 +179,11 @@ class RoPE(AIE_CT_IP):
                       f"k pkt ids {self.k_pkt_base}..{self.k_pkt_base + self.num_attn_columns - 1}, "
                       f"v pkt ids {self.v_pkt_base}..{self.v_pkt_base + self.num_attn_columns - 1}")
 
-        self.rope = ctx.func(link_with[:-2], [self.q_ty, self.k_ty, self.v_ty, self.q_in_ty, self.kv_in_ty, self.rope_ty]) # sometimes rope_phi4.o
+        rope_args = [self.q_ty, self.k_ty, self.v_ty, self.q_in_ty,
+                     self.kv_in_ty, self.rope_ty]
+        if PLANE4_DUMP:
+            rope_args += [np.ndarray[(P4_DUMP_BYTES,), np.dtype[np.int8]]]
+        self.rope = ctx.func(link_with[:-2], rope_args)
 
         self.__call__()
 
@@ -154,7 +191,12 @@ class RoPE(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                self.rope(self.q_buffer, self.k_buffer, self.v_buffer, self.q_in_buffer, self.kv_in_buffer, self.rope_buffer)
+                if PLANE4_DUMP:
+                    self.rope(self.q_buffer, self.k_buffer, self.v_buffer,
+                              self.q_in_buffer, self.kv_in_buffer,
+                              self.rope_buffer, self.dump_buffer)
+                else:
+                    self.rope(self.q_buffer, self.k_buffer, self.v_buffer, self.q_in_buffer, self.kv_in_buffer, self.rope_buffer)
 
         @aie.mem(self.ct)
         def mem_dma_body(block):
@@ -206,7 +248,8 @@ class RoPE(AIE_CT_IP):
                     aie.next_bd(block[20 + (cu + 1) % self.num_attn_cus_total])
 
             with block[4]:
-                s2 = aie.dma_start(aie.DMAChannelDir.MM2S, 1, dest = block[5], chain = block[9])
+                s2 = aie.dma_start(aie.DMAChannelDir.MM2S, 1, dest = block[5],
+                                   chain = block[9])
 
             # k then v, alternating, one pair per token -- but each split by kv
             # head across the two attention columns' shims, and now by *plane*
@@ -243,33 +286,71 @@ class RoPE(AIE_CT_IP):
             # -- it does not know which master port a packet came from. Reusing
             # 0 and 1 here made id 0 ambiguous at column 4 between a qk core and
             # the shim, and the q that never arrived stalled every CU.
-            with block[5]:
-                lock_acquire(self.k_cons_lock, 1)
-                aie.dma_bd_packet(0, self.k_pkt_base + 0)
-                aie.dma_bd(self.k_buffer, offset = 0, len = self.kv_col_width)
-                lock_release(self.k_pass_lock, 1)
-                aie.next_bd(block[6])
+            if PLANE4:
+                # Four transfers per plane, once per pass: column 0 codes,
+                # column 1 codes, column 0 rms, column 1 rms. Same channel and
+                # the same packet id per column, so each destination shim sees
+                # its codes before its rms. The kernel releases four credits on
+                # each 'cons' lock, so every BD takes one.
+                # Codes: 2 KiB per column. Rms: one 32-B transfer per head,
+                # 4-B slots, so every destination offset stays word-aligned.
+                # One 2112-B transfer per column per plane (codes then rms),
+                # so the whole pass is four BDs: the plane's append descriptors
+                # split each transfer into its code and rms BDs in order.
+                p4_k = [(self.k_pkt_base + 0, P4_CODE_OFF, P4_COL),
+                        (self.k_pkt_base + 1, P4_CODE_OFF + P4_COL, P4_COL)]
+                for i, (pkt, off, ln) in enumerate(p4_k):
+                    with block[5 + i]:
+                        lock_acquire(self.k_cons_lock if i == 0 else self.p4_p1, 1)
+                        aie.dma_bd_packet(0, pkt)
+                        aie.dma_bd(self.k_buffer, offset = off, len = ln)
+                        lock_release(self.p4_p1 if i == 0 else self.k_prod_lock, 1)
+                        aie.next_bd(block[7] if i == 1 else block[6])
+                p4_v = [(self.v_pkt_base + 0, P4_CODE_OFF, P4_COL),
+                        (self.v_pkt_base + 1, P4_CODE_OFF + P4_COL, P4_COL)]
+                for i, (pkt, off, ln) in enumerate(p4_v):
+                    with block[7 + i]:
+                        lock_acquire(self.v_cons_lock if i == 0 else self.p4_p2, 1)
+                        aie.dma_bd_packet(0, pkt)
+                        aie.dma_bd(self.v_buffer, offset = off, len = ln)
+                        lock_release(self.p4_p2 if i == 0 else self.v_prod_lock, 1)
+                        aie.next_bd((block[24] if PLANE4_DUMP else block[5])
+                                    if i == 1 else block[8])
+                if PLANE4_DUMP:
+                    with block[24]:
+                        lock_acquire(self.dump_ready, 1)
+                        aie.dma_bd_packet(0, P4_DUMP_PKT)
+                        aie.dma_bd(self.dump_buffer)
+                        lock_release(self.dump_prod, 1)
+                        aie.next_bd(block[5])
+            else:
+                with block[5]:
+                    lock_acquire(self.k_cons_lock, 1)
+                    aie.dma_bd_packet(0, self.k_pkt_base + 0)
+                    aie.dma_bd(self.k_buffer, offset = 0, len = self.kv_col_width)
+                    lock_release(self.k_pass_lock, 1)
+                    aie.next_bd(block[6])
 
-            with block[6]:
-                lock_acquire(self.k_pass_lock, 1)
-                aie.dma_bd_packet(0, self.k_pkt_base + 1)
-                aie.dma_bd(self.k_buffer, offset = self.kv_col_width, len = self.kv_col_width)
-                lock_release(self.k_prod_lock, 1)
-                aie.next_bd(block[7])
+                with block[6]:
+                    lock_acquire(self.k_pass_lock, 1)
+                    aie.dma_bd_packet(0, self.k_pkt_base + 1)
+                    aie.dma_bd(self.k_buffer, offset = self.kv_col_width, len = self.kv_col_width)
+                    lock_release(self.k_prod_lock, 1)
+                    aie.next_bd(block[7])
 
-            with block[7]:
-                lock_acquire(self.v_cons_lock, 1)
-                aie.dma_bd_packet(0, self.v_pkt_base + 0)
-                aie.dma_bd(self.v_buffer, offset = 0, len = self.kv_col_width)
-                lock_release(self.v_pass_lock, 1)
-                aie.next_bd(block[8])
+                with block[7]:
+                    lock_acquire(self.v_cons_lock, 1)
+                    aie.dma_bd_packet(0, self.v_pkt_base + 0)
+                    aie.dma_bd(self.v_buffer, offset = 0, len = self.kv_col_width)
+                    lock_release(self.v_pass_lock, 1)
+                    aie.next_bd(block[8])
 
-            with block[8]:
-                lock_acquire(self.v_pass_lock, 1)
-                aie.dma_bd_packet(0, self.v_pkt_base + 1)
-                aie.dma_bd(self.v_buffer, offset = self.kv_col_width, len = self.kv_col_width)
-                lock_release(self.v_prod_lock, 1)
-                aie.next_bd(block[5])
+                with block[8]:
+                    lock_acquire(self.v_pass_lock, 1)
+                    aie.dma_bd_packet(0, self.v_pkt_base + 1)
+                    aie.dma_bd(self.v_buffer, offset = self.kv_col_width, len = self.kv_col_width)
+                    lock_release(self.v_prod_lock, 1)
+                    aie.next_bd(block[5])
 
             with block[9]:
                 s3 = aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest = block[10], chain = block[11])

@@ -96,6 +96,15 @@ struct attn_rtp_addresses {
     /// that value when FLM_TQ4_VERIFY is set.
     uint32_t qk = 57344;   ///< RTP_L_attn_qk_core_{2,4}_{4,5}
     uint32_t kv = 36864;   ///< RTP_L_attn_kv_core_{3,5}_{4,5}
+
+    /// The 4-bit plane's verify build (FLM_TQ4_PLANE4=1). Its layout adds the
+    /// rms streams and the expand scratch, so both words move and the values
+    /// are only meaningful once that bitstream has been built: the build writes
+    /// them to `xclbins/rtp_addresses.txt`. They are passed in as
+    /// `FLM_Q38_PLANE4_RTP="<qk>:<kv>"` rather than hard-coded, because a
+    /// guessed address is a hang, not an error; the throw here is the guard
+    /// that keeps an unset value from reaching a dispatch.
+    static attn_rtp_addresses plane4_from_env();
 };
 
 // ==========================================================================

@@ -17,6 +17,8 @@
 
 #include "common/cpu_ref_common.hpp"        // cpu_ref::safetensors, cpu_ref::q38
 #include "verify/npu/q4nx.hpp"
+#include "verify/npu/tq4.hpp"               // qwen38::tq4::plane4()
+#include "verify/npu/tq4_plane4.hpp"        // qwen38::tq4::plane4_layout
 
 #include <cstdint>
 #include <cstring>
@@ -228,6 +230,32 @@ struct attn_layout {
     /// Must be a multiple of PREFILL_CHUNK; build() asserts it.
     int MAX_L = MAX_L_LIMIT;
 
+    // --- the 4-bit plane (FLM_TQ4_PLANE4=1), arg 4 as well ------------------
+    /// **A second, optional format for the SAME buffer argument.**  When this
+    /// is set the verify/decode path addresses the KV BO as the true 4-bit
+    /// plane of `verify/npu/tq4_plane4.hpp`: a K plane and a V plane, each a
+    /// sequence of 16-key groups whose per-column chunk interleaves 4096 B of
+    /// codes and 64 B of rms (1040 B per key, 4.0625 bit/element).
+    /// `kv_cache_size`, `k_at()`/`v_at()` and the plane rows
+    /// keep their bf16 meaning, because the **prefill** core is still the bf16
+    /// baseline: the engine holds a bf16 staging BO (`kv_cache_size`) through
+    /// prefill and packs it once into `plane4_words()` before the first verify
+    /// dispatch.  See verify/npu/attn_layer.hpp's to_packed().
+    ///
+    /// `p4` is only meaningful when `plane4` is true; build() fills it.
+    bool plane4 = false;
+    qwen38::tq4::plane4_layout p4;
+    /// FLM_PLANE4_DUMP: the rope tap writes the pass buffer into the x BO at
+    /// `x_words`; the sequence posts the S2MM BD and the engine dumps it.
+    bool rope_dump = false;
+    static constexpr size_t ROPE_DUMP_WORDS = 4224 / sizeof(uint16_t);   // 2112 (K pass buffer)
+
+    /// The 4-bit BO, in bf16 elements -- the unit `buffer<bf16>` is sized in.
+    /// MAX_L * 1040 bytes, so exactly half that many elements.
+    size_t plane4_words() const { return p4.total / sizeof(uint16_t); }
+    /// Bytes per key of the 4-bit plane (1040).
+    size_t plane4_key_bytes() const { return p4.bytes() / (size_t)MAX_L; }
+
     // --- arg 0: | x | o | down | h2 |, each L_TOKENS x D --------------------
     // One buffer; the sequence reaches every region through x_arg_id. h2 is
     // what the layer produces. o and down are diagnostics the shipped sequence
@@ -402,6 +430,20 @@ struct attn_layout {
             throw std::runtime_error("one BD writes both k and v; "
                                      "they have to be the same width");
         t.kv_cache_size = 2 * (size_t)t.MAX_L * static_cast<size_t>(t.DK);
+
+        // **The optional 4-bit plane.** Same BO argument, different layout:
+        // two planes of [t/16][col][codes 4096 | rms 64], 520 B/key each. The
+        // bf16 size above
+        // stays the *staging* size -- prefill runs on the base bf16 core and
+        // its k|v rows live there until to_packed() compresses them. Keeping
+        // the two numbers apart is what lets every descriptor and every
+        // read_rows()/write_rows() caller keep its current meaning: the bf16
+        // staging is laid out exactly as before, and only the verify dispatch
+        // and the replay speak the 4-bit addresses.
+        t.plane4 = qwen38::tq4::plane4();
+        t.rope_dump = t.plane4 && qwen38::tq4::plane4_dump();
+        if (t.plane4)
+            t.p4 = qwen38::tq4::plane4_layout::build((size_t)t.MAX_L);
 
         // **The cap.** See MAX_L_LIMIT. The prefill kv broadcast walks the
         // deepest pass's whole reach in PREFILL_CHUNK-row blocks, so the bound
