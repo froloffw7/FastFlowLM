@@ -224,6 +224,30 @@ ping-pong записей), `_receive_kv_cache` в engine (RoPE-producer и по�
 `attn_layer.hpp`.  Secondary golden: production `attn_kv`/`attn_fv` —
 эталон, независимый CPU-golden — только cross-check.
 
+### 6.2 Replay-repeat (2026-12-12) -- PASS
+
+Реальные дескрипторы production `_replay_kv_cache` (16-bit) и их packed-
+аналог, проверенный на 3 полных чанках, partial и 2 чанках (0 bad):
+
+```
+codes K: elem 1, bd_0, sizes {8, chunks, 16, 256}, strides {0, 8192, 512, 1}
+codes V: elem 1, bd_1, same
+rms K  : elem 1, bd_2, sizes {8, chunks, 1, 64},  strides {0, 128, 0, 1}
+rms V  : elem 1, bd_3, same
+out    : elem 1, bd_4, sizes {1, records, 129, 64}, strides {0, 8256, 64, 1}
+```
+
+- `sizes[0]=8`, `strides[0]=0` -> queue repeat 7; `L[0]=ctx+8`;
+- порядок записей — token-major, chunk-minor;
+- CT: два code-буфера (2 KiB) + 4 x 1-KiB S2MM BD; rms — один буфер;
+- output: два буфера, один BD с record-измерением `{1,records,129,64}`;
+- старая 2-chunk аномалия: K и V висели на одном `bd_0` (BD-регистр shim
+  общий, V перезаписывал K до repeat) + один CT code-буфер.  Production
+  использует bd_0 K / bd_1 V, и spike теперь тоже.
+
+Осталось: >1023-chunk split (4 BD-пары), `_receive_kv_cache` RoPE-
+producer/полная запись плоскости, RTP-lock, engine-интеграция.
+
 ## 7. Риски и подводные камни
 
 1. **DMA-геометрия — риск №1.** Отказ Session 2 не был объяснён: «все 160/256-B плоскости отдавали один внутренний элемент, инвариантно к shim/MT dims». По документированным правилам (кратность 8 B, ≤1024 B) 128 B и 256 B *законны*, значит причина была в другом (скорее всего порядок dims в `aie.dma_bd` не совпал с порядком прихода потока — ровно то, что разобрано в §3). Если M1 провалится и причина не найдётся за 2 дня — **откат на 8-битные коды (256 B/ключ, 2×)**: геометрия почти совпадает с сегодняшней bf16-плоскостью, риск падает на порядок, выигрыш памяти 2×, и его можно получить до 4-битного шага.
