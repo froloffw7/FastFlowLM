@@ -387,6 +387,44 @@ __attribute__((noinline)) void expand_codes(const uint8_t* __restrict codes,
     }
 }
 
+/// 2 KiB of packed codes -> 8 KiB bf16 in the **V tile layout**.
+///
+/// `expand_codes` above writes the K tile, `[db8=32][key=16][8 dims]`, which is
+/// what `_attn_qk` walks: it transposes keys 0..7 and 8..15 of one dim block.
+/// `attn_fv` does not -- it walks v in half-chunk planes,
+/// `[half=2][db8=32][key=8][8 dims]`, with the key half at `+size_B*colQ`, and
+/// `attn_kv` accumulated into the same y as the 16-bit path.  That is the
+/// layout the V4 memtile's `v_order` produces and the one the one-CT scoring
+/// probe's `expand_v_tile_` writes; feeding it `expand_codes`' K order instead
+/// pairs each output dim block with the wrong source block *and* the wrong key
+/// half, which reads as an attenuated, directionless attention output (layer 3
+/// h2 rms 0.2409 against V4's 0.3398, cosine 0.9933).
+///
+/// Byte `b` of key `t`'s 8-B group holds dims `16g+2b` (low nibble) and
+/// `16g+2b+1` (high nibble); head 0's keys 0..7 fill the first half, keys 8..15
+/// the second.
+__attribute__((noinline)) void expand_codes_v(const uint8_t* __restrict codes,
+                                              bf16* __restrict out) {
+    constexpr int DB16 = DIM / 16;             // 16 groups of 16 dims
+    constexpr int HALF = (DIM / 8) * 64;       // 2048 bf16: keys 0..7 of one half
+    uint16_t* out16 = (uint16_t*)out;
+    for (int g = 0; g < DB16; g++) {
+        for (int t = 0; t < 16; t++) {
+            const uint8_t* key = codes + g * (16 * 8) + t * 8;
+            const int half = t >> 3;
+            const int k8 = t & 7;
+            for (int b = 0; b < 8; b++) {
+                const uint8_t v = key[b];
+                const int db8 = 2 * g + (b >> 2);
+                const int base = half * HALF + db8 * (8 * 8) + k8 * 8 +
+                                 ((b & 3) * 2);
+                out16[base + 0] = CB4_BITS[v & 0xF];
+                out16[base + 1] = CB4_BITS[v >> 4];
+            }
+        }
+    }
+}
+
 /// Pack one 256-dim bf16 row into 128 B of codes + its u16 rms.
 /// Mirrors the host `pack_row_k4`: rms of the row, normalise, rotate with
 /// `to_domain`, nearest centroid, low nibble = even dim.

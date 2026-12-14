@@ -109,7 +109,9 @@ void attn_kv(
         int8_t *rms_in = is_svc_ping ? rms_ping : rms_pong;
         const aie::vector<bf16, 16> rms =
             tq4aie::rms16_plane4((const uint16_t*)rms_in);
-        tq4aie::expand_codes((const uint8_t*)codes, v_scratch);
+        // attn_fv walks V as [half][db][key8][8], not the K tile order -- see
+        // expand_codes_v's comment.
+        tq4aie::expand_codes_v((const uint8_t*)codes, v_scratch);
 
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         calculate_l(s, c, l);
