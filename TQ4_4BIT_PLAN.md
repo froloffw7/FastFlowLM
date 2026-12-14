@@ -12,6 +12,10 @@ staging, replay/append-дескрипторы и флаг `FLM_TQ4_PLANE4=1` в�
 default V4 не изменён (512 exact byte-identical, 4.05 tps).  Блокер —
 plane4-xclbin: у shim по 2 MM2S-канала на колонку, а packed replay требует
 4 потока (K/V codes + K/V rms); см. отчёт M3_PLANE4_ENGINE_REPORT.md.
+M6 (2026-12-14): финальная валидация plane4 пройдена, см. §6.3 (M6) — **GO
+функционально, с остатком по памяти**: сам формат 1056 B/ключ (3.88×),
+но движок пока держит и bf16 staging BO (5152 B/ключ, 1.26× V4); см.
+§8 и остатки.
 Источник: анализ кода и сгенерированного MLIR, Session 10.
 
 ## 0. Вердикт
@@ -265,22 +269,45 @@ producer/полная запись плоскости, RTP-lock, engine-инте
 8. **bf16 base path.** Всё новое — под `if TQ4:` в IRON и `#if defined(TQ4_KV)` в kernel'ах; после `rm -rf build` diff `input_with_addresses.mlir` против сохранённого base-копии (уже дважды ловили stale dataflow).
 9. **Пропускная способность распаковки.** Число lookup'ов не падает (128 итераций × 32 полосы на тайл). Возможный выигрыш — LUT с 8-битным ключом (2 кода за lookup) или 8-ключевые блоки; если Peano и это развернёт в selects — скорость останется прежней, и тогда единственный смысл формата = память.
 
-## 8. Ожидаемый выигрыш
+## 8. Итог M6 (2026-12-14): ожидаемо vs измерено
 
-| | bf16 / сегодняшний TQ4-слот | 4-битная плоскость |
-|---|---|---|
-| байт на ключ на слой | 4096 | 1040 |
-| бит/элемент | 16 | 4.0625 |
-| 16 слоёв @ 8k | 512 MiB | 130 MiB |
-| 16 слоёв @ 16k | 1.0 GiB | 260 MiB |
-| 16 слоёв @ 32k | 2.0 GiB | 520 MiB |
-| 16 слоёв @ 130944 | 8.0 GiB | 2.0 GiB |
-| DDR на один verify-проход @8.4k | ~556 MB | ~139 MB |
-| verify/row (сегодня 192 ms, bf16 123 ms) | — | **ожидаемо 130–160 ms** (минус ~96 ms/token `slot_rms16`, минус 4× байт; плюс необязательный лишний проход по scratch) |
-| prefill | 94–100 tps (hybrid bf16) | **без изменений** (bf16-ядро + один пасс паковки) |
-| decode @32k–100k | replay упирается в KV-поток | 4× меньше байт — единственное место, где ждём реального ускорения |
+| | bf16 / TQ4-слот (V4) | plane4: форматный BO | plane4: движок сейчас (staging + plane) |
+|---|---|---|---|
+| байт на ключ на слой | 4096 | **1056** (3.88× меньше) | **5152** (1.26× V4) |
+| бит/элемент | 16 | 4.125 (128 B коды + 4 B rms-слот) | — |
+| 16 слоёв @ 8.4k (8426) | 526.6 MiB | 135.8 MiB | 662.4 MiB |
+| 16 слоёв @ 16k | 1024 MiB | 264 MiB | 1288 MiB |
+| 16 слоёв @ 32k | 2048 MiB | 528 MiB | 2576 MiB |
+| 16 слоёв @ 130944 | 8184 MiB | 2110 MiB | 10294 MiB |
+| verify/row @ 8.4k (exact-512 / 1542) | 193.9 / 195.0 ms | **201.0 / 205.2 ms** (+3.7 / +5.2%) | — |
+| decode @ 8.4k (exact-512 / 1542) | 4.08 / 4.01 tps | **3.92 / 3.81 tps** (−4.9%) | — |
+| prefill @ 8.4k | 99.9 tps | 100.0 / 99.9 tps (нейтрально) | — |
+| decode @ 32k (lookup drafter) | V4 флаг-off: 0.13 tps, `KIWI//////` | **0.26–0.30 tps**, `KIWI-7391` / стих | — |
+| acceptance @ 8.4k (MTP) | 6.10 / 6.10 | 6.10 / 6.06 | — |
+| acceptance @ 32k (lookup) | — | 2.00 (hit 100% / 44.4%) | — |
 
-Итог: **3.94× памяти, качество без изменений, decode −15…−30% (в основном за счёт rms), prefill нейтрально.** Если цель — именно скорость decode, дешевле сначала сделать «альтернативу A»: оставить 16-битные слоты, но вынести rms в непрерывный заголовок тайла (1–2 сессии, возвращает те же ~96 ms/token без всякой DMA-хирургии) — и только потом решать, нужна ли 4-битная плоскость ради памяти.
+**Ключевой остаток (blocker для заявления «память 3.9×»).** Формат
+`cache4_` действительно 1056 B/ключ = 3.88× меньше bf16, и хост-гейт
+печатает `plane=8.49 MiB (1056 B/key)` на 8426 строках. Но движок в
+`npu_attn_layer` выделяет **оба** BO — bf16 staging `cache_`
+(`MAX_L*4096 B`) и `cache4_` (`MAX_L*1056 B`), а `to_packed()` после
+паковки не освобождает `cache_` (во всём движке нет `cache_.release()`;
+`_ensure_staging()` умеет пересоздать его, но освобождения нет).
+Фактическая occupancy KV BO = 5152 B/ключ = **1.26× V4**, не 3.9×
+меньше. Замер `VmSize` после загрузки при `-c 12288` (`MAX_L=16384`):
+plane4 `39 065 932 kB` против V4 `38 787 628 kB` (**+272 MiB**;
+ожидаемо +264 MiB BO + выравнивание). VmRSS у обоих ~17.04 GB (веса).
+Чтобы получить обещанные 3.88×, нужно освобождать staging BO после
+`to_packed()` (и пересоздавать через `_ensure_staging()`/`to_bf16()`);
+это небольшой фикс вне M6 (код в M6 не менялся).
+
+Итог: **качество и края — без регрессий** (exact-512 `0e6395ad` и
+exact-1542 `14501c87` byte-identical V4; 32k промпт `KIWI-7391` + стих;
+Count 12×12 всё ещё плывёт — near-tie), **prefill нейтрален, decode на
+8.4k +4–5% медленнее V4**, на 32k plane4 вдвое быстрее и корректнее
+V4. Форматная память 3.88× достигнута, фактическая память движка пока
+хуже V4 из-за удержанного staging BO. **GO** для функционального слоя;
+**NO-GO** для заявления о выигрыше памяти до освобождения staging BO.
 
 ## 9. Альтернативы, если M1 не пройдёт
 
@@ -485,3 +512,89 @@ bf16 (`read_rows`/`write_rows`), но два дефекта убраны:
 берётся после prefill (bf16 staging), поэтому ветка `read_rows` из
 плоскости иначе не исполняется. Он только делает плоскость актуальной
 перед чтением; байты те же.
+
+**M6: финальная валидация plane4 (2026-12-14).** Пакет
+`/tmp/opencode/flm_p3` (xclbin plane4 `47dfc31f`, V4 `66687b82`, lib
+`cabf2d61`; RTP 43008/20768), все прогоны **без**
+`FLM_Q38_PLANE4_RTP`; лог загрузки каждый раз печатал
+`attention_layer_plane4.xclbin, RTP qk 43008, kv 20768` без WARNING.
+Сборка/чеки:
+
+| гейт | результат |
+|---|---|
+| engine clean build: `FLM_USE_HRX=1 make clean && make -j8 CXX=g++-15` | ok, `libqwen3_8mtp_npu.so` md5 `cabf2d61` (= пакет), 1 878 992 B |
+| `devkit_check.py` | ok (158 units/205 artifacts, 61 models, 62 NPU models/354 kernels, rtp lock 35 stanzas, Bsymbolic 37) |
+| `test_devkit_*.py` | 349 tests OK |
+| host `tq4_plane4_test` | M2 GATE PASS; 8426 rows = 8.49 MiB (1056 B/key), pack 74.5 ms / unpack 27.1 ms best-of-3 (K+V) |
+| default V4 (`FLM_TQ4_PLANE4=0`) | `391`, `2 + 2 = 4.`+`BANANA`, `Paris`, Count 1..12, exact-512 `0e6395ad`, RTP 57408/36864 |
+| non-TQ base (`-c 12288`, base xclbin `a14b3226`, RTP 57344/36864) | `391`, `2 + 2 = 4.`+`BANANA`, `Paris`, Count 1..12, exact-512 `0e6395ad`, verify 120.2 ms/row, decode 6.30 tps @8.4k |
+
+Качество (plane4 vs V4, `FLM_SPEC_PROFILE=1`):
+
+| запрос | plane4 | V4 (флаг off) |
+|---|---|---|
+| `17*23` | `391` | `391` |
+| BANANA | `2 + 2 is 4.` + `BANANA` | `2 + 2 = 4.` + `BANANA` (оба верны) |
+| Paris | `Paris` | `Paris` |
+| стих (sea) | 4 строки, когерентно | 4 строки, когерентно |
+| Count 1..12 | `1 2 3 4 5 5 7 7 9 9 11 12` | `1 2 3 4 5 6 7 8 9 10 11 12` |
+| 8.4k exact-512 (фреш) | md5 **`0e6395ad`** | md5 **`0e6395ad`** |
+| 8.4k exact-1542 (фреш) | md5 **`14501c87`** | md5 **`14501c87`** (тот же, что 11.12) |
+| 32k промпт `lp_32760` | `KIWI-7391` | V4: `KIWI//////` (0.13 tps, наблюдение) |
+| 32k промпт 32041 tok + вопрос+стих | `KIWI-7391` + 2 строки стиха | — |
+
+Перф @8.4k (`FLM_SPEC_PROFILE=1`, свежий сервер на запрос, MTP head,
+capacity 12288, `MAX_L=16384`):
+
+| run | prefill | decode | MTP acceptance | verify |
+|---|---|---|---|---|
+| plane4 exact-512 | 84.28 s / 99.98 tps | 130.61 s / 3.92 tps | 6.10 / 87.1% | 201.0 ms/row (576 rows) |
+| V4 exact-512 | 84.27 s / 99.99 tps | 125.58 s / 4.08 tps | 6.10 / 87.8% | 193.9 ms/row (572 rows) |
+| plane4 exact-1542 | 84.36 s / 99.88 tps | 404.51 s / 3.81 tps | 6.06 / 86.6% | 205.2 ms/row (1744 rows) |
+| V4 exact-1542 | 84.47 s / 99.75 tps | 384.78 s / 4.01 tps | 6.10 / 87.1% | 195.0 ms/row (1736 rows) |
+| non-TQ base exact-512 | 84.24 s / 100.03 tps | 81.32 s / 6.30 tps | 6.18 / 89.2% | 120.2 ms/row (626 rows) |
+
+32k/16k (`-c 32768` / `-c 16384`; capac. `MAX_L=36864/20480`, MTP head
+отключён по 16384-row cap — работает lookup drafter):
+
+| прогон | prefill | decode | lookup acceptance | verify |
+|---|---|---|---|---|
+| plane4 `lp_32760` (32760 tok) | 354.96 s / 92.29 tps | 30.68 s / 0.26 tps | 2.00, hit 100% | 2264.4 ms/row (3 rows) |
+| plane4 32k poem (32041 tok, 27 out) | 348.07 s / 92.05 tps | 89.02 s / 0.30 tps | 2.00, hit 44.4% | 940.9 ms/row (11 rows) |
+| plane4 `lp_16368` (8 out) | 164.47 s / 99.52 tps | 13.07 s / 0.61 tps | 2.00, hit 100% | 745.6 ms/row (3 rows) |
+| plane4 `lp_16376` (8 out) | 164.22 s / 99.72 tps | 13.04 s / 0.61 tps | 2.00, hit 100% | 746.0 ms/row (6 rows) |
+| V4 `lp_32760` | 354.60 s / 92.39 tps | 62.11 s / 0.13 tps | (нет breakdown) | — |
+
+Краевые:
+
+| гейт | результат |
+|---|---|
+| >16k split: real 16368 / 16376 (`-c 16384`) | 1024 chunks, 2 ranges/stream, 1 group (`ctx 16368` в логе); оба `KIWI-7391`, вместе покрывают все 16 `ctx%16`; без hang |
+| >16k split: real 32760 (`-c 32768`) | 2048 chunks, **3 ranges/stream, 2 groups**; `KIWI-7391` |
+| split-hook `BD_CHUNKS=4`, `-c 512` | ctx 63/72: 5 chunks, 2 ranges/stream; `KIWI-7391` на обоих; `391`, `BANANA` |
+| prefix после prefill (save из bf16 staging) | cold A2 = `KIWI-7391` (md5 `724f7802`), warm A2 hit 1800 = тот же md5; слот 1 boundary 1800 tok, 299 MiB |
+| prefix после decode (`FLM_Q38_STATE_FROM_PLANE=1`, `read_rows` из плоскости) | cold = warm = `KIWI-7391`, md5 `724f7802`; лог `(format bf16, cache plane4)` |
+| grow/MAX_L (`-c 512` → `/set ctx-len 12288`, temp 0) | «Context grown to 16384; caches were resized in place and keep their contents»; `391` → `391` |
+| env `FLM_Q38_PLANE4_RTP` | не задавался ни в одном прогоне; RTP 43008/20768 из зашитых констант |
+
+Сравнение с 0.14-логом (`/tmp/opencode/mtp_014.log`, 2026-12-05, stock
+0.14, промпт 8044, capacity 16000, MTP head): prefill 96.49 tps, decode
+2.82 tps, acceptance 2.31 / 33.3% — другой промпт/емкость/драфтер; по
+преффилу наш plane4 нейтрален (~100 tps), decode/MTP на 8.4k выше.
+`decode_window()` не менялся (32768); отдельная перепроверка кроссовера
+выше 32k и 100k-цикл в M6 не входили. Логи:
+`/tmp/opencode/m6/` (`p4q_server.log`, `p4e512_server.log`,
+`p4e1542_server.log`, `v4q_server.log`, `v4e512_server.log`,
+`v4e1542_server.log`, `base_server.log`, `m6_16k_server.log`,
+`m6_32k_server.log`, `m6_split_hook_server.log`, `prefix_*.log`,
+`grow.log`, `build_hrx.log`, `devkit_check.log`, `test_devkit.log`,
+`tq4_plane4_test.log`, `rss_*_server.log`).
+
+**Вердикт M6: GO (функционально) + обязательный остаток по памяти.**
+Plane4-слот можно использовать: quality/края/сборка/devkit зелёные,
+V4/base не тронуты, exact-512/1542 byte-identical, prefill нейтрален,
+на 32k plane4 работает и вдвое быстрее V4; на 8.4k decode +4–5% медленнее
+V4. Остатки: (P0) освободить bf16 staging BO после `to_packed()` — сейчас
+фактическая KV occupancy 5152 B/key = 1.26× V4 вместо 3.88× меньше;
+(P2) Count 12×12 near-tie drift; (P2) decode_window/100k не пересчитаны;
+BANANA-текст отличается (`is` vs `=`) без потери смысла.
