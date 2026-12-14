@@ -818,3 +818,230 @@ answers (393, different poem), which proves the V path is exercised.
 Artifacts: `tools/tq4_v4_probe.cpp` (the numerical probe).  The package
 `/tmp/opencode/flm_tq` now carries the V4 pair: xclbin 462634 B, engine
 1810200 B.
+
+---
+
+## Session 12/13 (2026-12-14): plane4 — 4-bit format, productionization, final exact A/B vs 0.14
+
+### Format as built
+
+The real 4-bit KV plane is packed per layer in 16-key groups.  Each group has
+two 2-head columns: 4096 B of 4-bit codes (`[key16][head2][128 B]`, low nibble
+= even dim) followed by 128 B of rms (one **4-byte word slot per key/head**,
+u16 in the low half: 64 B per head, 2 heads):
+
+```
+column = codes 4096 B | rms 128 B          -> 4224 B per 16-key chunk
+group  = 2 columns                          -> 8448 B per 16 keys
+plane  = MAX_L * 528 B; K + V = 1056 B/key  -> 4.125 bit/element
+```
+
+1056 B/key is **3.88x smaller** than the 4096 B/key bf16 / V4-slot cache
+(8426 rows = 8.49 MiB per layer, 135.8 MiB for 16 layers vs 526.6 MiB for
+V4).  The earlier Fix-A layout was 1040 B/key with a 2-B rms field
+(4160 B/chunk, 8320 B/group), which is the `4160` in the chunk pair
+`4160/4224 B`; it is gone.
+
+### Bugs found and fixed on the way
+
+- **Word-aligned DMA (rms slot).** `npu_dma_memcpy_nd(elem_size=1)` folds
+  offsets/strides to 32-bit words (`>>2`).  With the 2-B rms slot, ragged
+  appends at `ctx % 16` = 9 or 15 dropped bytes (probe: 36/32 bad, e.g.
+  18 B -> 16 B) and the model degraded after ~6 tokens.  Making the rms slot
+  one 4-B word (`4224`-B chunk, `8448`-B group, `rms_at = group + (h/2)*4224
+  + 4096 + (h%2)*64 + (t%16)*4`) makes every per-key offset and run
+  word-aligned; append probe is byte-exact for `ctx%16` 0/8/9/14/15.
+- **V tile layout (`expand_codes_v`).** `attn_kv` expanded V codes with
+  `expand_codes`, which writes the **K** geometry `[db8=32][key16][8]`, while
+  `attn_fv` reads V as `[half=2][db8][key8][8]` (same as the V4 memtile
+  `v_order`).  Each output dim block took source blocks `j/2` and `j/2+16`
+  instead of `j`, flattening attention (layer-3 h2 matched the "V = 0" row).
+  New `expand_codes_v` writes the V geometry: layer-3 `Y cos` 0.99334 ->
+  **0.99993** (ctx 25..45 0.99987..0.99997), BANANA fixed, exact-512
+  byte-identical.  The CT expand was then vectorised (one `uint32` load,
+  four lookups in a 1 KiB compile-time byte -> centroid-pair table, 256-bit
+  stores): 8.4k verify 336.9 -> **200.2 ms/row** (V4 193.8), exact-512
+  unchanged.
+- **`nearest_code` rounded up.** The verify/rope kernel's binary search was
+  a `lower_bound`, so device-packed decode rows differed from the host
+  packer on 49.6% of dimensions (SNR 20.25 -> 14.54 dB).  Adding the
+  comparison with the previous centroid matches the host `tq4::nearest`
+  (0 differences on 512k values, kernel SNR 20.25 dB).
+- **CB4 bf16 table.** The kernel's float `CB4` was the Lloyd-Max fit rounded
+  to 5 digits, up to one bf16 ulp away from the bf16 LUT the dequantiser
+  returns; 0.14% of codes moved to a neighbour.  Using the exact bf16
+  centroid values for `CB4` gives 0 differences vs host on 512k values and
+  slightly better acceptance (1542: 6.03 -> 6.10).
+- **Staging BO (P0, `356ec7d3`).** `npu_attn_layer` used to hold both the
+  4096 B/key bf16 staging `cache_` and the 1056 B/key plane `cache4_`
+  (5152 B/key = 1.26x V4) because `to_packed()` never released `cache_`.
+  Plane4 now allocates only `cache4_` lazily and starts `packed_=true`;
+  `_ensure_staging()` recreates staging on demand for every bf16 consumer
+  (`to_bf16`, `read_rows`, `zero_rows`, `mirror_from_cpu`, `append_rows`,
+  `quantize_rows`, `_read_plane`, `set_max_length`), and `to_packed()` /
+  plane4 `write_rows()` release it after `cache4_.sync_to_device()`.  V4 /
+  16-bit path untouched; `FLM_PLANE4_DUMP_ROWS` keeps staging for its debug
+  check.  `-c 12288` (MAX_L=16384) fresh server: VmSize 38,017,196 kB vs V4
+  38,787,696 kB (**-752.4 MiB**), `/dev/accel/accel0` mapped 18,832,384 kB
+  vs 19,602,432 kB (-752.0 MiB); KV BO = 272 MiB aligned (264 MiB nominal)
+  vs 1024 MiB V4.
+
+### Productionization
+
+- **RTP slot (`a1f823d1`).** Plane4 has its own build unit
+  `Qwen3_8/gated_attention_verify_plane4` (`-DPLANE4_KV -DTQ4_KV`, own
+  `build/`), artifact `attention_layer_plane4.xclbin` (475434 B, md5
+  `47dfc31f`) in `kernel_assignment.json/.md`, `src/xclbins/Qwen3.8-27B-NPU2/`
+  and `activate.sh`.  `attn_rtp_addresses::plane4()` locks **qk 43008 /
+  kv 20768**; `bitstream.mk` gates all three designs (57344/36864,
+  57408/36864, 43008/20768), and `rtp_addresses.lock.txt` holds the plane4
+  stanza.  `FLM_Q38_PLANE4_RTP` is only a logged debug override; the flag
+  `FLM_TQ4_PLANE4=1` picks the file, every load logs
+  `attention verify: attention_layer_plane4.xclbin, RTP qk 43008, kv 20768`,
+  and a missing plane4 file throws by name.  Package `/tmp/opencode/flm_p3`
+  carries lib md5 `04a7e0e8`, plane4 xclbin `47dfc31f`, wrapper exporting
+  `FLM_TQ4_PLANE4=1` with no RTP env.
+- **Split >16k replay (`fd6a3f6b`).** A straddling append owns 12 of the 16
+  shim BD ids (`{2,3,4,5,6,7,9,10,11,12,14,15}`); split replay used 8 ids
+  including four shared ones (12+8 > 16, safe only because the append is
+  drained first).  Split replay now uses **two ranges per stream on the four
+  remaining ids `{0,1,8,13}`**, group = `2*bd_cap` = 2046 chunks = 32736
+  rows; descriptor count unchanged (four ranges/stream/token at any depth).
+  The map lives in `q38npu::attn_bd` with `static_assert` on the totals and
+  disjointness; `FLM_Q38_REPLAY_BD_CHUNKS` hook and
+  `FLM_Q38_LOG_REPLAY_SPLIT=1` log line kept.  Gates: 16368/16376 (-c 16384)
+  = 1024 chunks, 2 ranges, 1 group, all 16 `ctx%16` covered, `KIWI-7391`;
+  32760 (-c 32768) = 2048 chunks, 3 ranges, 2 groups, `KIWI-7391`; split
+  hook at `-c 512` byte-identical.
+- **Snapshots bf16 + format tag (`5aa9b175`).** Prefix snapshots remain
+  bf16, but `write_rows` no longer does `to_packed()` + `to_bf16()` (which
+  re-quantised the untouched prefix via a second full pass); it packs the
+  snapshot rows straight into `cache4_` with
+  `pack_plane_bf16(..., t0=from)` and leaves `packed_=true`.  `read_rows`
+  decodes only `[from,to)` via `unpack_plane_bf16(..., t0=from, n)`.
+  `hybrid_engine_state::kv_format`/`kv_source` carry `"BF16"/"V4"/"P4"`
+  (`0x42463136` / `0x5634` / `0x5034`) and `qwen38_state_fits` requires the
+  exact pair, so a state of another format (or a pre-tag state) is refused
+  instead of read as the same row width.  Host gate: 15 sub-ranges
+  byte-exact, sentinels + 835 neighbour row hashes unchanged, `pack ->
+  unpack -> pack` moves 0 of 128000 code bytes.  NPU: prefix save/resume
+  after prefill and after decode (`FLM_Q38_STATE_FROM_PLANE=1`) cold = warm
+  `KIWI-7391` md5 `724f7802`; grow/MAX_L (`-c 512` -> `/set ctx-len
+  12288`, temp 0) keeps contents (`391` -> `391`); `clear_context` ok.
+- **M6 / P0 numbers (`7d82cac7`, `356ec7d3`).** `devkit_check.py` ok,
+  349 devkit tests OK, clean `FLM_USE_HRX=1 make -j8 CXX=g++-15` PASS, host
+  `tq4_plane4_test` M2 GATE PASS.  Quality: `17*23` `391`, BANANA
+  `2 + 2 is 4.` + `BANANA` (wording differs from V4's `=`, both correct),
+  Paris, coherent poem; exact-512 md5 `0e6395ad` and exact-1542 md5
+  `14501c87` byte-identical to V4; Count 12x12 near-tie drift remains P2.
+  M6 perf at 8.4k (`-c 12288`, MTP head): prefill neutral (84.28 s /
+  99.98 tps vs V4 84.27 s / 99.99 tps), decode 3.92 / 3.81 tps vs V4
+  4.08 / 4.01 tps, verify 201.0 / 205.2 ms/row vs V4 193.9 / 195.0, base
+  bf16 6.30 tps / 120.2 ms/row; `-c 32768` MTP head off (lookup drafter):
+  plane4 `lp_32760` 0.26 tps `KIWI-7391` vs V4 flag-off 0.13 tps
+  `KIWI//////`, 32041-token prompt `KIWI-7391` + coherent 2-line poem.
+  Default V4 (flag off, RTP 57408/36864, xclbin 66687b82) and non-TQ base
+  (RTP 57344/36864, xclbin a14b3226) untouched and green.
+
+### Final A/B on the exact croft request (2026-12-14)
+
+Request: `/tmp/Comparación/croft/0.14(mtp).messages.json` packaged as
+`/tmp/opencode/croft_exact_mtp.json`, `croft_exact_dflash.json` (max_tokens
+512) and `*_full.json` (max_tokens 16384, stops at 1542); prompt_tokens
+8426 (8422 template + 4), temperature 0, request `model` matches the served
+model (`qwen3.8-mtp:27b` / `qwen3.8-dflash2:27b`).  One fresh server per
+cell, one instance at a time, ports 52801-52813, `--pmode performance`,
+`FLM_SPEC_PROFILE=1` for plane4/V4.  All servers were killed
+TERM -> KILL; after every cell no `flm-real`/`flm serve` was left and
+`/dev/accel/accel0` was present.
+
+Packages: plane4 `/tmp/opencode/flm_p3` (lib `04a7e0e8`, plane4 xclbin
+`47dfc31f`/475434 B, every log line RTP 43008/20768); V4 context
+`/tmp/opencode/flm_tq` (lib `fbdd256b`, xclbin `66687b82`/463146 B);
+**0.14 upstream `/opt/fastflowlm/0.14`** (`flm version` = `FLM v1.0.14`,
+flm-real md5 `bee3e26c`, lib md5 `288ace27`, attention_layer xclbin
+`a14b3226`/413355 B, stock wrapper, no TQ/plane4).  0.14 at `-c 32768`
+prints `[WARNING] Qwen3.8 holds at most 16377 tokens; context length 32768
+lowered to 16377` and runs with capacity 16377; plane4 runs the requested
+32768.  The exact request (8426 + 1542 = 9968 tokens) fits in both, so the
+throughput/quality A/B is valid, but the 32768 memory row is not
+capacity-matched (0.14 is clamped); `-c 12288` is the matched memory row.
+
+| mode / ctx | max -> comp | impl | prefill tps (s) | decode tps (s) | acceptance | verify ms/row | finish | answer md5 |
+|---|---|---|---:|---:|---:|---:|---|---|
+| MTP `-c 12288` | 512 -> 512 | **plane4** | 107.24 (78.57) | **3.921** (130.59) | 6.10 / 87.1% | 200.6 | length | `0e6395ad` |
+| MTP `-c 12288` | 512 -> 512 | 0.14 | 94.26 (89.39) | **5.978** (85.65) | 6.10 / 87.8% | — | length | `0e6395ad` |
+| MTP `-c 12288` | 512 -> 512 | V4 | 99.36 (84.80) | 4.103 (124.80) | 6.10 / 87.8% | 192.9 | length | `0e6395ad` |
+| MTP `-c 12288` | 16384 -> 1542 | **plane4** | 105.93 (79.54) | **3.819** (403.74) | 6.05 / 86.4% | 204.5 | stop | `14501c87` |
+| MTP `-c 12288` | 16384 -> 1542 | 0.14 | 94.83 (88.86) | **5.866** (262.86) | 6.05 / 86.4% | — | stop | `14501c87` |
+| MTP `-c 12288` | 16384 -> 1542 | V4 | 99.17 (84.96) | 4.025 (383.15) | 6.08 / 86.8% | 194.0 | stop | `14501c87` |
+| DFlash2 `-c 32768` | 512 -> 512 | **plane4** | 96.98 (86.89) | **4.675** (109.51) | 6.51 / 93.7% | 202.1 | length | `0e6395ad` |
+| DFlash2 `-c 32768` | 512 -> 512 | 0.14* | 96.45 (87.36) | **5.525** (92.68) | 6.41 / 92.1% | — | length | `0e6395ad` |
+| DFlash2 `-c 32768` | 512 -> 512 | V4 | 97.38 (86.53) | 4.882 (104.87) | 6.51 / 93.7% | 193.6 | length | `0e6395ad` |
+| DFlash2 `-c 32768` | 16384 -> 1542 | **plane4** | 91.08 (92.51) | **4.690** (328.81) | 6.68 / 95.5% | 204.3 | stop | `14501c87` |
+| DFlash2 `-c 32768` | 16384 -> 1542 | 0.14* | 97.69 (86.25) | **5.577** (276.50) | 6.52 / 93.2% | — | stop | `14501c87` |
+| DFlash2 `-c 32768` | 16384 -> 1542 | V4 | 97.78 (86.17) | 4.923 (313.21) | 6.68 / 95.5% | 194.6 | stop | `14501c87` |
+
+`0e6395ad` = `0e6395ad974bd16c37d99d242a35ca8d`; `14501c87` =
+`14501c87f14ef713bdb44678db969861`.  `*` 0.14 DFlash2 capacity clamped to
+16377.  Prefill in this single-run matrix is noisy (91-107 tps across the
+cells; matched M6/P0 runs had plane4 99.98 vs V4 99.99 and 107.22 vs 107.65
+tps, i.e. neutral); do not read the prefill column as a plane4 win.
+
+Fresh-server memory before the request (VmSize / VmRSS / `/dev/accel/accel0`
+mapped):
+
+| ctx / mode | plane4 | 0.14 | V4 |
+|---|---|---|---|
+| `-c 12288` MTP | 38,017,196 / 17,037,916 / **18,832,384 kB** | 38,762,812 / 17,017,556 / 19,602,432 kB | 38,787,184 / 17,035,816 / 19,602,432 kB |
+| `-c 32768` DFlash2 | 40,903,040 / 17,912,256 / **20,226,048 kB** | 41,304,060 / 17,887,284 / 20,652,032 kB* | 42,639,708 / 17,909,940 / 21,962,752 kB |
+
+At `-c 12288` plane4 is **-752 MiB** mapped vs both 0.14 and V4 (`VmSize`
+-728.1 MiB vs 0.14, -751.9 MiB vs V4); at `-c 32768` plane4 is -1696 MiB
+mapped vs V4 and -416 MiB vs 0.14 even though 0.14 is clamped to 16377
+tokens (2x less context).  Nominal format KV BO at MAX_L=16384: plane4
+264 MiB / 272 MiB aligned vs 1024 MiB V4/0.14, 16 layers.
+
+Quality / coherence: all six 512 runs are byte-identical, 1497 chars /
+2272 B, 24 lines, 5 `<<<NOTE` fences (4 closed, truncated at token 512),
+first 120 chars `Принял, делаю только аннотации (без правок). Прогоняю файл
+по блокам.\n\nПара замечаний по началу:\n\n<<<NOTE word-switcher.`, last
+120 `, KEY_W, KEY_X, KEY_Z`, но в комментарии (строка 203) упомянуты
+Backspace/V/W/X/Z. Лишние KEY_A/KEY_E — опечатка или`.  All six 1542 runs
+are byte-identical, 4905 chars / 7624 B, 65 lines, 13 closed `<<<NOTE`
+fences, finish `stop`, ending `... по любому из пунктов предложил
+конкретную правку?`; coherent Russian code review of `word-switcher.cpp`,
+no replacement characters, best-of-all formats/modes both MTP and DFlash2.
+Thus plane4 preserves 0.14/V4 output byte-for-byte on the exact request.
+
+**Verdict.** Plane4 is production-ready and its memory claim is real
+(4.125 bit/element, 1056 B/key = 3.88x smaller, -752 MiB measured at equal
+`-c 12288`).  At 8.4k exact decode it is slower than bf16 0.14 by ~34-35%
+(MTP: 3.92/3.82 vs 5.98/5.87 tps) and ~15-16% (DFlash2: 4.68/4.69 vs
+5.52/5.58 tps), and 4-5% slower than V4 TQ4 slots (verify 200-204 vs
+193-195 ms/row); prefill is neutral.  Its win is at long context: 32k
+prompt answers `KIWI-7391` at 0.26-0.30 tps vs V4 flag-off 0.13 tps with
+`KIWI//////`, while 0.14 refuses >16377 tokens; quality is byte-identical
+on the exact 512/1542 request.
+
+Logs: `/tmp/opencode/ab_final/` — `run_case.sh`, `manifest.txt`,
+`results.tsv`, and per cell `*_server.log`, `*.out.json`, `*.answer.txt`,
+`*_summary.txt`, `*_profile.txt` (acceptance + `FLM_SPEC_PROFILE`
+breakdown + verify ms/row), `*_mem.txt`.  Cells: `p4_mtp_512/1542`,
+`o14_mtp_512/1542`, `p4_df_512/1542`, `o14_df_512/1542`,
+`v4_mtp_512/1542`, `v4_df_512/1542`.
+
+### Residuals (P2)
+
+1. **Count 12x12 near-tie drift** vs V4/base
+   (`1 2 3 4 5 5 7 7 9 9 11 12`): proven not structural — append and
+   prefill are at the format floor, layer-3 `Y cos` 0.99993, difference is
+   the last bits of rms width amplified by the bf16 path; the lever if
+   needed is C16 (5 bit/element, 1280 B/key), not a plane4 bug fix.
+2. **`decode_window()` (32768) not retuned; 100k cycle not run.**  With 4x
+   less KV traffic the crossover may move up; M6/P0 covered 16k/32k prompts
+   and splits, not >32k or 100k.
+3. **HRX model-reuse cache** retains freed native buffer mappings in process
+   `VmSize` after the first request by design (logical plane4 KV BO stays
+   1056 B/key and subsequent requests reuse it without growth); fresh-load
+   measurement above is the clean KV memory number.
