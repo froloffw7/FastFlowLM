@@ -306,13 +306,38 @@ producer/полная запись плоскости, RTP-lock, engine-инте
 - plane4 verify **132 ms/row** (V4 194); default V4: 391, exact-512
   byte-identical, RTP 57408.
 
-Открыто: реальный граф даёт плоский attention (layer-3 h2 rms 0.2409
-vs V4 0.3398), а q/k/v-tap'ы в IT3 висят (`ert state 8`); синтетические
-`qkv_stage+RoPE+column` графы (one/two-column) тоже виснут на
-q-through-rope handshake. Не изолированы rope q production/timing и
-K/V memtile pairing.
+**Плоский attention найден и исправлен 2026-12-14 (`d1505e9d`).**
+`attn_kv` разворачивал V коды через `tq4aie::expand_codes`, а это
+геометрия **K**-тайла `[db8][key16][8]`; `attn_fv` же читает V как
+`[half][db8][key8][8]` (как V4-мемтайл `v_order` и как `expand_v_tile_`
+в one-CT пробе, который и дал 0.9999). Из-за этого каждый выходной
+dim-блок j брал источник j/2 и j/2+16 вместо j. Новый `expand_codes_v`
+даёт V-геометрию. Результат на production layer xclbin
+(md5 `78448196`, RTP не сдвинулись: 43008/20768):
 
-Следующая сессия: production layer xclbin с родной host-последовательно-
-стью + инжект реального q на стадии проекции (наименее синтетический
-путь), либо минимальный qkv_stage→RoPE handshake; затем memtile
+| gate | было | стало |
+|---|---|---|
+| layer 3 `Y cos` (exact-seeded CPU) | 0.99334 | **0.99993** (ctx 25..39: 0.99987..0.99997) |
+| exact 512 @ 8.4k | drift | **byte-identical** V4 (`0e6395ad`), 2.42 tps |
+| BANANA | `2. 4. 2` + ramble | **`2 + 2 is 4.` + `BANANA`** |
+| `17*23` | 391 | 391 |
+| Count 1..12/1..20 | drift | **всё ещё drift** (`1 2 3 4 5 5 7 7 9 9 11 12`) |
+| prefill pack (plane vs staging) | — | K cos 0.99547 / V 0.99534 = формат-пол (CPU A: 0.99528/0.99534) |
+| verify @8.4k | — | **336.9 ms/row** (V4 193.8) — регресс |
+
+Открыто: (1) Count-промпты всё ещё плывут (12-токенный ответ: первые
+5 верны, дальше удвоение нечётных) при том, что exact-512 байт-в-байт —
+подозревается последнее непроверенное звено, **rope→plane append на
+устройстве** (единственное, что не покрывает exact-seeded сравнение:
+оно берёт строки плоскости как есть); (2) на 8.4k plane4 **медленнее**
+V4 в 1.7×: `expand_codes`/`expand_codes_v` — скалярный цикл на 4096
+элементов на чанк, тогда как V4 деquant'ит 32-wide LUT'ом, и на 528
+чанках/строку это доминирует; (3) layer-63 `Y cos` 0.974–0.989 (общая
+bf16-цена attention, у V4 та же).
+
+Следующая сессия: проверка append на устройстве — снять rope-pass-buffer
+(`FLM_PLANE4_DUMP=1`, `attention_layer_planedump.xclbin`) и сравнить с
+CPU-проекцией того же прохода, либо дамп CU `o` (memtile MM2S ch5) +
+быстрый expand (vector LUT вместо скалярного цикла), если Count
+окажется следствием формата, а не append'а. Затем memtile
 pairing; C16 (5 бит) — только если качества всё ещё мало.
