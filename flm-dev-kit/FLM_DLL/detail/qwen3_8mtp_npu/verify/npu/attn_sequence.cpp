@@ -221,10 +221,13 @@ void _receive_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offs
     // ([head0 8 keys][head1 8 keys]), so the BDs consume code p1, code p2,
     // then head0 p1, head0 p2, head1 p1, head1 p2 -- each a contiguous run.
     //
-    // BD ids: the append and the replay share a shim, but the append is
-    // *waited on* before the replay is posted, so ids may be reconfigured.  The
-    // split form needs 12 distinct ids among its own (still pending) BDs, the
-    // non-split form 6.
+    // BD ids: the append and the replay share these shims' 16 ids, and a
+    // straddling append holds twelve of them for as long as its transfers are
+    // pending. The replay's split form is therefore built on the other four --
+    // attn_bd (attn_sequence.hpp) is the map, the static_assert there is the
+    // invariant, and the two are disjoint by construction. The append is still
+    // waited on before the replay is posted: that wait orders the replay's
+    // reads against these writes, which is what it is for now.
     if (t.plane4) {
         const int within = context_offset % (int)qwen38::tq4::PLANE4_CHUNK_KEYS;
         const int n1 = std::min(t.L_TOKENS,
@@ -318,9 +321,15 @@ void _receive_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offs
         };
 
         for (int c = 0; c < 2; c++) {
-            append_plane(true, c, bd_3, bd_10, bd_5, bd_12, bd_6, bd_14,
+            append_plane(true, c,
+                         attn_bd::append_k_plane[0], attn_bd::append_k_plane[1],
+                         attn_bd::append_k_plane[2], attn_bd::append_k_plane[3],
+                         attn_bd::append_k_plane[4], attn_bd::append_k_plane[5],
                          it_channel_0);
-            append_plane(false, c, bd_4, bd_11, bd_7, bd_15, bd_9, bd_2,
+            append_plane(false, c,
+                         attn_bd::append_v_plane[0], attn_bd::append_v_plane[1],
+                         attn_bd::append_v_plane[2], attn_bd::append_v_plane[3],
+                         attn_bd::append_v_plane[4], attn_bd::append_v_plane[5],
                          it_channel_1);
         }
         return;
@@ -432,7 +441,16 @@ void _receive_h2(npu_sequence* seq, const attn_layout& t) {
 /// fit). A longer pass is split below into token-major ranges, so the replay
 /// reaches the cache's own 130944-row cap -- attn_cache::replay_capacity(),
 /// enforced by gen_attn_layer_seq against MAX_L.
-void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offset) {
+///
+/// \param append_drained  the append's S2MM transfers on both columns must
+///        have been waited on (gen_attn_layer_seq does it right before this
+///        call). That is the ordering between the rows the append wrote and
+///        the rows this reads; BD ids no longer depend on it -- attn_bd makes
+///        the append and the split replay disjoint -- but the data does.
+void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offset,
+                      bool append_drained) {
+    assert(append_drained &&
+           "the replay reads rows the append wrote; wait on it first");
     const int      L_CHUNK = attn_layout::L_CHUNK;
     const uint32_t width   = (uint32_t)(t.kv_heads_per_column * t.DH);
     const uint32_t rows    = (uint32_t)(((context_offset + t.L_TOKENS) + L_CHUNK - 1)
@@ -510,17 +528,59 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
                       "a plane4 chunk must fit two 10-bit word-counted runs");
 
         if (chunks > bd_cap) {
-            // The 10-bit chunk count: split token-major into ranges, exactly
-            // as the bf16 path does. One BD pair per column here, not two:
-            // codes and rms travel together.
-            static const npu_bd_id k_bd[4] = {bd_0, bd_8, bd_10, bd_12};
-            static const npu_bd_id v_bd[4] = {bd_1, bd_9, bd_11, bd_13};
+            // Diagnostic: the split form leaves no other trace in a log, and
+            // "the answer happened to be right" is not proof that this branch
+            // ran, nor at which geometry. One line per process, opt-in.
+            static const bool log_split = [] {
+                const char* e = std::getenv("FLM_Q38_LOG_REPLAY_SPLIT");
+                return e && e[0] && e[0] != '0';
+            }();
+            if (log_split) {
+                static bool printed = false;
+                if (!printed) {
+                    printed = true;
+                    header_print("REPLAY",
+                                 "split form: " << chunks << " chunks, "
+                                     << (chunks + bd_cap - 1) / bd_cap
+                                     << " ranges/stream, "
+                                     << (chunks + 2 * bd_cap - 1) / (2 * bd_cap)
+                                     << " groups, ctx " << context_offset
+                                     << ", bd_cap " << bd_cap);
+                }
+            }
+            // **Two ranges per stream, on the four ids the append leaves free.**
+            //
+            // The 10-bit chunk count caps one descriptor at 1023 chunks (10-bit
+            // dim1, 1024 wraps to zero). Above that the pass is split
+            // token-major into ranges, exactly as the bf16 path does; one BD
+            // pair per column here, not two, because codes and rms travel
+            // together.
+            //
+            // Which ids: a straddling append owns twelve of this shim's sixteen
+            // ({2,3,4,5,6,7,9,10,11,12,14,15}) for as long as it transfers, so
+            // the replay has to stay off them. Four ranges per stream needed
+            // eight ids ({0,1,8,9,10,11,12,13}, four of them shared with the
+            // append) and 12 + 8 > 16, i.e. no disjoint allocation existed at
+            // all: only the append wait in gen_attn_layer_seq kept the overlap
+            // from reprogramming a live BD. Two ranges per stream need four,
+            // and {0,1,8,13} are exactly the ones the append never takes. The
+            // map and the static_assert live in attn_bd (attn_sequence.hpp).
+            //
+            // What it costs: a group covers 2 * bd_cap = 2046 chunks = 32736
+            // rows. At MAX_L 16384 (1024 chunks) that is one group and the same
+            // descriptors as the four-range form; at 32768 (2048 chunks) two
+            // groups instead of one, so one more round of group waits per token
+            // (4 TCT waits: 2 columns x 2 channels) -- tens of us against a
+            // ~200 ms pass. At 130944 rows (8184 chunks) four groups instead of
+            // two. **The descriptor count does not change**: four ranges per
+            // stream per token either way (128 descriptors per 8-token pass at
+            // 32k), and npu_sequence is an uncapped vector.
             for (uint32_t tok = 0; tok < (uint32_t)t.L_TOKENS; tok++) {
-                for (uint32_t c0 = 0; c0 < chunks; c0 += 4 * bd_cap) {
+                for (uint32_t c0 = 0; c0 < chunks; c0 += 2 * bd_cap) {
                     const uint32_t group_end =
-                        (chunks - c0 < 4 * bd_cap) ? chunks : c0 + 4 * bd_cap;
+                        (chunks - c0 < 2 * bd_cap) ? chunks : c0 + 2 * bd_cap;
                     uint32_t r = 0;
-                    for (uint32_t at = c0; at < group_end && r < 4;
+                    for (uint32_t at = c0; at < group_end && r < 2;
                          at += bd_cap, r++) {
                         const uint32_t n =
                             (chunks - at < bd_cap) ? chunks - at : bd_cap;
@@ -528,7 +588,7 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
                         for (int c = 0; c < 2; c++) {
                             seq->npu_dma_memcpy_nd(
                                 1, kv_cache_arg_id, MM2S, attn_col_tiles[c],
-                                k_bd[r], it_channel_0,
+                                attn_bd::replay_split_k[r], it_channel_0,
                                 {0, 0, 0, (uint32_t)t.p4.k_chunk_at(0, c) +
                                               at * group_stride},
                                 {1, n, inner_n, inner},
@@ -537,7 +597,7 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
                             );
                             seq->npu_dma_memcpy_nd(
                                 1, kv_cache_arg_id, MM2S, attn_col_tiles[c],
-                                v_bd[r], it_channel_1,
+                                attn_bd::replay_split_v[r], it_channel_1,
                                 {0, 0, 0, (uint32_t)t.p4.v_chunk_at(0, c) +
                                               at * group_stride},
                                 {1, n, inner_n, inner},
@@ -816,7 +876,7 @@ void gen_attn_layer_seq(npu_sequence* seq, const attn_layout& t,
         seq->npu_dma_wait(attn_col_tiles[c], S2MM, it_channel_1);   // v
     }
 
-    _replay_kv_cache(seq, t, context_offset);
+    _replay_kv_cache(seq, t, context_offset, /*append_drained=*/true);
 
     // o_proj's weights, and **not with the other two rounds**. _move_weights
     // waits on its own transfers between rounds, and the cores cannot touch o's

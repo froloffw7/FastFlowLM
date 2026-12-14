@@ -27,6 +27,8 @@
 ///   3. The k|v append is waited on, per column, BEFORE the replay is posted --
 ///      and both sit on the same two shims, because npu_dma_wait does not
 ///      reach across shim tiles. Without that the CUs attend to stale rows.
+///      That wait is the replay's *memory* ordering; the two no longer need to
+///      share BD ids for it (see attn_bd below -- they are disjoint).
 ///   4. o_proj's weight round goes AFTER the replay, and up|gate and down after
 ///      it, because the x each reduces over does not exist until the stage
 ///      before it has run. Issuing o's round early is a cycle: the host blocks
@@ -78,6 +80,84 @@ constexpr int rope_arg_id     = 3;   ///< cos|sin per token | q_norm | k_norm
 constexpr int kv_cache_arg_id = 4;   ///< | k plane | v plane |
 
 } // namespace attn_tiles
+
+// ==========================================================================
+/// **Which shim BD id belongs to whom, on the two attention columns.**
+///
+/// A shim tile has 16 descriptor ids and they are ONE pool: the host programs
+/// them at `0x1D000 + 0x20 * id` with no direction bit, so an S2MM append and
+/// an MM2S replay that pick the same id rewrite the same table entry
+/// (`npu_instr_utils.hpp:104-122`, `npu_cmd_write_dma.hpp:236-239`). On IT4/IT5
+/// the pass has exactly two users -- `_receive_kv_cache` (the append) and
+/// `_replay_kv_cache` (the replay); the norm tile, the rope tile, the dump tap
+/// and the projection rounds are on other shims, with their own 16.
+///
+/// A straddling append needs one id per contiguous run -- codes p1, codes p2,
+/// and rms head0 p1/p2 + head1 p1/p2 per plane -- and all twelve are pending at
+/// once. The replay splits a long context into token-major ranges; two ranges
+/// per stream fit the four ids the append leaves:
+///
+///     append k plane (S2MM)   3 10 5 12 6 14
+///     append v plane (S2MM)   4 11 7 15 9 2
+///     replay split k (MM2S)   0 8
+///     replay split v (MM2S)   1 13
+///     replay one-shot (MM2S)  0 1
+///
+/// **Disjoint by construction**, which the static_assert below pins. The split
+/// form used to run four ranges on {0,8,10,12}/{1,9,11,13}: eight ids, four of
+/// them (9..12) shared with the append. 12 + 8 > 16, so *no* disjoint
+/// allocation existed, and the pass worked only because
+/// `gen_attn_layer_seq` waits for the append before posting the replay. That
+/// wait is still what orders the replay's reads against the append's writes; it
+/// is no longer the only thing keeping a pending descriptor from being
+/// reprogrammed, and a future descriptor on these shims has no free id to take
+/// -- a compile-time count change, not a silent collision.
+///
+/// The bf16 path is deliberately not in this map: its append owns only
+/// bd_3/bd_4, so ids 8..13 are genuinely free and its four-range split needs
+/// no change (`_replay_kv_cache`).
+namespace attn_bd {
+
+/// The append, in `append_plane()`'s argument order: codes p1, codes p2, rms
+/// head0 p1, rms head0 p2, rms head1 p1, rms head1 p2.
+constexpr npu_bd_id append_k_plane[6] = {bd_3, bd_10, bd_5, bd_12, bd_6,  bd_14};
+constexpr npu_bd_id append_v_plane[6] = {bd_4, bd_11, bd_7, bd_15, bd_9,  bd_2};
+
+/// The replay's split form: one id per range per stream. A group covers
+/// 2 * bd_cap chunks, i.e. 2046 chunks = 32736 rows at the real cap.
+constexpr npu_bd_id replay_split_k[2] = {bd_0, bd_8};
+constexpr npu_bd_id replay_split_v[2] = {bd_1, bd_13};
+
+constexpr int shim_ids = 16;
+/// Counted from the arrays: a fifth run, a fifth range or a dropped id cannot
+/// leave the totals below stale.
+constexpr int append_ids =
+    (int)((sizeof(append_k_plane) + sizeof(append_v_plane)) / sizeof(npu_bd_id));
+constexpr int replay_split_ids =
+    (int)((sizeof(replay_split_k) + sizeof(replay_split_v)) / sizeof(npu_bd_id));
+
+/// True iff no id is claimed twice, whether by two owners or twice inside one
+/// array (two runs still pending on one entry is the same failure).
+constexpr bool ids_disjoint() {
+    for (int id = 0; id < shim_ids; id++) {
+        int owners = 0;
+        for (npu_bd_id b : append_k_plane) owners += ((int)b == id);
+        for (npu_bd_id b : append_v_plane) owners += ((int)b == id);
+        for (npu_bd_id b : replay_split_k) owners += ((int)b == id);
+        for (npu_bd_id b : replay_split_v) owners += ((int)b == id);
+        if (owners > 1) return false;
+    }
+    return true;
+}
+
+static_assert(append_ids + replay_split_ids <= shim_ids,
+              "a shim tile has 16 BD ids: the append and the split replay "
+              "together must not exceed them");
+static_assert(ids_disjoint(),
+              "the append and the split replay share a BD id; the replay would "
+              "reprogram a descriptor whose transfer is still pending");
+
+} // namespace attn_bd
 
 // ==========================================================================
 /// Where each attention core keeps its per-token key-count array.
