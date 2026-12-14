@@ -122,9 +122,15 @@ struct attn_engine {
 ///
 /// The staging plane is **always bf16**: it is what the prefill core reads and
 /// what the snapshot ABI (read_rows/write_rows) carries, for both cache
-/// formats. Every function below that touches a cache BO updates `packed_` and
-/// names the BO it touched, and to_packed()/to_bf16() are the only converters
-/// between the two: a third path is how the two copies silently disagree.
+/// formats. For plane4 the staging BO is **released** whenever `cache4_` is
+/// the truth (right after to_packed() / a packed write_rows()), and is
+/// re-created on demand by _ensure_staging() whenever a bf16 consumer needs
+/// it -- that is what keeps the steady-state KV footprint at the format's
+/// 1056 B/key instead of 5152. The slot format (V4/non-plane4) keeps `cache_`
+/// as its one cache and nothing here releases it. Every function below that
+/// touches a cache BO updates `packed_` and names the BO it touched, and
+/// to_packed()/to_bf16() are the only converters between the two: a third
+/// path is how the two copies silently disagree.
 class npu_attn_layer final : public qwen38::decoder_layer,
                              private qwen38::layer_state_slots {
 public:
@@ -140,19 +146,23 @@ public:
         proj_  = eng_->app.create_bo_buffer<u8>(t.proj_bytes);
         rms_   = eng_->app.create_bo_buffer<bf16>(t.rms_words);
         rope_  = eng_->app.create_bo_buffer<bf16>(t.rope_words);
-        // The bf16 plane: the prefill core reads it and it is the staging the
-        // 4-bit plane is compressed from and decompressed into.
-        cache_ = eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
-        if (t.plane4)
-            // The verify core's window. 1040 B/key against the staging's
-            // 4096, so both alive is 1.25x today's cache -- the plan's
-            // measured prefill peak; to_bf16() re-creates the staging on
-            // demand if a later phase ever needs it again.
-            cache4_ = eng_->app.create_bo_buffer<bf16>(t.plane4_words());
-
         rope_.memset((bf16)0);
-        cache_.memset((bf16)0);
-        if (t.plane4) cache4_.memset((bf16)0);
+        if (t.plane4) {
+            // The verify core's window (1056 B/key). The bf16 staging (4096
+            // B/key) is allocated on demand by _ensure_staging() when a bf16
+            // consumer (prefill, to_bf16, a snapshot/append) needs it, and
+            // released again once to_packed() makes the plane the truth, so a
+            // loaded/decode-idle engine holds only the 4-bit plane.
+            cache4_ = eng_->app.create_bo_buffer<bf16>(t.plane4_words());
+            cache4_.memset((bf16)0);
+            cache4_.sync_to_device();
+            packed_ = true;   // the zeroed plane is the truth until staging is made
+        } else {
+            // The bf16 plane: the prefill core reads it and it is the one cache
+            // (slot format / V4 path -- never released).
+            cache_ = eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
+            cache_.memset((bf16)0);
+        }
 
         // bf16 is a class with a private raw_bits_; the staging functions emit
         // raw bit patterns, so these are copies of the representation.
@@ -165,7 +175,7 @@ public:
         proj_.sync_to_device();
         rms_.sync_to_device();
         rope_.sync_to_device();
-        cache_.sync_to_device();
+        if (!t.plane4) cache_.sync_to_device();
     }
 
     // ---- decoder_layer -----------------------------------------------------
@@ -184,9 +194,18 @@ public:
         if (L <= 0) return;
         if (!cos || !sin)
             throw std::runtime_error("npu_attn_layer: attention needs a rotary table");
-        if (cache_.size() != t.kv_cache_size)
+        // Plane4: when `packed_` the plane is the truth and the bf16 staging
+        // may legitimately be absent (released after to_packed()); otherwise
+        // the staging must carry the current layout. The slot/V4 path keeps the
+        // strict check unchanged.
+        if (t.plane4 && packed_) {
+            if (cache_.size() != 0 && cache_.size() != t.kv_cache_size)
+                throw std::runtime_error("npu_attn_layer(" + std::to_string(layer_) +
+                                         "): set_max_length() was not applied here");
+        } else if (cache_.size() != t.kv_cache_size) {
             throw std::runtime_error("npu_attn_layer(" + std::to_string(layer_) +
                                      "): set_max_length() was not applied here");
+        }
         // Plane4: a host prefill append leaves bf16 rows in the staging BO (the
         // prefill core reads bf16), and the verify core reads codes. The pack
         // is idempotent and O(1) once packed_, so this is the one place the
@@ -542,18 +561,23 @@ public:
                                      std::to_string(max_len) + ") is below the " +
                                      std::to_string(seen_) + " rows already cached");
 
-        // The widths do not change across a grow, only the pitch -- so the old
-        // pitch is recoverable from the old BO, which is the only record of it
-        // once the engine's layout has moved on.
+        // The widths do not change across a grow, only the pitch -- and the old
+        // pitch is the old layout's MAX_L, which is still valid even when the
+        // staging BO was released (plane4 packed_). cache_.size() would be 0
+        // then, so it is not the record to use any more.
         const size_t DKV = (size_t)eng_->t.DK;
-        const size_t old_plane = cache_.size() / (2 * DKV);
+        const size_t old_plane = eng_->t.plane_rows();
 
         // The 4-bit plane is addressed by the OLD layout until grow() returns,
         // and its rows are the only copy of what a decode pass wrote. Bring
-        // them back to bf16 first: the staging copy below is the same one a
-        // bf16 prefill would have left, and one to_packed() after the move
-        // regenerates the 4-bit plane.
-        if (eng_->t.plane4 && packed_) to_bf16();
+        // them back to bf16 first (this also re-creates the staging BO if it
+        // was released after to_packed()); the staging copy below is the same
+        // one a bf16 prefill would have left, and one to_packed() after the
+        // move regenerates the 4-bit plane.
+        if (eng_->t.plane4) {
+            if (packed_) to_bf16();
+            else _ensure_staging();
+        }
 
         eng_->grow(max_len);                     // the sequence first; it owns MAX_L
         const attn_layout& t = eng_->t;
@@ -639,6 +663,7 @@ public:
         // when already packed) and read it out. Plane4 with the staging
         // current is the same row copy: the staging already holds bf16.
         if (!t.plane4) to_packed();
+        else _ensure_staging();
         cache_.sync_from_device();
         for (int r = from; r < to; r++) {
             std::memcpy(static_cast<bf16*>(k) + (size_t)(r - from) * DKV, cache_.data() + t.k_at(r), DKV * sizeof(bf16));
@@ -674,9 +699,10 @@ public:
         // second time, which is the silent drift on every restore (and two full
         // passes per layer) this path exists to avoid.
         //
-        // The staging plane is left stale. Every reader consults `packed_` (see
-        // the class comment); the prefill phase switch calls to_bf16(), which
-        // re-creates it from the plane, before the next bf16 append.
+        // The staging plane is stale and released (as in to_packed()). Every
+        // reader consults `packed_` (see the class comment); the prefill phase
+        // switch calls to_bf16(), which re-creates it from the plane, before the
+        // next bf16 append.
         //
         // No sync_from_device on the plane: between dispatches it is
         // host-owned, and forward() is its only device writer.
@@ -689,8 +715,12 @@ public:
                                        tq4_seed, tq4_cb, bo, from);
         cache4_.sync_to_device();
         // Also when to_packed() had no prefix to pack (seen_ == 0): the plane
-        // now holds exactly the rows this call wrote.
-        if (qwen38::tq4::enabled()) packed_ = true;
+        // now holds exactly the rows this call wrote. The staging is stale and
+        // can be released, just as to_packed() does.
+        if (qwen38::tq4::enabled()) {
+            packed_ = true;
+            _release_staging();
+        }
     }
     void zero_rows(int from, int to) override {
         const attn_layout& t = eng_->t;
@@ -718,6 +748,7 @@ public:
             cache4_.sync_to_device();
             return;
         }
+        if (t.plane4) _ensure_staging();
         cache_.sync_from_device();
         std::memset(cache_.data() + t.k_at(from), 0, (size_t)(to - from) * (size_t)t.DK * sizeof(bf16));
         std::memset(cache_.data() + t.v_at(from), 0, (size_t)(to - from) * (size_t)t.DK * sizeof(bf16));
@@ -749,6 +780,7 @@ public:
         if (k.size() < (size_t)n * DKV || v.size() < (size_t)n * DKV)
             throw std::runtime_error("npu_attn_layer::mirror_from_cpu: short cache");
 
+        if (t.plane4) _ensure_staging();
         for (int r = 0; r < n; r++) {          // row by row: the source is planar
             q38simd::f32_to_bf16(cache_.data() + t.k_at(r),
                                  k.data() + (size_t)r * DKV, DKV);
@@ -821,7 +853,10 @@ public:
         } else {
             // A bf16 append into a packed plane would leave the cache in two
             // formats under one flag; unpack first so the whole plane is bf16.
+            // to_bf16() re-creates the staging on plane4; _ensure_staging() is
+            // the belt-and-braces for a released/never-allocated staging BO.
             if (packed_) to_bf16();
+            if (t.plane4) _ensure_staging();
             for (int r = 0; r < n; r++) {
                 q38simd::f32_to_bf16(cache_.data() + t.k_at(seen_ + r),
                                      k + (size_t)r * DKV, DKV);
@@ -855,6 +890,7 @@ public:
             // array and the v plane the next; pack_plane_* walks them with
             // OpenMP.  This is the single O(seen) compress of a prompt: ~1 s
             // at 8.4k, paid once, right before the first verify dispatch.
+            _ensure_staging();
             cache_.sync_from_device();
             uint8_t* bo = reinterpret_cast<uint8_t*>(cache4_.data());
             qwen38::tq4::pack_plane_bf16(
@@ -865,6 +901,10 @@ public:
                 seen_, tq4_seed, tq4_cb, bo);
             cache4_.sync_to_device();
             packed_ = true;
+            // The plane is now the truth: drop the 4x-larger bf16 staging BO
+            // until a bf16 consumer (prefill after decode, to_bf16, a snapshot
+            // write, a grow) calls _ensure_staging()/to_bf16().
+            _release_staging();
             return;
         }
         cache_.sync_from_device();
@@ -897,16 +937,22 @@ public:
 
     /// Dequantise the packed cache back to bf16 (before a verify dispatch).
     void to_bf16() {
-        if (!packed_ || seen_ == 0) return;
         const attn_layout& t = eng_->t;
         const size_t DKV = (size_t)t.DK;
         const int H = (int)(DKV / (size_t)t.DH);
         if (t.plane4) {
-            // The staging BO may have been released by a grow or never
-            // allocated; recreate it at the current pitch. 4x the 4-bit plane,
-            // which is why the plan keeps this transition out of the steady
-            // state.
+            // The staging BO may have been released after to_packed() (the
+            // steady state between phases), or never allocated (lazy ctor);
+            // recreate it at the current pitch. 4x the 4-bit plane, which is
+            // why the plan keeps this transition out of the steady state.
             _ensure_staging();
+            if (!packed_) return;
+            if (seen_ == 0) {
+                // Nothing in the plane; the freshly zeroed staging is now the
+                // truth so the next bf16 append/prefill starts from row 0.
+                packed_ = false;
+                return;
+            }
             cache4_.sync_from_device();
             const uint8_t* bo = reinterpret_cast<const uint8_t*>(cache4_.data());
             qwen38::tq4::unpack_plane_bf16(
@@ -919,6 +965,7 @@ public:
             packed_ = false;
             return;
         }
+        if (!packed_ || seen_ == 0) return;
         cache_.sync_from_device();
         for (int r = 0; r < seen_; r++)
             for (int plane = 0; plane < 2; plane++) {
@@ -955,7 +1002,10 @@ public:
         // Plane4: the probe lives on the bf16 staging plane; unpack if a
         // previous pass left the 4-bit plane current, and mark it stale so the
         // next dispatch re-packs from the quantized rows.
-        if (t.plane4) to_bf16();
+        if (t.plane4) {
+            to_bf16();
+            _ensure_staging();
+        }
         cache_.sync_from_device();
         for (int r = base; r < base + n; ++r) {
             for (int plane = 0; plane < 2; ++plane) {
@@ -1022,6 +1072,17 @@ private:
         if (cache_.size() == t.kv_cache_size) return;
         cache_ = eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
         cache_.memset((bf16)0);
+        cache_.sync_to_device();
+    }
+
+    /// Drop the plane4 bf16 staging BO once `cache4_` is the truth, so the
+    /// layer's KV footprint is the 4-bit format's 1056 B/key instead of
+    /// staging + plane (5152 B/key). Never touches the slot/V4 cache, which is
+    /// that path's only copy. With FLM_PLANE4_DUMP_ROWS active the staging is
+    /// the reference the debug prefill check compares against, so keep it then.
+    void _release_staging() {
+        if (!eng_->t.plane4 || debug_half_) return;
+        cache_ = buffer<bf16>();
     }
 
     /// \param plane 0 = k, 1 = v. Row by row through k_at / v_at rather than a
@@ -1031,7 +1092,10 @@ private:
         const attn_layout& t = eng_->t;
         // Plane4 keeps its rows 4-bit; the helper answers in bf16, so unpack
         // first (a test-only path -- one pass, not a dispatch).
-        if (t.plane4) to_bf16();
+        if (t.plane4) {
+            to_bf16();
+            _ensure_staging();
+        }
         cache_.sync_from_device();
         const size_t DKV = (size_t)t.DK;
         std::vector<float> out((size_t)n * DKV);

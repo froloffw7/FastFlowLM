@@ -309,6 +309,76 @@ V4. Форматная память 3.88× достигнута, фактиче�
 хуже V4 из-за удержанного staging BO. **GO** для функционального слоя;
 **NO-GO** для заявления о выигрыше памяти до освобождения staging BO.
 
+### 8.1 P0 закрыт (2026-12-14): staging BO освобождается
+
+Код: `verify/npu/attn_layer.hpp` (единственный изменённый файл).
+
+- `npu_attn_layer` в plane4 больше не держит staging: конструктор
+  лениво выделяет только `cache4_` (`MAX_L*1056 B`) и ставит `packed_=true`;
+  bf16 `cache_` создаётся `_ensure_staging()` по требованию.
+- `to_packed()` после успешного `cache4_.sync_to_device()` и
+  `packed_=true` вызывает `_release_staging()` (`cache_ = buffer<bf16>()`,
+  освобождает BO); `write_rows()` plane4 делает то же после паковки
+  строк снимка. `set_max_length()` берёт старую высоту из
+  `eng_->t.plane_rows()` (а не из возможно уже освобождённого `cache_`)
+  и пересоздаёт staging через `to_bf16()`/`_ensure_staging()`.
+- Все bf16-потребители пересоздают staging перед доступом:
+  `to_bf16()`, `read_rows()`, `zero_rows()`, `mirror_from_cpu()`,
+  `append_rows()`, `quantize_rows()`, `_read_plane()`, `set_max_length()`;
+  `to_bf16()` при `seen_==0` создаёт чистый staging и сбрасывает
+  `packed_=false` (prefill после decode/reset). `_ensure_staging()`
+  также синхронизирует нули на устройство. `forward()` разрешает
+  отсутствующий `cache_` только при `plane4 && packed_`.
+- V4/16-bit путь не менялся: там `cache_` — единственный кэш и
+  `_release_staging()` его не трогает (`!eng_->t.plane4` guard).
+  При `FLM_PLANE4_DUMP_ROWS` staging тоже сохраняется для debug-проверки.
+
+Память при `-c 12288` (`MAX_L=16384`, свежий сервер, до запросов):
+
+| | plane4 до | plane4 после | V4 (флаг off) |
+|---|---|---|---|
+| VmSize | 39 065 932 kB | **38 017 196 kB** | 38 787 696 kB |
+| KV BO (16 слоёв) | staging 1024 + plane 272 = 1296 MiB | **plane 272 MiB** (номинал 264 MiB) | **1024 MiB** |
+| `VmSize` vs V4 | +278 304 kB (+272 MiB) | **−770 500 kB (−752.4 MiB)** | — |
+
+BO-маппинги `/dev/accel/accel0` подтверждают ту же разницу:
+18 832 384 kB против 19 602 432 kB (−770 048 kB = −752 MiB);
+16 staging-маппингов по 64 MiB (1024 MiB) в plane4 на загрузке
+отсутствуют, остаются только 16 plane4 по 17 MiB (272 MiB aligned).
+Номинальная KV-память формата plane4 = 1056 B/ключ (3.88× меньше V4).
+Примечание: после первого запроса libhrx включает model-reuse кэш
+нативных буферов и оставляет освобождённые staging-маппинги
+зарезервированными для повторного использования (VmSize после
+запроса это отражает); логически движок staging не удерживает, и
+повторные запросы переиспользуют кэш без роста.
+
+Гейты (lib `04a7e0e8`, xclbin plane4 `47dfc31f`, RTP 43008/20768;
+V4 flag off RTP 57408/36864):
+
+| гейт | результат |
+|---|---|
+| plane4 `17*23` / BANANA / Paris | `391` / `2 + 2 is 4.` + `BANANA` / `Paris` |
+| plane4 exact-512 | md5 `0e6395ad974bd16c37d99d242a35ca8d` (= V4) |
+| plane4 exact-1542 | md5 `14501c87f14ef713bdb44678db969861`; decode 3.814 tps |
+| V4 (флаг off) | `391` / `2 + 2 = 4.` + `BANANA` / `Paris` / Count 1..12; exact-512 `0e6395ad`; decode 4.086 tps |
+| prefill 8.4k | plane4 ~78.6 s / V4 ~78.3 s (~100 tps, нейтрально) |
+| prefix save/resume после prefill | cold=warm `KIWI-7391` md5 `724f7802`, snapshot 299 MiB |
+| prefix save/resume после decode (`FLM_Q38_STATE_FROM_PLANE=1`) | cold=warm `KIWI-7391` md5 `724f7802` (write_rows → plane4, staging освобождён; restore → `_zero_attn_rows(1800)` + `to_bf16` пересоздаёт staging) |
+| grow/MAX_L (`-c 512` → `/set ctx-len 12288`) | grown to 16384; `391` → `391` |
+| `clear_context` (`/clear`, `_zero_attn_rows(0)`) | `391` после очистки |
+| >16k split 16368 (`-c 16384`) | `KIWI-7391` md5 `724f7802`; prefill 99.2 tps, decode 0.61 tps |
+| >16k split 32760 (`-c 32768`) | `KIWI-7391` md5 `724f7802`; prefill 92.1 tps, decode 0.25 tps |
+| split hook `FLM_Q38_REPLAY_BD_CHUNKS=4`, `-c 512` | 63/72 tok: `KIWI-7391`; `391`/`BANANA`; `[REPLAY] split form: 5 chunks, 2 ranges/stream, 1 groups` |
+| host `tq4_plane4_test` | M2 GATE PASS |
+| `devkit_check.py` / `test_devkit_*.py` (349) | ok / OK |
+| сборка `FLM_USE_HRX=1 make clean && make -j8 CXX=g++-15` | ok, lib md5 `04a7e0e8` |
+
+Остатки: HRX model-reuse кэш нативных буферов (VmSize после запроса
+не возвращается до exit, хотя BO освобождён и переиспользуется);
+прочие P2 из M6 (Count near-tie, decode_window/100k) не трогались.
+**P0 закрыт; memory claim 3.88× подтверждён на загрузке/логическом
+KV BO.**
+
 ## 9. Альтернативы, если M1 не пройдёт
 
 - **A. Слоты + непрерывный rms-заголовок** (без смены геометрии): те же 16 бит/элемент (память не выигрывает), но `slot_rms16` → один вектор: 1–2 сессии, риск низкий.
