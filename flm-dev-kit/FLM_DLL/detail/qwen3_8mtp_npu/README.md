@@ -113,6 +113,16 @@ device directly rather than calling `layer.forward()`, and they are where an
 `npu_app` and per-block BOs go, exactly as
 `qwen3_5vl_npu/qwen3_5vl_prefill.hpp` does.
 
+One verify design does not share the V4 file: the 4-bit plane
+(`FLM_TQ4_PLANE4=1`) is a separate build unit,
+`FLM_Xclbin/Qwen3_8/gated_attention_verify_plane4` (same sources, `-DPLANE4_KV`),
+and ships as its own slot, `attention_layer_plane4.xclbin`. The flag picks the
+file and the file implies the RTP pair (qk 43008 / kv 20768, locked in
+`q38npu::attn_rtp_addresses::plane4()` and `rtp_addresses.lock.txt`, gated by
+`bitstream.mk`); a package without that file throws at load rather than
+registering the V4 bitstream and hanging. `FLM_Q38_PLANE4_RTP` is a logged
+override for a locally built xclbin, not the selection.
+
 ### Prefill attention: a second bitstream over the same cache
 
 `attention_layer.xclbin` is the *verify* design, `L_TOKENS = 8`, so
@@ -398,9 +408,12 @@ add this directory as an include root.
   state copy (~3.3 MB/layer).
 - **`accepted + 1` tokens commit** — the accepted drafts plus the free base
   token at the first mismatch.
-- **RTP addresses are per-build.** If an xclbin is rebuilt, diff its
-  `rtp_addresses.txt` against `q38npu::attn_rtp_addresses`; a stale address
-  hangs in `wait()` rather than faulting.
+- **RTP addresses are per-build.** There are three verify designs, each with
+  its own pair: base (57344/36864), the TQ4 slot build (57408/36864) and the
+  4-bit plane (43008/20768, `attn_rtp_addresses::plane4()`). If an xclbin is
+  rebuilt, diff its `rtp_addresses.txt` against `q38npu::attn_rtp_addresses`; a
+  stale address hangs in `wait()` rather than faulting. `rtp_addresses.lock.txt`
+  and `bitstream.mk` are what keep the shipped pair true.
 
 ## Environment switches
 

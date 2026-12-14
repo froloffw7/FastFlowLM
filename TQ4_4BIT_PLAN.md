@@ -296,7 +296,8 @@ producer/полная запись плоскости, RTP-lock, engine-инте
 - host layout `[t/16][col][codes 4096 B | rms 128 B]`, **1056 B/ключ =
   4.125 бит** (rms-слот 4 B из-за word-aligned DMA), pack/unpack,
   append/replay дескрипторы, packed IRON qk/kv tiles, expand, rope
-  producer, plane4 xclbin (467946 B, RTP qk 43008 / kv 20768).
+  producer, plane4 xclbin (475434 B после `2dbd86df`; RTP qk 43008 / kv
+  20768).
 - **byte-exact**: prefill pack, rope-строки, append (ragged, ctx%16 =
   0/8/9/14/15), pass-2 evolution, replay реальной плоскости (chunk
   0/1/2, обе головы), expand, rms.
@@ -305,6 +306,37 @@ producer/полная запись плоскости, RTP-lock, engine-инте
   Y cos 0.9989.
 - plane4 verify **132 ms/row** (V4 194); default V4: 391, exact-512
   byte-identical, RTP 57408.
+
+**Production slot (P1, 2026-12-14).** Плоскость больше не требует env.
+Она получила собственный build unit
+`FLM_Xclbin/Qwen3_8/gated_attention_verify_plane4` (`-DPLANE4_KV`, тот же
+`HOME_DIR`, свой `build/`), артефакт
+`xclbins-Qwen3_8_gated_attention_verify_plane4` и слот
+`attention_layer_plane4.xclbin` (`kernel_assignment.json/.md`,
+`src/xclbins/Qwen3.8-27B-NPU2/`, `activate.sh`). Слова зашиты в движке:
+`attn_rtp_addresses::plane4()` = `{43008, 20768}`; `bitstream.mk` теперь
+валит сборку, если MLIR даёт другую пару (три дизайна: 57344/36864,
+57408/36864, 43008/20768), а `rtp_addresses.lock.txt` фиксирует
+plane4-станзу. `FLM_Q38_PLANE4_RTP` остался только отладочным override:
+при наличии переменной движок печатает
+`[WARNING] RTP word overridden by FLM_Q38_PLANE4_RTP` и берёт слова из
+неё, без переменной — константы. Файл выбирает флаг, не env:
+`FLM_TQ4_PLANE4=1` → `attention_layer_plane4.xclbin`, иначе
+`attention_layer.xclbin`; при загрузке печатается одна строка
+`[FLM] attention verify: <file>, RTP qk <qk>, kv <kv>`, а отсутствие
+plane4-файла — ошибка загрузки с его именем, не «молча V4 и висяк».
+
+Гейты P1 (2026-12-14, один движок, три пакета, env не задан):
+
+| пакет | лог | RTP | 17*23 | exact-512 | BANANA | verify @8.4k |
+|---|---|---|---|---|---|---|
+| plane4 (`FLM_TQ4_PLANE4=1`) | `attention_layer_plane4.xclbin` | 43008/20768 | 391 | `0e6395ad` = V4 | `2 + 2 is 4.` + `BANANA` | 195.9 ms/row |
+| V4 TQ4 (флаг off) | `attention_layer.xclbin` | 57408/36864 | 391 | `0e6395ad` | `2 + 2 = 4.` + `BANANA` | 189.1 ms/row |
+| base (без TQ4) | `attention_layer.xclbin` | 57344/36864 | 391 | `0e6395ad` | `2 + 2 = 4.` + `BANANA` | 121.6 ms/row |
+
+`FLM_Q38_PLANE4_RTP=43008:20768` поверх plane4 печатает WARNING и даёт тот
+же `391`; удалённый `attention_layer_plane4.xclbin` — ошибку загрузки с
+полным путём.
 
 **Плоский attention найден и исправлен 2026-12-14 (`d1505e9d`).**
 `attn_kv` разворачивал V коды через `tq4aie::expand_codes`, а это

@@ -9,6 +9,8 @@
 /// the numbers alone.
 #include "verify/npu/attn_sequence.hpp"
 
+#include "utils/debug_utils.hpp"
+
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -18,15 +20,13 @@ namespace q38npu {
 
 using namespace attn_tiles;
 
-attn_rtp_addresses attn_rtp_addresses::plane4_from_env() {
+attn_rtp_addresses attn_rtp_addresses::plane4_with_env_override() {
+    attn_rtp_addresses r = plane4();
     const char* e = std::getenv("FLM_Q38_PLANE4_RTP");
-    if (!e || !e[0])
-        throw std::runtime_error(
-            "FLM_TQ4_PLANE4=1 needs the 4-bit-plane attention_layer.xclbin and "
-            "its RTP words. That build does not exist yet in this tree (it "
-            "needs iron/attn.py's packed tiles); when it does, pass its "
-            "xclbins/rtp_addresses.txt as FLM_Q38_PLANE4_RTP=qk:kv -- guessing "
-            "a word hangs the pass instead of failing it.");
+    if (!e || !e[0]) return r;
+    // A local xclbin under iteration: genuinely useful, and exactly the kind
+    // of lever that must be visible when it fires. The shipped path never sets
+    // this -- the constants above are the locked ones.
     const char* colon = std::strchr(e, ':');
     if (!colon)
         throw std::runtime_error(
@@ -36,7 +36,10 @@ attn_rtp_addresses attn_rtp_addresses::plane4_from_env() {
     const unsigned long kv = std::strtoul(colon + 1, nullptr, 10);
     if (qk == 0 || kv == 0 || qk > 0xFFFFFFFFul || kv > 0xFFFFFFFFul)
         throw std::runtime_error("FLM_Q38_PLANE4_RTP: a word is out of range");
-    attn_rtp_addresses r;
+    header_print("WARNING", "RTP word overridden by FLM_Q38_PLANE4_RTP: qk "
+                                << r.qk << " -> " << qk << ", kv " << r.kv
+                                << " -> " << kv << " (the shipped plane4 build "
+                                "is qk 43008, kv 20768)");
     r.qk = (uint32_t)qk;
     r.kv = (uint32_t)kv;
     return r;

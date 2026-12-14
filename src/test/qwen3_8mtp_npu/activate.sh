@@ -30,6 +30,10 @@ copy_if_different $FLM_DEVKIT_DIR/FLM_DLL/build/lib/libqwen3_8mtp_npu.so ../../l
 copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/MTP_decoding/build/QWEN3_8_27B/xclbins/MTP_layer.xclbin ../../xclbins/Qwen3.8-27B-NPU2/
 copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/gate_delta_net_verify/build/QWEN3_8_27B/xclbins/deltanet_layer.xclbin ../../xclbins/Qwen3.8-27B-NPU2/
 copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/gated_attention_verify/build/QWEN3_8_27B/xclbins/layer.xclbin ../../xclbins/Qwen3.8-27B-NPU2/attention_layer.xclbin
+# The 4-bit plane's verify build (FLM_TQ4_PLANE4=1): a separate unit and a
+# separate slot, so the V4 artifact above keeps its name and words. Its RTP
+# pair (43008/20768) is hard-coded in the engine and gated by its build.
+copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/gated_attention_verify_plane4/build/QWEN3_8_27B/xclbins/layer.xclbin ../../xclbins/Qwen3.8-27B-NPU2/attention_layer_plane4.xclbin
 copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/gated_attention_prefill/build/xclbins/attn.xclbin ../../xclbins/Qwen3.8-27B-NPU2/attention_prefill.xclbin
 copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/lm_head_npu_bin/build/QWEN3_8_27B/xclbins/lm_head.xclbin ../../xclbins/Qwen3.8-27B-NPU2/
 copy_if_different $FLM_DEVKIT_DIR/FLM_Xclbin/Qwen3_8/lm_head_8/build/QWEN3_8_27B/xclbins/lm_head.xclbin ../../xclbins/Qwen3.8-27B-NPU2/lm_head_8.xclbin

@@ -85,16 +85,19 @@ public:
         npu_app_manager* mgr = npu->register_xclbin(xclbin_path);
         q38npu::attn_rtp_addresses attn_rtp{};
         if (qwen38::tq4::plane4())
-            // The 4-bit plane's verify build is a different kernel: its RTP
-            // words are only known once that MLIR exists, so they are read from
-            // the build's own rtp_addresses.txt (threaded in as
-            // FLM_Q38_PLANE4_RTP) instead of being guessed here. A stale word
-            // does not fault -- it hangs the pass.
-            attn_rtp = q38npu::attn_rtp_addresses::plane4_from_env();
+            // The 4-bit plane's verify build is a different bitstream with its
+            // own locked words (43008/20768). FLM_Q38_PLANE4_RTP does not
+            // select them: it is a logged override for a local xclbin only.
+            attn_rtp = q38npu::attn_rtp_addresses::plane4_with_env_override();
         else if (qwen38::tq4::verify_tq4())
             // The TQ4 verify build adds two 64-byte LUT buffers to every qk
             // tile; only its RTP word moves (57408, kv stays 36864).
-            attn_rtp.qk = 57408;
+            attn_rtp.qk = q38npu::attn_rtp_addresses::tq4_qk;
+        // The two facts whose disagreement hangs the pass, together on one
+        // line: the file the flag picked and the words the engine writes.
+        header_print("FLM", "attention verify: "
+                                << std::filesystem::path(xclbin_path).filename().string()
+                                << ", RTP qk " << attn_rtp.qk << ", kv " << attn_rtp.kv);
         attn_eng_ = std::make_unique<q38npu::attn_engine>(
             mgr->create_app(),
             q38npu::attn_layout::build(max_len, /*L=*/8),

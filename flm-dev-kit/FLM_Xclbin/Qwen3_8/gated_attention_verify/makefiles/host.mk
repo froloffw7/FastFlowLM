@@ -30,7 +30,7 @@ CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
 # The CPU golden references (host/cpu_ref_*) are OpenMP-parallel over weight row
 # blocks; without this they still build, just single-threaded.
 CXX_FLAGS += -fopenmp
-CXX_FLAGS += -Ihost
+CXX_FLAGS += -I${HOME_DIR}/host
 CXX_FLAGS += -I/opt/xilinx/xrt/include
 CXX_FLAGS += -I$(HOST_COMMON_DIR)
 CXX_FLAGS += -MMD -MP
@@ -46,9 +46,14 @@ LDFLAGS += -L$(HOST_COMMON_DIR)
 LDFLAGS += -lxrt_coreutil $(HOST_COMMON_DIR)/../../../src/lib/xrt/libaiebu.a
 LDFLAGS += -lboost_program_options -lboost_filesystem
 
-# Find all source files in host/ directory (including subdirectories)
-HOST_SOURCES := $(shell find host -name '*.cpp')
-HOST_OBJECTS := $(HOST_SOURCES:%.cpp=build/%.o)
+# Find all source files in the unit's host/ directory (including
+# subdirectories). Inputs are resolved from HOME_DIR and outputs are written
+# under the current directory's build/, so a unit that includes this fragment
+# with another unit's HOME_DIR (gated_attention_verify_plane4) builds the same
+# host into its own tree. For a unit whose HOME_DIR is its own directory the
+# paths and commands are exactly what they were before.
+HOST_SOURCES := $(shell find ${HOME_DIR}/host -name '*.cpp')
+HOST_OBJECTS := $(patsubst ${HOME_DIR}/%.cpp,build/%.o,$(HOST_SOURCES))
 HOST_DEPENDS := $(HOST_OBJECTS:.o=.d)
 
 # Default target
@@ -61,7 +66,7 @@ build/$(HOST_C_TARGET): $(HOST_OBJECTS)
 	$(CXX) $(CXX_FLAGS) $^ -o $@ $(LDFLAGS)
 
 # Compile source files and generate dependencies
-build/%.o: %.cpp
+build/%.o: ${HOME_DIR}/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXX_FLAGS) -c $< -o $@
 

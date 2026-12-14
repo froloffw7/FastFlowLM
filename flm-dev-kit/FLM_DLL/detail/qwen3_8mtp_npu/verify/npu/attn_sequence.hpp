@@ -85,11 +85,19 @@ constexpr int kv_cache_arg_id = 4;   ///< | k plane | v plane |
 /// **These are per-build.** They come out of the bitstream's
 /// input_with_addresses.mlir and land in xclbins/rtp_addresses.txt; a stale
 /// value does not fault, it writes into some other buffer and the run hangs in
-/// the wait. The defaults below are the ones this repository's
-/// gated_attention_verify build emits -- and are deliberately NOT the
-/// qwen3_5vl header's 53248 / 53536, which belong to a different design.
+/// the wait. There are three verify designs, each with its own pair:
 ///
-/// Whenever the xclbin is rebuilt, diff rtp_addresses.txt against these.
+///   base    attention_layer.xclbin          qk 57344 / kv 36864
+///   TQ4     attention_layer.xclbin (slot)   qk 57408 / kv 36864
+///   plane4  attention_layer_plane4.xclbin   qk 43008 / kv 20768
+///
+/// The "slot" row is the TQ4 build sharing the base file name; layer_stack
+/// picks its word when FLM_TQ4_VERIFY is set. The plane4 row has its own file
+/// and its own words, selected by FLM_TQ4_PLANE4. They are deliberately NOT
+/// the qwen3_5vl header's 53248/53536, which belong to a different design.
+/// `rtp_addresses.lock.txt` records the pair CI builds and
+/// gated_attention_verify/makefiles/bitstream.mk fails a build whose MLIR
+/// disagrees with it, which is what keeps these constants true.
 struct attn_rtp_addresses {
     /// Base (bf16) verify build.  The TQ4 verify build adds the two LUT
     /// buffers to each qk tile and shifts this to 57408; layer_stack picks
@@ -97,15 +105,32 @@ struct attn_rtp_addresses {
     uint32_t qk = 57344;   ///< RTP_L_attn_qk_core_{2,4}_{4,5}
     uint32_t kv = 36864;   ///< RTP_L_attn_kv_core_{3,5}_{4,5}
 
-    /// The 4-bit plane's verify build (FLM_TQ4_PLANE4=1). Its layout adds the
-    /// rms streams and the expand scratch, so both words move and the values
-    /// are only meaningful once that bitstream has been built: the build writes
-    /// them to `xclbins/rtp_addresses.txt`. They are passed in as
-    /// `FLM_Q38_PLANE4_RTP="<qk>:<kv>"` rather than hard-coded, because a
-    /// guessed address is a hang, not an error; the throw here is the guard
-    /// that keeps an unset value from reaching a dispatch.
-    static attn_rtp_addresses plane4_from_env();
+    /// The TQ4 slot build's qk word; its kv stays at the base 36864.
+    static constexpr uint32_t tq4_qk = 57408;
+
+    /// The 4-bit plane's verify build (FLM_TQ4_PLANE4=1,
+    /// `attention_layer_plane4.xclbin`). Its layout adds the rms streams and
+    /// the expand scratch, so both words move. These are the locked constants:
+    /// the build gate and the lock file are what keeps them honest.
+    static constexpr attn_rtp_addresses plane4() { return {43008, 20768}; }
+
+    /// plane4(), with `FLM_Q38_PLANE4_RTP="<qk>:<kv>"` as a *logged* override
+    /// for a locally built xclbin. Unset -- the normal case -- returns the
+    /// constants above untouched.
+    static attn_rtp_addresses plane4_with_env_override();
 };
+
+/// The two pairs this header owns, asserted where they are compiled. A change
+/// to either is a change to rtp_addresses.lock.txt and to every engine that
+/// hard-codes it; the build gate catches the bitstream, these catch the engine.
+namespace attn_rtp_locked {
+inline constexpr attn_rtp_addresses base{};
+inline constexpr attn_rtp_addresses p4 = attn_rtp_addresses::plane4();
+static_assert(base.qk == 57344 && base.kv == 36864,
+              "the base verify RTP moved; update rtp_addresses.lock.txt and this pair together");
+static_assert(p4.qk == 43008 && p4.kv == 20768,
+              "the plane4 verify RTP moved; update rtp_addresses.lock.txt and this pair together");
+} // namespace attn_rtp_locked
 
 // ==========================================================================
 /// Emit the whole pass into `seq`.

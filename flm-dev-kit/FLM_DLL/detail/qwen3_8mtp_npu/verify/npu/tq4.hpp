@@ -42,9 +42,12 @@ constexpr int DIM = 256;
 /// decides which *layout* the verify path and the sequence use.
 ///
 /// It is a host-layout switch, not a bitstream switch: the xclbin it needs is
-/// a separate plane4 build (`-DPLANE4_KV`), and the engine refuses to run with
-/// this flag unless FLM_TQ4=1, FLM_TQ4_VERIFY=1 and FLM_TQ4_PREFILL_BF16=1 --
+/// a separate plane4 build (`-DPLANE4_KV`, staged as
+/// `attention_layer_plane4.xclbin`), and the engine refuses to run with this
+/// flag unless FLM_TQ4=1, FLM_TQ4_VERIFY=1 and FLM_TQ4_PREFILL_BF16=1 --
 /// see layer_stack::build and qwen3_8mtp_npu.cpp for why each is required.
+/// Its RTP words are the locked constants in attn_rtp_addresses::plane4();
+/// FLM_Q38_PLANE4_RTP overrides them for a local build and logs a warning.
 /// FLM_PLANE4_DUMP=1: the verify bitstream is the debug build with the rope
 /// tap (-DPLANE4_DUMP), which copies the pass buffer's codes+rms to the x BO
 /// once per pass. The engine also loads attention_layer_planedump.xclbin.

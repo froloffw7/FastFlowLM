@@ -184,17 +184,35 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
 
     // Every design in this model builds to layer.xclbin and they all land in
     // one flat per-model directory, so each is deployed under a distinct name;
-    // this one is attention_layer.xclbin (see the staging list in the runtime's
+    // the V4 verify design is attention_layer.xclbin and the 4-bit plane's is
+    // attention_layer_plane4.xclbin (see the staging list in the runtime's
     // test/qwen3_8mtp_npu/activate.sh). Resolved against config.exec_path,
     // never absolute -- the runtime ships xclbins/ next to the binary and
     // exec_path is how it says where.
     const std::string xclbin_dir =
         utils::path_join(config.exec_path, "xclbins", config.model_name);
-    // FLM_PLANE4_DUMP selects the debug build with the rope tap; the engine
-    // and the bitstream must agree, so the file name is the switch.
-    const std::string attn_xclbin = utils::path_join(
-        xclbin_dir, qwen38::tq4::plane4_dump() ? "attention_layer_planedump.xclbin"
-                                               : "attention_layer.xclbin");
+    // **The flag picks the file, and the file implies its RTP pair.** There is
+    // one selector for both, here, because the addresses are a property of the
+    // bitstream and a wrong pair does not fault -- it hangs the pass:
+    //
+    //   FLM_PLANE4_DUMP=1  attention_layer_planedump.xclbin  (rope-tap debug)
+    //   FLM_TQ4_PLANE4=1   attention_layer_plane4.xclbin     (qk 43008, kv 20768)
+    //   otherwise          attention_layer.xclbin            (base or TQ4 slot)
+    const char* attn_xclbin_name =
+        qwen38::tq4::plane4_dump() ? "attention_layer_planedump.xclbin"
+        : qwen38::tq4::plane4()    ? "attention_layer_plane4.xclbin"
+                                   : "attention_layer.xclbin";
+    const std::string attn_xclbin = utils::path_join(xclbin_dir, attn_xclbin_name);
+    // The plane4 flag now *implies* that file, so a package without it fails
+    // here, naming it, instead of registering a V4 bitstream and hanging on
+    // the first write.
+    if (qwen38::tq4::plane4() && !std::filesystem::exists(attn_xclbin))
+        throw std::runtime_error(
+            "FLM_TQ4_PLANE4=1 needs " + attn_xclbin +
+            ": the 4-bit plane is its own verify build "
+            "(FLM_Xclbin/Qwen3_8/gated_attention_verify_plane4), and the V4 "
+            "xclbin is not a substitute -- it reads bf16 slots and the pass "
+            "hangs. Stage the package's xclbins/ directory.");
 
     // The prefill attention core, a second bitstream over the same cache.
     // Required, not optional: module 1 has no host path, so a missing file
