@@ -110,6 +110,21 @@ struct attn_engine {
 
 // ==========================================================================
 /// One gated full-attention layer, executed on the NPU.
+///
+/// **`packed_` selects the truth.** Two BOs hold this layer's K/V rows and
+/// exactly one of them is current:
+///
+///   - `packed_ == false`: `cache_` (the bf16 staging) is the truth and the
+///     4-bit plane `cache4_` is stale -- to_packed() re-creates it before a
+///     dispatch that reads codes;
+///   - `packed_ == true`: `cache4_` is the truth and the staging is stale --
+///     to_bf16() re-creates it from the plane when a bf16 consumer needs it.
+///
+/// The staging plane is **always bf16**: it is what the prefill core reads and
+/// what the snapshot ABI (read_rows/write_rows) carries, for both cache
+/// formats. Every function below that touches a cache BO updates `packed_` and
+/// names the BO it touched, and to_packed()/to_bf16() are the only converters
+/// between the two: a third path is how the two copies silently disagree.
 class npu_attn_layer final : public qwen38::decoder_layer,
                              private qwen38::layer_state_slots {
 public:
@@ -590,21 +605,40 @@ public:
 
     int kv_row_width() const override { return (int)eng_->t.DK; }
 
-    /// K/V rows [from, to) as dense rows: token t's k is at t * DK and its v at MAX_L * DK + t * DV, so the planes are
-    /// independent of MAX_L once the rows are out.
+    /// K/V rows [from, to) as dense bf16 rows: token r's k is at (r - from) * DK
+    /// and its v likewise, so the planes are independent of MAX_L once the rows
+    /// are out.
+    ///
+    /// **The snapshot ABI is bf16 for both cache formats** (see the class
+    /// comment): the prefill core and the MTP/prefill attention ops read bf16,
+    /// and a 4-bit snapshot would need a second cache format in the server for
+    /// a 4x storage win whose cost is a re-quantisation on every save. So
+    /// `packed_` does not change here -- when this returns, the plane is still
+    /// the truth for a plane4 cache.
     void read_rows(int from, int to, void* k, void* v) override {
         const attn_layout& t = eng_->t;
         const size_t DKV = (size_t)t.DK;
-        // A prefix-cache snapshot stores raw rows with no format tag, so it is
-        // always taken packed: the hybrid bf16 prefill leaves the cache in
-        // bf16, and a snapshot that kept that would be restored into an engine
-        // whose `packed_` says otherwise. to_packed() is O(1) when packed.
-        //
-        // Plane4 is the exception the plan calls out: its rows are 1040 B, not
-        // the snapshot's 2 x DK bf16, so the ABI stays bf16 (to_bf16()) and a
-        // snapshot taken with the flag is interchangeable with the base model's
-        // -- at the cost of storing 4x more than the device BO.
-        if (t.plane4) to_bf16(); else to_packed();
+        if (t.plane4 && packed_) {
+            // Decode exactly the requested rows. to_bf16() would unpack the
+            // whole plane and clear packed_, so forward() would re-pack all of
+            // it: two full plane passes per layer per save, and the untouched
+            // prefix re-quantised from an already dequantised copy. The batch
+            // helpers take (t0, n) for exactly this.
+            if (from < 0 || to > (int)t.plane_rows() || to < from)
+                throw std::runtime_error("npu_attn_layer::read_rows: rows past the cache");
+            cache4_.sync_from_device();
+            const uint8_t* bo = reinterpret_cast<const uint8_t*>(cache4_.data());
+            const int n = to - from;
+            qwen38::tq4::unpack_plane_bf16(
+                t.p4, bo, n, tq4_cb, reinterpret_cast<uint16_t*>(k), from);
+            qwen38::tq4::unpack_plane_v_bf16(
+                t.p4, bo, n, tq4_cb, reinterpret_cast<uint16_t*>(v), from);
+            return;
+        }
+        // Slot format: a raw row IS the packed row, so pack the prefix (O(1)
+        // when already packed) and read it out. Plane4 with the staging
+        // current is the same row copy: the staging already holds bf16.
+        if (!t.plane4) to_packed();
         cache_.sync_from_device();
         for (int r = from; r < to; r++) {
             std::memcpy(static_cast<bf16*>(k) + (size_t)(r - from) * DKV, cache_.data() + t.k_at(r), DKV * sizeof(bf16));
@@ -613,25 +647,50 @@ public:
     }
     void write_rows(int from, int to, const void* k, const void* v) override {
         const attn_layout& t = eng_->t;
-        if (from < 0 || to > (int)t.plane_rows())
+        if (from < 0 || to > (int)t.plane_rows() || to < from)
             throw std::runtime_error("npu_attn_layer::write_rows: rows past the cache");
         const size_t DKV = (size_t)t.DK;
-        // Snapshots are packed (see read_rows). A partial restore can land on
-        // a hybrid cache that is still bf16: pack the untouched prefix first so
-        // the whole plane is one format, then the snapshot rows slot in.
-        to_packed();
-        // Plane4: the snapshot rows are bf16, so the whole plane goes back to
-        // bf16 before they are written and forward() re-packs before the next
-        // dispatch. (In the slot format a raw row IS the packed row, which is
-        // why the other branch can keep packed_ set.)
-        if (t.plane4) to_bf16();
-        cache_.sync_from_device();
-        for (int r = from; r < to; r++) {
-            std::memcpy(cache_.data() + t.k_at(r), static_cast<const bf16*>(k) + (size_t)(r - from) * DKV, DKV * sizeof(bf16));
-            std::memcpy(cache_.data() + t.v_at(r), static_cast<const bf16*>(v) + (size_t)(r - from) * DKV, DKV * sizeof(bf16));
+        if (!t.plane4) {
+            // Slot format: a raw snapshot row IS the packed row. A partial
+            // restore can land on a hybrid cache that is still bf16, so pack
+            // the untouched prefix first -- then the snapshot rows slot in and
+            // the whole plane is one format.
+            to_packed();
+            cache_.sync_from_device();
+            for (int r = from; r < to; r++) {
+                std::memcpy(cache_.data() + t.k_at(r), static_cast<const bf16*>(k) + (size_t)(r - from) * DKV, DKV * sizeof(bf16));
+                std::memcpy(cache_.data() + t.v_at(r), static_cast<const bf16*>(v) + (size_t)(r - from) * DKV, DKV * sizeof(bf16));
+            }
+            cache_.sync_to_device();
+            if (qwen38::tq4::enabled()) packed_ = true;
+            return;
         }
-        cache_.sync_to_device();
-        if (qwen38::tq4::enabled() && !t.plane4) packed_ = true;
+        // Plane4: the plane is the truth, so `packed_` stays true and nothing
+        // is unpacked. to_packed() covers the untouched prefix [0, seen_) --
+        // O(1) when the plane is already current, one pass when a prefill left
+        // bf16 rows -- and the snapshot rows are packed straight into
+        // [from, to) of the plane. No to_bf16(): that would put back exactly
+        // the rows just packed and make forward() quantise the whole prefix a
+        // second time, which is the silent drift on every restore (and two full
+        // passes per layer) this path exists to avoid.
+        //
+        // The staging plane is left stale. Every reader consults `packed_` (see
+        // the class comment); the prefill phase switch calls to_bf16(), which
+        // re-creates it from the plane, before the next bf16 append.
+        //
+        // No sync_from_device on the plane: between dispatches it is
+        // host-owned, and forward() is its only device writer.
+        to_packed();
+        uint8_t* bo = reinterpret_cast<uint8_t*>(cache4_.data());
+        const int n = to - from;
+        qwen38::tq4::pack_plane_bf16(t.p4, static_cast<const uint16_t*>(k), n,
+                                     tq4_seed, tq4_cb, bo, from);
+        qwen38::tq4::pack_plane_v_bf16(t.p4, static_cast<const uint16_t*>(v), n,
+                                       tq4_seed, tq4_cb, bo, from);
+        cache4_.sync_to_device();
+        // Also when to_packed() had no prefix to pack (seen_ == 0): the plane
+        // now holds exactly the rows this call wrote.
+        if (qwen38::tq4::enabled()) packed_ = true;
     }
     void zero_rows(int from, int to) override {
         const attn_layout& t = eng_->t;

@@ -872,6 +872,232 @@ void test_bf16_staging() {
                 (double)lay.max_l * 4096 / 1048576.0, cos);
 }
 
+// ===========================================================================
+// 8. sub-range pack/unpack: the snapshot path (npu_attn_layer::read_rows /
+//    write_rows after S1/S2). A snapshot covers [from, to) of a plane whose
+//    other rows must not move by one byte, and both directions are called on a
+//    live BO -- so every check here is "outside the range is bit-identical".
+// ===========================================================================
+void test_subrange() {
+    section("sub-range pack/unpack (snapshot path)");
+    using namespace qwen38::tq4;
+
+    constexpr int ROWS = 40;                 // spans three 16-key groups
+    const auto lay = plane4_layout::build(64);
+    const size_t row = PLANE4_HEADS * DIM;
+
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto bf16_bits = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return (uint16_t)(u >> 16);
+    };
+    // Two independent row sets: `a` fills the plane first, `b` is the snapshot.
+    // Each is a staging plane: K rows, then V rows, like the engine's BO.
+    const size_t plane_rows = (size_t)lay.max_l * row;
+    std::vector<uint16_t> a(2 * plane_rows), b(2 * plane_rows);
+    for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = bf16_bits(nd(rng));
+        b[i] = bf16_bits(nd(rng));
+    }
+    const uint16_t* ak = a.data();
+    const uint16_t* av = a.data() + plane_rows;
+    const uint16_t* bk = b.data();
+    const uint16_t* bv = b.data() + plane_rows;
+
+    // Reference planes: `full_a` packed from a, `full_b` from b.
+    std::vector<uint8_t> full_a(lay.bytes(), 0x5a), full_b(lay.bytes(), 0x5a);
+    pack_plane_bf16(lay, ak, ROWS, PLANE4_SEED, CB, full_a.data());
+    pack_plane_v_bf16(lay, av, ROWS, PLANE4_SEED, CB, full_a.data());
+    pack_plane_bf16(lay, bk, ROWS, PLANE4_SEED, CB, full_b.data());
+    pack_plane_v_bf16(lay, bv, ROWS, PLANE4_SEED, CB, full_b.data());
+
+    // FNV-1a over one key's bytes in one plane, the granularity a neighbour
+    // check needs (a whole-group write would change other keys only).
+    auto row_hash = [&](const std::vector<uint8_t>& bo, int t) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (int h4 = 0; h4 < PLANE4_HEADS; ++h4)
+            for (size_t i = 0; i < PLANE4_CODE_BYTES; ++i) {
+                h = (h ^ bo[lay.k_code_at(t, h4) + i]) * 0x100000001b3ull;
+                h = (h ^ bo[lay.v_code_at(t, h4) + i]) * 0x100000001b3ull;
+            }
+        for (int h4 = 0; h4 < PLANE4_HEADS; ++h4)
+            for (size_t i = 0; i < PLANE4_RMS_KEY_STRIDE; ++i) {
+                h = (h ^ bo[lay.k_rms_at(t, h4) + i]) * 0x100000001b3ull;
+                h = (h ^ bo[lay.v_rms_at(t, h4) + i]) * 0x100000001b3ull;
+            }
+        return h;
+    };
+
+    const int starts[] = {0, 1, 15, 16, 17};
+    const int lens[]   = {1, 8, 16};
+    int cases = 0, sentinel_cases = 0;
+    size_t rt_rms_moved = 0, rt_rms_slots = 0, rt_rms_n = 0;
+    size_t rt_code_moved = 0, rt_code_bytes = 0;
+    double rt_rms_min = 1e9, rt_rms_max = -1e9, rt_rms_sum = 0.0;
+    uint64_t checked_neighbour_rows = 0;
+
+    for (int t0 : starts)
+        for (int n : lens) {
+            if (t0 + n > ROWS) continue;
+            ++cases;
+
+            // --- expected: full_a everywhere except [t0, t0+n) from full_b ---
+            std::vector<uint8_t> want = full_a;
+            for (int t = t0; t < t0 + n; ++t)
+                for (int h4 = 0; h4 < PLANE4_HEADS; ++h4) {
+                    std::memcpy(&want[lay.k_code_at(t, h4)], &full_b[lay.k_code_at(t, h4)], PLANE4_CODE_BYTES);
+                    std::memcpy(&want[lay.v_code_at(t, h4)], &full_b[lay.v_code_at(t, h4)], PLANE4_CODE_BYTES);
+                    std::memcpy(&want[lay.k_rms_at(t, h4)], &full_b[lay.k_rms_at(t, h4)], PLANE4_RMS_KEY_STRIDE);
+                    std::memcpy(&want[lay.v_rms_at(t, h4)], &full_b[lay.v_rms_at(t, h4)], PLANE4_RMS_KEY_STRIDE);
+                }
+            check(want != full_a && want != full_b,
+                  "t0=%d n=%d: the expected plane equals one of its sources -- the check would be vacuous", t0, n);
+
+            // --- the call under test: sub-range pack into a live BO ---
+            std::vector<uint8_t> bo = full_a;
+            pack_plane_bf16(lay, bk + (size_t)t0 * row, n, PLANE4_SEED, CB, bo.data(), t0);
+            pack_plane_v_bf16(lay, bv + (size_t)t0 * row, n, PLANE4_SEED, CB, bo.data(), t0);
+            check(bo == want, "t0=%d n=%d: sub-range pack is not full_a + full_b[t0,t0+n)", t0, n);
+
+            // --- neighbours: every row hash outside the range is unchanged ---
+            uint64_t moved = 0;
+            for (int t = 0; t < (int)lay.max_l; ++t) {
+                if (t >= t0 && t < t0 + n) continue;
+                moved += row_hash(bo, t) != row_hash(full_a, t);
+                ++checked_neighbour_rows;
+            }
+            check(moved == 0, "t0=%d n=%d: %llu rows outside the range changed",
+                  t0, n, (unsigned long long)moved);
+
+            // --- sentinel: one sub-range into a fresh BO, nothing else written ---
+            ++sentinel_cases;
+            std::vector<uint8_t> s(lay.bytes(), 0x5a);
+            pack_plane_bf16(lay, bk + (size_t)t0 * row, n, PLANE4_SEED, CB, s.data(), t0);
+            pack_plane_v_bf16(lay, bv + (size_t)t0 * row, n, PLANE4_SEED, CB, s.data(), t0);
+            size_t stray = 0;
+            for (int t = 0; t < (int)lay.max_l; ++t) {
+                if (t >= t0 && t < t0 + n) continue;
+                for (int h4 = 0; h4 < PLANE4_HEADS; ++h4) {
+                    for (size_t i = 0; i < PLANE4_CODE_BYTES; ++i)
+                        stray += s[lay.k_code_at(t, h4) + i] != 0x5a ||
+                                 s[lay.v_code_at(t, h4) + i] != 0x5a;
+                    for (size_t i = 0; i < PLANE4_RMS_KEY_STRIDE; ++i)
+                        stray += s[lay.k_rms_at(t, h4) + i] != 0x5a ||
+                                 s[lay.v_rms_at(t, h4) + i] != 0x5a;
+                }
+            }
+            check(stray == 0, "t0=%d n=%d: %zu sentinel bytes outside the range were written", t0, n, stray);
+
+            // --- idempotence: pack is a pure function of the bf16 rows (same
+            // input, same bytes), and a pack -> unpack -> pack round trip
+            // moves no code byte at all. (The RMS slot is recomputed from the
+            // decoded row, so it moves by a fraction of a percent; the codes --
+            // what the kernel's LUT reads -- do not move, measured below.)
+            std::vector<uint8_t> pure = full_a;
+            pack_plane_bf16(lay, bk + (size_t)t0 * row, n, PLANE4_SEED, CB, pure.data(), t0);
+            pack_plane_v_bf16(lay, bv + (size_t)t0 * row, n, PLANE4_SEED, CB, pure.data(), t0);
+            check(pure == bo, "t0=%d n=%d: packing the same rows twice is not byte-identical", t0, n);
+
+            std::vector<uint16_t> kd((size_t)n * row), vd((size_t)n * row);
+            unpack_plane_bf16(lay, bo.data(), n, CB, kd.data(), t0);
+            unpack_plane_v_bf16(lay, bo.data(), n, CB, vd.data(), t0);
+            std::vector<uint8_t> again = bo;
+            pack_plane_bf16(lay, kd.data(), n, PLANE4_SEED, CB, again.data(), t0);
+            pack_plane_v_bf16(lay, vd.data(), n, PLANE4_SEED, CB, again.data(), t0);
+            size_t code_moved = 0, rms_moved = 0;
+            for (int t = t0; t < t0 + n; ++t)
+                for (int h4 = 0; h4 < PLANE4_HEADS; ++h4) {
+                    for (size_t i = 0; i < PLANE4_CODE_BYTES; ++i)
+                        code_moved += again[lay.k_code_at(t, h4) + i] != bo[lay.k_code_at(t, h4) + i] ||
+                                      again[lay.v_code_at(t, h4) + i] != bo[lay.v_code_at(t, h4) + i];
+                    for (int plane = 0; plane < 2; ++plane) {
+                        const size_t at = plane ? lay.v_rms_at(t, h4) : lay.k_rms_at(t, h4);
+                        const size_t q1 = load_rms16(&bo[at]), q2 = load_rms16(&again[at]);
+                        rms_moved += q1 != q2;
+                        if (q1 > 0) {
+                            const double ratio = (double)q2 / (double)q1;
+                            rt_rms_min = std::min(rt_rms_min, ratio);
+                            rt_rms_max = std::max(rt_rms_max, ratio);
+                            rt_rms_sum += ratio;
+                            ++rt_rms_n;
+                        }
+                    }
+                }
+            check(code_moved == 0, "t0=%d n=%d: a pack->unpack->pack round trip moved %zu code bytes", t0, n, code_moved);
+            rt_code_moved += code_moved;
+            rt_code_bytes += (size_t)2 * (size_t)n * PLANE4_HEADS * PLANE4_CODE_BYTES;
+            rt_rms_moved += rms_moved;
+            rt_rms_slots += (size_t)2 * (size_t)n * PLANE4_HEADS;
+        }
+    // The RMS is re-derived from the decoded row, whose second moment is the
+    // codebook's (0.988), so a round trip rescales a row by 0.4% on average and the
+    // per-head spread is the 256-sample noise of that second moment. The bound
+    // is deliberately loose: what the engine's correctness rests on is the code
+    // stream below, which does not move at all.
+    check(rt_rms_n > 0 && rt_rms_min > 0.9 && rt_rms_max < 1.1,
+          "a round trip rescales a row by [%.4f, %.4f], expected about 1", rt_rms_min, rt_rms_max);
+    std::printf("  %d sub-ranges over t0 in {0,1,15,16,17}, n in {1,8,16}: "
+                "byte-exact against a full-plane reference, %d sentinel planes, "
+                "%llu neighbour row hashes unchanged\n",
+                cases, sentinel_cases, (unsigned long long)checked_neighbour_rows);
+    std::printf("  idempotence: same rows twice -> identical bytes; "
+                "pack->unpack->pack: %zu/%zu code bytes moved, %zu/%zu rms "
+                "slots re-derived (ratio %.4f..%.4f, mean %.4f -- codebook "
+                "second moment, not this code)\n",
+                rt_code_moved, rt_code_bytes, rt_rms_moved, rt_rms_slots,
+                rt_rms_min, rt_rms_max,
+                rt_rms_n ? rt_rms_sum / (double)rt_rms_n : 1.0);
+
+    // --- edges in the sub-range path: a zero row, and a row at rms = 16 ---
+    {
+        std::vector<uint16_t> zero((size_t)row, 0), out((size_t)row, 0x7fc0);
+        std::vector<uint8_t> bo(lay.bytes(), 0x5a);
+        pack_plane_bf16(lay, zero.data(), 1, PLANE4_SEED, CB, bo.data(), 17);
+        pack_plane_v_bf16(lay, zero.data(), 1, PLANE4_SEED, CB, bo.data(), 17);
+        unpack_plane_bf16(lay, bo.data(), 1, CB, out.data(), 17);
+        // -0.0 is a legitimate encoding of zero: compare the magnitude bits.
+        bool all_zero = true;
+        for (size_t i = 0; i < row; ++i) all_zero &= (out[i] & 0x7fffu) == 0;
+        check(all_zero, "a zero row does not decode to zeros (rms 0)");
+        check(load_rms16(bo.data() + lay.k_rms_at(17, 0)) == 0, "a zero row does not encode rms 0");
+        // the neighbours of key 17 inside its own group are untouched
+        bool neighbours = bo[lay.k_code_at(16, 0)] == 0x5a &&
+                          bo[lay.k_code_at(18, 0)] == 0x5a &&
+                          bo[lay.v_rms_at(31, 3)] == 0x5a;
+        check(neighbours, "a one-row sub-range touched a neighbour in the same 16-key group");
+
+        // rms at the top of the 16-bit scale: the largest value the field holds
+        std::vector<uint16_t> big((size_t)row);
+        auto bf16_of = [](float f) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            u += 0x7fffu + ((u >> 16) & 1u);
+            return (uint16_t)(u >> 16);
+        };
+        for (size_t i = 0; i < row; ++i) big[i] = bf16_of(40.0f);
+        std::vector<uint8_t> bob(lay.bytes(), 0x5a);
+        pack_plane_bf16(lay, big.data(), 1, PLANE4_SEED, CB, bob.data(), 16);
+        const uint16_t q = load_rms16(bob.data() + lay.k_rms_at(16, 0));
+        check(q == 65535, "an out-of-range row does not clamp rms to 65535 (got %u)", (unsigned)q);
+        unpack_plane_bf16(lay, bob.data(), 1, CB, out.data(), 16);
+        float scale = q16_to_rms(q);
+        check(scale == 16.0f, "rms 65535 does not decode to 16.0 (got %f)", (double)scale);
+        bool finite = true;
+        for (size_t i = 0; i < row; ++i) {
+            uint32_t u = (uint32_t)out[i] << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            finite &= std::isfinite(f);
+        }
+        check(finite, "the clamped row decoded to a non-finite value");
+        std::printf("  edges: zero row -> rms 0 -> exact zeros; rms clamps to 65535 "
+                    "(scale %.1f), neighbours in the same group untouched\n", (double)scale);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -884,6 +1110,7 @@ int main() {
     test_roundtrip();
     test_boundaries();
     test_bf16_staging();
+    test_subrange();
     test_plane_throughput();
 
     if (g_failures == 0) {

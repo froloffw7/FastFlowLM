@@ -1903,7 +1903,16 @@ int qwen3_8mtp_npu::Impl::read_state(hybrid_engine_state& base, int kv_from) {
     // speculate() declines when the id log and the context disagree; a state of such a context would carry the same mismatch
     if (st == nullptr || stack.empty() || (int)committed_ids.size() != length) return -1;
     kv_from = std::clamp(kv_from, 0, length);
-    header_print_r("FLM", "Reading state at context length " + std::to_string(length) + ", K/V rows from " + std::to_string(kv_from));
+    const bool plane4 = qwen38::tq4::plane4();
+    header_print_r("FLM", "Reading state at context length " + std::to_string(length) + ", K/V rows from " + std::to_string(kv_from) +
+                          " (format bf16, cache " + (plane4 ? "plane4" : "slot") + ")");
+    // Test lever for the packed read path: a save normally happens right after a
+    // prefill, which leaves bf16 rows in the staging plane, so read_rows() would
+    // take its staging branch every time. With this set the plane is made
+    // current first and read_rows() decodes the requested rows out of it -- the
+    // path a decode-first save (and any future packed snapshot) takes. Same
+    // bytes either way, only a different BO; off unless asked for.
+    if (plane4 && std::getenv("FLM_Q38_STATE_FROM_PLANE")) stack.to_packed_attn_caches();
     const size_t n = stack.size();
     st->state.assign(n, buffer<bf16>());
     st->kv_k.assign(n, buffer<bf16>());
@@ -1929,6 +1938,11 @@ int qwen3_8mtp_npu::Impl::read_state(hybrid_engine_state& base, int kv_from) {
     st->context_length = length;
     st->general_token_idx = this->general_token_idx;
     st->kv_from = kv_from;
+    // What a reader of this state may assume: dense bf16 rows, from the plane4
+    // cache when that flag built the stack. write_state refuses a state whose
+    // words are not the exact pair it would write (see qwen38_state_fits).
+    st->kv_format = hybrid_engine_state::kKvRowsBf16;
+    st->kv_source = plane4 ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot;
     return length;
 }
 
@@ -1936,6 +1950,17 @@ int qwen3_8mtp_npu::Impl::read_state(hybrid_engine_state& base, int kv_from) {
 static bool qwen38_state_fits(const qwen38_engine_state* st, qwen38::layer_stack& stack, uint32_t D, bool need_blobs) {
     if (st == nullptr || !st->filled || stack.empty() || st->state.size() != stack.size() || st->kv_k.size() != stack.size() ||
         st->kv_v.size() != stack.size() || st->context_length < st->kv_from || (int)st->ids.size() != st->context_length) {
+        return false;
+    }
+    // The rows are bf16 in every cache format and the slot and plane4 caches
+    // share that row width, so the widths below cannot tell a state written by
+    // one from the other's: the format/source words are the only check. A state
+    // of this engine (read by read_state above) always carries both; a state
+    // from before the tag existed, or from another cache format, is refused
+    // instead of being read as rows this engine may represent differently.
+    if (st->kv_format != hybrid_engine_state::kKvRowsBf16) return false;
+    if (st->kv_source != (qwen38::tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4
+                                                : hybrid_engine_state::kKvSourceSlot)) {
         return false;
     }
     const size_t rows = (size_t)(st->context_length - st->kv_from);
@@ -1972,7 +1997,8 @@ int qwen3_8mtp_npu::Impl::write_state(const hybrid_engine_state& base) {
         header_print_r("FLM", "No valid state to write");
         return -1;
     }
-    header_print_r("FLM", "Writing state at context length " + std::to_string(st->context_length));
+    header_print_r("FLM", "Writing state at context length " + std::to_string(st->context_length) +
+                          " (format bf16, cache " + (st->kv_source == hybrid_engine_state::kKvSourcePlane4 ? "plane4" : "slot") + ")");
     const int length = st->context_length;
     const int rows = length - st->kv_from;
     for (size_t i = 0; i < stack.size(); i++) {
