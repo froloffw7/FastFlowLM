@@ -491,11 +491,20 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
             if (v > 0 && v < (long)bd_cap) bd_cap = (uint32_t)v;
         }
         const uint32_t group_stride = (uint32_t)qwen38::tq4::PLANE4_GROUP_BYTES;
-        const uint32_t inner = 64;   // 4224 = 66 x 64; rms slots are 4-B words
-        const uint32_t inner_n =
-            (uint32_t)(qwen38::tq4::PLANE4_CHUNK_BYTES / inner);
-        static_assert(qwen38::tq4::PLANE4_CHUNK_BYTES % 64 == 0,
-                      "a plane4 chunk must be a whole number of 64-B runs");
+        // **Two 2112-B runs, not 66 x 64 B.** A BD's dim3 count is in 32-bit
+        // words after npu_dma_memcpy_nd's element-size fold, so 4224 B is 1056
+        // words and does not fit the 10-bit field; the first version split it
+        // into 66 runs of 64 B to stay far from the limit, i.e. 65 extra DMA
+        // iterations per chunk. That was measured and is **not** what made the
+        // 4-bit plane slower at 8.4k (336.9 -> 337.1 ms/row, i.e. nothing): the
+        // CT-side expand was, see tq4_aie.h's expand_codes. Kept because two
+        // runs are strictly less DMA work and are byte-identical on the wire
+        // (exact-512 still matches the 16-bit reference).
+        const uint32_t inner = (uint32_t)qwen38::tq4::PLANE4_CHUNK_BYTES / 2;
+        const uint32_t inner_n = 2;
+        static_assert(qwen38::tq4::PLANE4_CHUNK_BYTES % 2 == 0 &&
+                          qwen38::tq4::PLANE4_CHUNK_BYTES / 8 <= 1023,
+                      "a plane4 chunk must fit two 10-bit word-counted runs");
 
         if (chunks > bd_cap) {
             // The 10-bit chunk count: split token-major into ranges, exactly

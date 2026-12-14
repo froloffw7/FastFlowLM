@@ -361,6 +361,25 @@ inline aie::vector<bf16, 16> rms16_plane4(const uint16_t* q) {
     return acc.to_vector<bf16>();
 }
 
+/// One source byte (two 4-bit codes: low nibble = even dim) as the two bf16
+/// centroids it expands to, packed low half first.  The destination pair is
+/// always *adjacent* (dims 2b, 2b+1 of the same 8-dim block), so a byte becomes
+/// one 32-bit store and a 16-B destination run becomes one 4-word vector store.
+constexpr uint32_t cb_pair(uint8_t v) {
+    return (uint32_t)CB4_BITS[v & 0xF] | ((uint32_t)CB4_BITS[v >> 4] << 16);
+}
+
+/// The 1 KiB byte -> centroid-pair table, built at compile time so it lands in
+/// .rodata: no init code and no reliance on a zeroed .bss (Peano's CDO loader
+/// does not zero it, see the ping/pong selectors in the kernels).
+struct cb_pair_table {
+    uint32_t v[256];
+    constexpr cb_pair_table() : v() {
+        for (int i = 0; i < 256; i++) v[i] = cb_pair((uint8_t)i);
+    }
+};
+inline constexpr cb_pair_table CB4_PAIRS{};
+
 /// 2 KiB of packed codes -> 8 KiB bf16 `[db8][key][dim8]`.
 ///
 /// Byte `b` of key `t`'s 8-B group holds dims `16g+2b` (low nibble) and
@@ -368,20 +387,36 @@ inline aie::vector<bf16, 16> rms16_plane4(const uint16_t* q) {
 /// `/tmp/opencode/m3`'s expand_probe proved byte-exact against the production
 /// `dequant_slots_*`, and it is what makes the LUT path and the codebook
 /// expansion agree.
+///
+/// **Vectorised 2026-12-14.** The first version wrote two 16-bit centroids per
+/// source byte (4096 scalar stores per chunk). The expand is on the critical
+/// path -- the 4-bit plane moves 4x less DDR than the 16-bit slots, so the CT
+/// is compute-bound, and doubling the expand measurably added 257 ms/row at
+/// 8.4k -- while the bytes of a key's half (b = h*4..h*4+4) land in one
+/// contiguous, 16-B-aligned run of the destination. So one uint32 load, four
+/// table lookups and one 16-bit-times-eight vector store replace eight 16-bit
+/// stores; two keys are merged into one native 256-bit store, so a chunk is 256
+/// stores instead of 4096. Measured: 336.9 -> 225.2 ms/row at 8.4k (16-bit
+/// path 193.8), exact-512 still byte-identical.
 __attribute__((noinline)) void expand_codes(const uint8_t* __restrict codes,
                                             bf16* __restrict out) {
     constexpr int DB16 = DIM / 16;             // 16 groups of 16 dims
     constexpr int DB8 = DIM / 8;               // 32 groups of 8 dims
-    uint16_t* out16 = (uint16_t*)out;
+    uint32_t* out32 = (uint32_t*)out;
     for (int g = 0; g < DB16; g++) {
-        for (int t = 0; t < 16; t++) {
+        for (int t = 0; t < 16; t += 2) {
             const uint8_t* key = codes + g * (16 * 8) + t * 8;
-            for (int b = 0; b < 8; b++) {
-                const uint8_t v = key[b];
-                const int db8 = 2 * g + (b >> 2);
-                const int base = db8 * (16 * 8) + t * 8 + ((b & 3) * 2);
-                out16[base + 0] = CB4_BITS[v & 0xF];
-                out16[base + 1] = CB4_BITS[v >> 4];
+            for (int h = 0; h < 2; h++) {
+                const uint32_t s0 = *(const uint32_t*)(key + h * 4);
+                const uint32_t s1 = *(const uint32_t*)(key + 8 + h * 4);
+                // Two keys' 8 dims are contiguous in the destination, so this
+                // is one 256-bit (8-word) store -- the native vector width.
+                const aie::vector<uint32_t, 8> w(
+                    CB4_PAIRS.v[s0 & 0xFF], CB4_PAIRS.v[(s0 >> 8) & 0xFF],
+                    CB4_PAIRS.v[(s0 >> 16) & 0xFF], CB4_PAIRS.v[s0 >> 24],
+                    CB4_PAIRS.v[s1 & 0xFF], CB4_PAIRS.v[(s1 >> 8) & 0xFF],
+                    CB4_PAIRS.v[(s1 >> 16) & 0xFF], CB4_PAIRS.v[s1 >> 24]);
+                aie::store_v(out32 + (2 * g + h) * (int)(16 * 8 / 2) + t * 4, w);
             }
         }
     }
@@ -406,20 +441,28 @@ __attribute__((noinline)) void expand_codes(const uint8_t* __restrict codes,
 __attribute__((noinline)) void expand_codes_v(const uint8_t* __restrict codes,
                                               bf16* __restrict out) {
     constexpr int DB16 = DIM / 16;             // 16 groups of 16 dims
-    constexpr int HALF = (DIM / 8) * 64;       // 2048 bf16: keys 0..7 of one half
-    uint16_t* out16 = (uint16_t*)out;
+    constexpr int HALF32 = (DIM / 8) * 32;     // 1024 words: keys 0..7 of a half
+    uint32_t* out32 = (uint32_t*)out;
     for (int g = 0; g < DB16; g++) {
-        for (int t = 0; t < 16; t++) {
+        for (int t = 0; t < 16; t += 2) {
             const uint8_t* key = codes + g * (16 * 8) + t * 8;
             const int half = t >> 3;
             const int k8 = t & 7;
-            for (int b = 0; b < 8; b++) {
-                const uint8_t v = key[b];
-                const int db8 = 2 * g + (b >> 2);
-                const int base = half * HALF + db8 * (8 * 8) + k8 * 8 +
-                                 ((b & 3) * 2);
-                out16[base + 0] = CB4_BITS[v & 0xF];
-                out16[base + 1] = CB4_BITS[v >> 4];
+            for (int h = 0; h < 2; h++) {
+                const uint32_t s0 = *(const uint32_t*)(key + h * 4);
+                const uint32_t s1 = *(const uint32_t*)(key + 8 + h * 4);
+                // Same 256-bit store as the K form; keys t and t+1 always land
+                // in one half here because the loop steps two at a time.
+                const aie::vector<uint32_t, 8> w(
+                    CB4_PAIRS.v[s0 & 0xFF], CB4_PAIRS.v[(s0 >> 8) & 0xFF],
+                    CB4_PAIRS.v[(s0 >> 16) & 0xFF], CB4_PAIRS.v[s0 >> 24],
+                    CB4_PAIRS.v[s1 & 0xFF], CB4_PAIRS.v[(s1 >> 8) & 0xFF],
+                    CB4_PAIRS.v[(s1 >> 16) & 0xFF], CB4_PAIRS.v[s1 >> 24]);
+                // 8 dims each at bf16 index half*2048 + (2g+h)*64 + k8*8, i.e.
+                // the word index half*1024 + (2g+h)*32 + k8*4.
+                aie::store_v(out32 + half * HALF32 + (2 * g + h) * (8 * 8 / 2) +
+                                 k8 * 4,
+                             w);
             }
         }
     }

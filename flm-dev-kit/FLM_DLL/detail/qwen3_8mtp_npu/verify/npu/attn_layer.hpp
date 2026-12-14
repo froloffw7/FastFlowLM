@@ -488,6 +488,16 @@ public:
                 }
             }
             const bf16* out = eng_->x.data() + t.h2_offset;
+            if (const char* hd = std::getenv("FLM_PLANE4_DUMP_H2")) {
+                // Per-layer output of this pass, for an A/B of two builds on the
+                // same prompt (plane4 against the 16-bit slot path).
+                const std::string fn = std::string(hd) + ".L" +
+                    std::to_string(layer_) + ".ctx" + std::to_string(seen_);
+                if (FILE* fp = std::fopen(fn.c_str(), "wb")) {
+                    std::fwrite(out, sizeof(bf16), (size_t)n * D, fp);
+                    std::fclose(fp);
+                }
+            }
             float* yi = y + (size_t)base * D;
             DPROF_V(attn_widen_us, q38simd::bf16_to_f32(yi, out, (size_t)n * D));
 
