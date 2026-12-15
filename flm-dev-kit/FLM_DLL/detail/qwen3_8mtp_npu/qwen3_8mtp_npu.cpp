@@ -1032,6 +1032,30 @@ std::vector<int> qwen3_8mtp_npu::Impl::mtp_draft(const std::vector<int>& ids,
 // ===============================================
 // module 3: verify
 // ===============================================
+
+/// FLM_SPEC_MARGIN=1: print the top-1/top-2 logit gap for every verify row.
+/// A gap at bf16's resolution means the greedy choice was decided by
+/// rounding, not by the model; the TQ KV noise shows up exactly there.
+static void _log_verify_margins(const float* lg, int rows, int L, int vocab) {
+    static const bool on = [] {
+        const char* e = std::getenv("FLM_SPEC_MARGIN");
+        return e && e[0] && e[0] != '0';
+    }();
+    if (!on || !lg || rows < L) return;
+    for (int i = 0; i < L; i++) {
+        const float* r = lg + (size_t)i * (size_t)vocab;
+        int i1 = 0, i2 = 0;
+        float b1 = -1e30f, b2 = -1e30f;
+        for (int j = 0; j < vocab; j++) {
+            const float v = r[j];
+            if (v > b1) { b2 = b1; i2 = i1; b1 = v; i1 = j; }
+            else if (v > b2) { b2 = v; i2 = j; }
+        }
+        std::cout << "[margin] row=" << i << " top1=" << i1 << " top2=" << i2
+                  << " gap=" << (b1 - b2) << "\n";
+    }
+}
+
 int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
                                          const std::vector<int>& drafts,
                                          std::vector<int>& out_argmax) {
@@ -1063,6 +1087,11 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
     DPROF_B(vpass);
     out_argmax      = verify_mod->run(ids, input_idx.data());
     DPROF_REPORT(vpass, "spec verify " + std::to_string(L) + " rows");
+    {
+        int rows = 0, vocab = 0;
+        const float* lg = verify_mod->logits(rows, vocab);
+        _log_verify_margins(lg, rows, L, vocab);
+    }
     last_hidden     = verify_mod->hidden();
     last_window_len = L;
 
@@ -1818,6 +1847,11 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
     DPROF_B(vpass);
     verify_mod->run(ids, input_idx.data());
     DPROF_REPORT(vpass, "verify " + std::to_string(n) + " row(s)");
+    {
+        int rows = 0, vocab = 0;
+        const float* lg = verify_mod->logits(rows, vocab);
+        _log_verify_margins(lg, rows, n, vocab);
+    }
     last_hidden     = verify_mod->hidden();
     last_window_len = n;
 

@@ -1045,3 +1045,31 @@ breakdown + verify ms/row), `*_mem.txt`.  Cells: `p4_mtp_512/1542`,
    `VmSize` after the first request by design (logical plane4 KV BO stays
    1056 B/key and subsequent requests reuse it without growth); fresh-load
    measurement above is the clean KV memory number.
+
+## Session 14 (2026-12-15): TQ vs 0.14 answers differ -- near-tie flips
+
+Run: croft request 8193 tokens, `qwen3.8-dflash2:27b -c 16000`, temp 0,
+`/tmp/Comparación/TQ/{0.14(drafter),TQ}.flm/.txt`.  The two prompts are
+identical (prompt sections byte-identical; only the timestamp differs).
+
+- **Our bf16 control (FLM_TQ4=0) matches 0.14**: its 96-token reply is a
+  prefix of 0.14's full answer (same intro, first `NOTE
+  word-switcher.cpp:35`, 316 chars).
+- **Plane4 reproduces TQ.txt**: 96-token prefix, same intro, first note
+  `word-switcher.cpp:127`.
+- V4 (16-bit slot) diverges even earlier in the intro.  All builds are
+  deterministic with themselves; the difference is the finite KV
+  quantization error (~20 dB SNR, 4-bit codes), not engine/template/drafter.
+- `FLM_SPEC_MARGIN=1` (new, `qwen3_8mtp_npu.cpp`) prints the top-1/top-2
+  logit gap of every verify row.  The verify logits are bf16-precision;
+  on this prompt the gaps from the first cycles are 0.0, 0.0625, 0.125,
+  0.25 (bf16 ULP at magnitude 8-16), and the tied pairs are unrelated
+  tokens (e.g. `<<<` vs `Н`, ` —` vs ` не`, ` комментарий` vs ` comment`).
+  The 4-bit KV noise exceeds these gaps, so greedy argmax flips at the
+  first tie and the note order/subset follows a different-but-coherent
+  path (0.14: 16 notes in line order, 2081 tok; TQ: 17 notes, 2088 tok,
+  both comment-only, 0 edits, finish stop).
+- The earlier exact 8426 request had no early tie: plane4/V4/0.14 were
+  byte-identical for 1542 tokens.  Equality with 0.14 on an arbitrary
+  prompt is only guaranteed by bf16/base KV; C16 (5-bit) reduces noise
+  slightly but cannot remove greedy near-tie flips.
