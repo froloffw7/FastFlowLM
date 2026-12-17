@@ -1073,3 +1073,52 @@ identical (prompt sections byte-identical; only the timestamp differs).
   byte-identical for 1542 tokens.  Equality with 0.14 on an arbitrary
   prompt is only guaranteed by bf16/base KV; C16 (5-bit) reduces noise
   slightly but cannot remove greedy near-tie flips.
+
+## Session 15 (2026-12-17): code-review fixes for plane4 host state and guards
+
+Commit `9bbbfebf` (`TQ4 plane4: harden grow, snapshots, state bounds and
+kernel guards`, 14 files).  Quantization, IRON buffers and xclbins are
+unchanged; plane4 xclbin remains md5 `47dfc31f`, RTP `43008/20768` (V4
+`57408/36864`).
+
+- **Grow (`set_max_length`).**  `old_plane` now comes from each layer's own
+  `plane_rows_`, captured before `eng_->grow()`: layers 2..16 see the already
+  grown shared layout, so taking the pitch from `eng_->t` made
+  `old_plane == new_plane`.  Plane4 carries whichever copy is the truth into
+  fresh staging at the new pitch, recreates `cache4_`, and restores
+  `packed_` (packed repacks and releases staging again; a `packed_ == false`
+  staging cache stays bf16).  V4/base copy K and V planes separately using
+  old/new pitch.  Live gate: plane4 and V4 both `-c 512` ->
+  `/set ctx-len 12288` -> `Context grown to 16384; caches were resized in
+  place and keep their contents`, `391` -> `391` (`/tmp/opencode/grow_fix.log`,
+  `/tmp/opencode/grow_fix_v4.log`).
+- **Snapshots / state safety.**  Plane4 `write_rows()` pulls
+  `cache4_.sync_from_device()` before packing `[from,to)` so `sync_to_device()`
+  preserves device-written rows `[0,from)`, rejects `from > seen_`, and
+  advances the cursor for rows written contiguously; `read_rows()` validates
+  `[from,to)` on both packed and staging paths; `append_rows()` publishes
+  `packed_ = true` only after the BO upload succeeds.
+- **State validation.**  `qwen38_state_fits()` takes `max_length` from
+  `attn_engine::t.MAX_L` through `layer_stack::attention_max_length()` and
+  rejects `context_length > max_length` or `kv_from < 0` before any
+  delta/attention layer modification.  Plane4 configuration/file checks treat
+  `plane4_dump()` on the same terms as `plane4()`.
+- **ABI/ODR.**  `src/include/utils/hybrid_state.hpp` synced with
+  `flm-dev-kit/FLM_DLL/include/utils/hybrid_state.hpp` (copyright header and
+  `virtual ~hybrid_engine_state() = default;`).
+- **Kernel guards/comments.**  `rope.cc` rotates q under `PLANE4_KV` as well
+  as `TQ4_KV`; `attn_kv.cc` has a compile-time `#error` for
+  `TQ4_KV`/`PLANE4_KV` with Chess (`__chess__`) because the Chess `attn_fv`
+  branch lacks V-rms; plane4 Makefile comment clarified; stale layout comments
+  corrected to 1056 B/key, 4224/8448 B chunks/groups and 64-B rms; unused
+  wrong `PLANE4_RMS_HEAD_STRIDE = 32` removed.
+
+Gates: clean engine rebuild with `FLM_USE_HRX=1 make -j8 CXX=g++-15`
+(lib md5 `7829942aa26fffb23bbefdd69885c377`, also installed into
+`/tmp/opencode/flm_p3` and `/tmp/opencode/flm_fix_live`), host
+`tq4_plane4_test` `M2 GATE: PASS`, `devkit_check.py` ok, `git diff --check`
+clean.  Live plane4 full gate `/tmp/opencode/fixlive_gate.log`: load line
+`attention_layer_plane4.xclbin, RTP qk 43008, kv 20768`; q17 `391`; BANANA
+`2 + 2 is 4.` + `BANANA`; Paris `Paris`; croft512 prompt 8426 completion
+512, decode 3.791 tps, md5 `0e6395ad974bd16c37d99d242a35ca8d`, finish
+`length`; observed verify 128.5-129.8 ms/row in that run.
