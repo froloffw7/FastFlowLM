@@ -42,14 +42,11 @@ namespace q38npu {
 /// TQ4 codebook and rotation seed, shared with kernel/tq4_aie.h and the host
 /// packing helper (verify/npu/tq4_plane.hpp). One seed for every head/layer:
 /// the kernel's inverse transform uses the same constant.
-inline constexpr float    tq4_cb[16] = {
-    -2.734375f, -2.0625f, -1.6171875f, -1.2578125f, -0.94140625f, -0.65625f, -0.388671875f, -0.1279296875f,
-     0.1279296875f, 0.388671875f, 0.65625f, 0.94140625f, 1.2578125f, 1.6171875f, 2.0625f, 2.734375f,
-};
+inline constexpr const float (&tq4_cb)[16] = ::flm::tq4::CB;
 /// M0: the 5-bit V codebook is gone -- V now uses `tq4_cb` like K.  Kept as a
 /// note for the 5-bit fallback: it was the 32-level Lloyd-Max table for N(0,1).
 
-inline constexpr uint32_t tq4_seed = 0x1234u;
+inline constexpr uint32_t tq4_seed = ::flm::tq4::SEED;
 
 // ==========================================================================
 /// What the 16 attention layers share: the app, its sequence, and the x BO.
