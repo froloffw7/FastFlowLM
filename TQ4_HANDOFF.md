@@ -1450,3 +1450,145 @@ and `TQ4_COMMON.md`).
     `/tmp/opencode/qwen4_fix_p4_mem131k_*`, `/tmp/opencode/qwen4_fix_mem_base_compare.log`.
 - `flm run -c 512` → `/set ctx-len 12288` → `/set ctx-len 2048` → `/clear`:
   каждый ответ `391`, ошибок нет (`/tmp/opencode/qwen4_fix_grow_clear.log`).
+
+## Session 19 (2026-12-17): AVX-512 `unpack_row4` / `pack_row4` в общем plane4-кодеке
+
+Реализовано AVX-512 SIMD-ускорение построчных кодеков в
+`FLM_DLL/include/tq4/tq4_plane4.hpp` с сохранением скалярного эталона и
+fallback; формат, RTP, xclbin и флаги не менялись. Один коммит после
+зелёных гейтов: `TQ4 common: AVX-512 row codecs for plane4`.
+
+### Изменения
+
+- **`tq4/tq4_plane4.hpp`.** `<immintrin.h>` подключается строго под
+  `#if defined(__AVX512F__) && defined(__AVX512BW__)`; скалярные реализации
+  сохранены как `pack_row4_scalar<DH>` / `unpack_row4_scalar<DH>` (+
+  `*_bf16_scalar`), публичные `pack_row_k4`/`pack_row_v4`/`unpack_row4`
+  диспетчеризуют AVX-512 только для `DH = 256` и `DH = 128`, для остальных
+  `DH` и без AVX-512 используется скаляр.
+  - **Регистровый FWHT.** `DH=256` — 16 ZMM (`__m512`), `DH=128` — 8 ZMM;
+    шаги 1/2 внутри ZMM через `_mm512_permute_ps` (0xB1/0x4E), шаги 4/8 через
+    `_mm512_shuffle_f32x4` (0xB1/0x4E, cross-128-bit lane), шаги 16/32/64/128
+    между регистрами `add/sub` без записи в память; знаковые маски шагов и
+    знаки LCG (`apply_signs`) применяются XOR-ом знакового бита (`_mm512_xor_ps`
+    при `__AVX512DQ__`, иначе эквивалентный `_mm512_xor_si512`). Для `SEED`
+    маски LCG предвычислены constexpr-таблицами, для произвольного seed —
+    локальный fallback.
+  - **Векторный `unpack_row4`.** 16 центроидов `CB4` загружаются в `__m512
+    lut`; нибблы декодируются в 32-битные индексы 0..15 (low nibble — чётный
+    dim, high — нечётный) и выбираются `_mm512_permutexvar_ps(idx, lut)` по 16
+    элементов; затем регистровый FWHT, `*1/sqrt(DH)`, знаки, `*q_to_rms(rms)`
+    и точное bf16 round-to-nearest-even округление целочисленной AVX-512
+    арифметикой (`round_bf16_bits`, бит-в-бит с
+    `bf16_bits_to_float(float_to_bf16_bits(...))`, без требования BF16 ISA).
+    Добавлен `unpack_row4_bf16` — прямая запись raw bf16 bits без float-round
+    trip и промежуточного буфера.
+  - **Векторный `pack_row4`.** Сумма квадратов: четыре независимых
+    `_mm512_fmadd_ps` аккумулятора + `_mm512_reduce_add_ps` (ручной fallback
+    для MSVC); RMS/normalize/signs/регистровый FWHT/`*1/sqrt(DH)`;
+    квантование по 15 серединам `CB4` через `_mm512_cmp_ps_mask(..., _CMP_GE_OQ)`
+    + `_mm512_mask_add_epi32` с tie-to-higher; порог 7 для стандартного CB4
+    равен точному скалярному cutoff `-2^-27` (иначе float-расстояния при
+    `|x| <= 2^-27` округляются одинаково и `nearest` выбирает 8 чуть ниже
+    нуля), пороги проверены на 15/15 границах; упаковка пар нибблов в байты
+    через `_mm512_permutex2var_epi32` + `_mm512_cvtepi32_epi8`. Добавлен
+    `pack_row_k4_bf16`/`pack_row_v4_bf16` с прямым bf16-входом.
+  - **bf16 plane-пути.** `pack_plane_bf16`, `pack_plane_v_bf16`,
+    `unpack_plane_bf16`, `unpack_plane_v_bf16` больше не создают промежуточный
+    `float vv[DH]` + конверсионный цикл; вызывают bf16-кодеки напрямую.
+    `#pragma omp parallel for` обёрнуты в `#ifdef _OPENMP`.
+- **`qwen4_moe_npu/qwen4_moe_tq4.hpp`.** `unpack_row_k_bf16` /
+  `unpack_row_v_bf16` вызывают общий `unpack_row4_bf16<DH>` напрямую в
+  `row + h*DH`, без `float vv[DH]` и второго цикла
+  `float_to_bf16_bits` (устранено двойное преобразование float→bf16→bits).
+- **`qwen3_8mtp_npu/tools/tq4_plane4_test.cpp`.** Добавлен раздел 10:
+  перекрёстный тест AVX-512 vs Scalar для `pack`/`unpack` на геометриях
+  `256x4`, `256x2`, `128x2`, `128x4`:
+  - pack: 165 f32-векторов на геометрию + 64 bf16-входа (нулевые и
+    sub-threshold векторы, отрицательные/чередующиеся/большие конечные
+    значения, инверсно-повёрнутые цели на расстоянии `1e-3` от каждой из 15
+    середин `CB4`, случайные f32/bf16 разных масштабов, нестандартный seed) —
+    коды байт-в-байт совпадают со скаляром, максимальное относительное
+    расхождение RMS `3.7e-6` (256) / `1.7e-6` (128), `rms16` отличается не
+    более чем на 1 (1 случай из 4 геометрий, сумма переставлена вектором);
+  - unpack: 190 случаев на геометрию (паттерны кодов `00/FF/88`,
+    инкрементальные/рандомные + RMS `{0,1,512,12345,65535}`) — float и
+    bf16-bit выход бит-в-бит со скаляром; проверены 15/15 cutoff-порогов
+    `nearest` при tie-to-higher;
+  - микробенчмарк ns/row (`/tmp/opencode/s19_final_tq4_plane4_test.log`):
+    `256x4` pack `1730.1 → 210.4` (x8.2), unpack `794.8 → 89.2` (x8.9);
+    `256x2` pack `1414.7 → 189.4` (x7.5), unpack `732.0 → 84.6` (x8.6);
+    `128x2` pack `695.8 → 115.8` (x6.0), unpack `335.4 → 50.6` (x6.6).
+    Full-plane (8426x4, 16 threads): pack K/V `24.6/25.4 ms` → `2.1/1.5 ms`,
+    unpack `6.3/6.1 ms` → `1.2/1.3 ms`; best of 3 K+V pack `48.4 → 2.9 ms`,
+    unpack `9.9 → 2.3 ms`; 1 thread pack `304.2 → 15.5 ms`, unpack
+    `49.8 → 6.8 ms` (скалярный baseline — сборка без AVX-512 флагов,
+    `/tmp/opencode/tq4_plane4_test_scalar.log`).
+
+### Сборка и статические гейты
+
+- Standalone: `g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -I
+  flm-dev-kit/FLM_DLL/include` — чисто без флагов и с
+  `-mavx512f -mavx512bw`; инстанцирование кодеков для `DH=128/256` также
+  компилируется объектным файлом под F+BW.
+- Host: `/tmp/opencode/s19_tq4_plane4_test` (AVX-512 flags) — `M2 GATE: PASS
+  (all checks)`, лог `/tmp/opencode/s19_final_tq4_plane4_test.log`; сборка
+  без AVX-512 флагов также `M2 GATE: PASS` (скалярный fallback, лог
+  `/tmp/opencode/tq4_plane4_test_noavx.log`).
+- Engine clean builds (`FLM_USE_HRX=1 make clean && make -j8 CXX=g++-15`):
+  - `qwen4_moe_npu`: ok, `libqwen4_moe_npu.so` 2,900,088 B, md5
+    `2172698e23ca419b606f956c8e2d93c5`
+    (`/tmp/opencode/s19_final_qwen4_build.log`);
+  - `qwen3_8mtp_npu`: ok, `libqwen3_8mtp_npu.so` 1,883,880 B, md5
+    `4d1a83e174a59203030d606d4f9a0464`
+    (`/tmp/opencode/s19_final_qwen38_build.log`);
+  - новых предупреждений в изменённых файлах нет.
+- `devkit_check.py` — `ok` (`/tmp/opencode/s19_devkit_check.log`);
+  `test_devkit_*.py` — `628 tests OK` (`/tmp/opencode/s19_test_devkit.log`);
+  `git diff --check` чист.
+
+### Живой NPU (`qwen4`, `FLM_TQ4=1 FLM_TQ4_PLANE4=1`, один инстанс)
+
+Пакет `/tmp/opencode/flm_s19_q4`, lib md5
+`2172698e23ca419b606f956c8e2d93c5`; все прогоны: `/dev/accel/accel0`
+присутствует, после каждого `pgrep -af "flm-real|flm serve"` пуст,
+`FLM_Q38_PLANE4_RTP` не задавался, `rtp_addresses.lock.txt`/`src/xclbins/`
+не менялись.
+
+- **Финал** (`/tmp/opencode/qwen4_s19_final_measure.log`): сервер default
+  ctx 8192, `--pmode performance`; `speed_short` prompt 42 → completion 96:
+  decode `14.50 tps` (prefill 0.762 s, 55.10 tps); `speed_long` prompt
+  3573 → completion 96: prefill `13.557 s` / `263.55 tps`, sparse decode
+  `13.49 tps`; `q17` → `391` (md5 `5a4b25aaed25c2ee1b74de72dc03c14e`),
+  `banana` → `2 + 2 = 4.` + `The word is **BANANA**.` (md5
+  `bd7c7ce24a83d2d131939825e2c96ca2`), `paris` → `Paris` (md5
+  `e20d37a5d7fcc4c35be6fc18a8e71bfa`). Отдельный сервер `--prefix-slots 0`:
+  prompt 3665 → `KIWI-7391` (md5 `724f7802ddd2866e3c9a75292d278467`),
+  после него `17*23` → `391`, `BANANA` → `The word is **BANANA**.`
+- **Повтор** (`/tmp/opencode/qwen4_s19c_final_measure.log`): short decode
+  `14.49 tps`, sparse 3573 decode `13.49 tps`, prefill `261.57 tps`
+  (13.660 s), `q17` → `391`.
+- **Сравнение с Session 18 и same-host контролем.** Хост-нагрузка во время
+  замеров плавала (load average 2.4–5.3), поэтому prefill коротких/длинных
+  прогонов шумит: в Session 18 follow-up `15.19 / 12.44 tps` и prefill
+  `293.50 tps` (в исходной таблице Session 18 — `340.9 tps`). Наш sparse
+  decode на финальном lib — `13.49 tps` (ранние прогоны той же реализации —
+  до `14.35 tps`), что выше `12.44` и выше same-host старого lib
+  `11.66 tps` (`/tmp/opencode/qwen4_s19_old_measure.log`) и `10.41 tps`
+  (`/tmp/opencode/qwen4_s19d_old_measure.log`); prefill 3573 на финальном
+  lib `261.6–263.6 tps`, а старый lib в том же окне даёт `262.76 tps`
+  (ранее — `279.13 tps`), т.е. prefill-разница в пределах шума хоста, при
+  этом микробенчмарк и full-plane host-pack/unpack ускорены в 7–20x.
+  Короткий decode `14.49–14.50 tps` против `15.19` Session 18 — в пределах
+  host-шума (same-host старый lib `15.68 tps` в более раннем окне).
+
+### Живой NPU (`qwen3.8`, smoke)
+
+Пакет `/tmp/opencode/flm_s19_p3`, lib md5
+`4d1a83e174a59203030d606d4f9a0464`; лог
+`/tmp/opencode/qwen38_s19_final_gate.log`: load line
+`attention verify: attention_layer_plane4.xclbin, RTP qk 43008, kv 20768`;
+`q17` → `391` (md5 `5a4b25aaed25c2ee1b74de72dc03c14e`), `banana` →
+`2 + 2 is 4.` + `BANANA` (md5 `ed1944cda868c1cca98395f85c42c85e`),
+`paris` → `Paris` (md5 `e20d37a5d7fcc4c35be6fc18a8e71bfa`); после прогона
+процессов `flm-real`/`flm serve` нет.

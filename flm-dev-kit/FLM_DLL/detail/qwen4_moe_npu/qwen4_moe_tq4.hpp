@@ -61,17 +61,14 @@ inline bool plane4() {
 }
 
 /// \brief unpack one K row (bf16-rounded) of the plane4 buffer into `row[KVD]`.
+/// Writes raw bf16 bits directly (no float scratch row and conversion loop).
 inline void unpack_row_k_bf16(const plane4_layout& lay, const uint8_t* bo,
                               int t, uint16_t* row) {
     for (int h = 0; h < lay.HEADS; ++h) {
-        float vv[DH];
-        const size_t code_off = lay.k_code_at(t, h);
-        const size_t rms_off = lay.k_rms_at(t, h);
-        ::flm::tq4::unpack_row4<DH>(
-            bo + code_off, ::flm::tq4::load_rms16(bo + rms_off),
-            ::flm::tq4::CB, vv);
-        for (int c = 0; c < DH; ++c)
-            row[(size_t)h * DH + c] = ::flm::tq4::float_to_bf16_bits(vv[c]);
+        ::flm::tq4::unpack_row4_bf16<DH>(
+            bo + lay.k_code_at(t, h),
+            ::flm::tq4::load_rms16(bo + lay.k_rms_at(t, h)),
+            ::flm::tq4::CB, row + (size_t)h * DH);
     }
 }
 
@@ -79,14 +76,10 @@ inline void unpack_row_k_bf16(const plane4_layout& lay, const uint8_t* bo,
 inline void unpack_row_v_bf16(const plane4_layout& lay, const uint8_t* bo,
                               int t, uint16_t* row) {
     for (int h = 0; h < lay.HEADS; ++h) {
-        float vv[DH];
-        const size_t code_off = lay.v_code_at(t, h);
-        const size_t rms_off = lay.v_rms_at(t, h);
-        ::flm::tq4::unpack_row4<DH>(
-            bo + code_off, ::flm::tq4::load_rms16(bo + rms_off),
-            ::flm::tq4::CB, vv);
-        for (int c = 0; c < DH; ++c)
-            row[(size_t)h * DH + c] = ::flm::tq4::float_to_bf16_bits(vv[c]);
+        ::flm::tq4::unpack_row4_bf16<DH>(
+            bo + lay.v_code_at(t, h),
+            ::flm::tq4::load_rms16(bo + lay.v_rms_at(t, h)),
+            ::flm::tq4::CB, row + (size_t)h * DH);
     }
 }
 

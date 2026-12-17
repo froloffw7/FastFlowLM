@@ -1627,6 +1627,306 @@ void test_geometry_subrange(const char* label) {
                 rt_code_moved, rt_code_bytes);
 }
 
+// ===========================================================================
+// 10. AVX-512 vs scalar row-codec cross-test and micro-benchmark.
+// ===========================================================================
+template <int DH, int KVH>
+void test_geometry_avx512_cross(const char* label) {
+    section("AVX-512 vs scalar row codec cross-test");
+    (void)KVH;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if constexpr (DH == 256 || DH == 128) {
+        const float* cb = flm::tq4::CB;
+        const uint32_t seed = flm::tq4::SEED;
+        int pack_cases = 0, pack_code_bad = 0, pack_dispatch_bad = 0;
+        int pack_bf16_bad = 0, unpack_cases = 0, unpack_bad = 0;
+        int unpack_bf16_bad = 0, q_bad = 0, q_delta1 = 0;
+        double max_rms_rel = 0.0;
+
+        auto check_unpack = [&](const uint8_t* codes, uint16_t rq) {
+            ++unpack_cases;
+            float os[DH], ov[DH], op[DH];
+            float ros = -1.0f, rov = -2.0f, rop = -3.0f;
+            flm::tq4::unpack_row4_scalar<DH>(codes, rq, cb, os, &ros);
+            flm::tq4::unpack_row4_avx512<DH>(codes, rq, cb, ov, &rov);
+            flm::tq4::unpack_row4<DH>(codes, rq, cb, op, &rop);
+            const bool bad =
+                std::memcmp(os, ov, sizeof(os)) != 0 || ros != rov ||
+                std::memcmp(op, ov, sizeof(op)) != 0 || rop != rov;
+            if (bad) ++unpack_bad;
+
+            uint16_t bs[DH], bv[DH];
+            flm::tq4::unpack_row4_bf16_scalar<DH>(codes, rq, cb, bs);
+            flm::tq4::unpack_row4_bf16_avx512<DH>(codes, rq, cb, bv);
+            if (std::memcmp(bs, bv, sizeof(bs)) != 0) ++unpack_bf16_bad;
+        };
+
+        auto check_pack = [&](const float* v, uint32_t useed = flm::tq4::SEED) {
+            ++pack_cases;
+            uint8_t cs[DH / 2], cv[DH / 2], cp[DH / 2];
+            uint16_t qs = 0, qv = 0, qp = 0;
+            const float rs = flm::tq4::pack_row4_scalar<DH>(v, useed, cb, cs, &qs);
+            const float rv = flm::tq4::pack_row4_avx512<DH>(v, useed, cb, cv, &qv);
+            if (std::memcmp(cs, cv, DH / 2) != 0) ++pack_code_bad;
+            const float rp = flm::tq4::pack_row_k4<DH>(v, useed, cb, cp, &qp);
+            if (std::memcmp(cp, cv, DH / 2) != 0 || qp != qv || rp != rv)
+                ++pack_dispatch_bad;
+            const int dq = std::abs((int)qs - (int)qv);
+            if (dq > 1) ++q_bad;
+            else if (dq == 1) ++q_delta1;
+            const double rel =
+                std::fabs((double)rs - (double)rv) /
+                std::max(1.0, std::fabs((double)rs));
+            if (rel > max_rms_rel) max_rms_rel = rel;
+            check_unpack(cs, qs);
+        };
+
+        float v[DH];
+        // Zero and sub-threshold vectors (early return path).
+        std::fill(v, v + DH, 0.0f);
+        check_pack(v);
+        std::fill(v, v + DH, 1e-9f);
+        check_pack(v);
+
+        // Negative / alternating / large finite values.
+        std::fill(v, v + DH, -1.5f);
+        check_pack(v);
+        for (int d = 0; d < DH; ++d) v[d] = (d & 1) ? -2.0f : 2.0f;
+        check_pack(v);
+        for (int d = 0; d < DH; ++d)
+            v[d] = (((d * 37) % 17) - 8) * 1250.0f;
+        check_pack(v);
+        for (int d = 0; d < DH; ++d)
+            v[d] = (d % 3 == 0) ? 1.0e5f : ((d % 3 == 1) ? -5.0e4f : 3.0e4f);
+        check_pack(v);
+
+        // Inverse-rotated targets whose rotated coordinate sits 1e-3 from each
+        // CB4 midpoint.  The deltas stay well outside the float RMS summation
+        // difference while still sitting next to a quantisation boundary.
+        static const double MID[15] = {
+            -2.3984375, -1.83984375, -1.4375, -1.099609375,
+            -0.798828125, -0.5224609375, -0.25830078125, -0x1p-27,
+            0.25830078125, 0.5224609375, 0.798828125, 1.099609375,
+            1.4375, 1.83984375, 2.3984375};
+        for (int c = 0; c < 15; ++c) {
+            for (float delta : {-0.001f, 0.001f}) {
+                double target[DH];
+                const double t0 = MID[c] + (double)delta;
+                target[0] = t0;
+                double rest = (double)DH - t0 * t0;
+                if (rest < 0.0) rest = 0.0;
+                const double a = std::sqrt(rest / (double)(DH - 1));
+                for (int d = 1; d < DH; ++d) target[d] = (d & 1) ? a : -a;
+                double ss = 0.0;
+                for (int d = 0; d < DH; ++d) ss += target[d] * target[d];
+                const double rr = std::sqrt(ss / (double)DH);
+                for (int d = 0; d < DH; ++d) target[d] /= rr;
+                double raw[DH];
+                ref_from_domain(target, DH, seed, raw);
+                for (int d = 0; d < DH; ++d) v[d] = (float)raw[d];
+                check_pack(v);
+            }
+        }
+
+        // Random floats, mixed bf16-rounded and full-precision, several scales.
+        std::mt19937 rng(911 + DH * 3 + KVH);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int it = 0; it < 128; ++it) {
+            const float scale = (it % 4 == 0)   ? 0.05f
+                                : (it % 4 == 1) ? 1.0f
+                                : (it % 4 == 2) ? 8.0f
+                                                : 1.0e3f;
+            for (int d = 0; d < DH; ++d) v[d] = nd(rng) * scale;
+            if (it & 1)
+                for (int d = 0; d < DH; ++d) v[d] = (float)(bf16)v[d];
+            check_pack(v);
+        }
+        // Non-default seed exercises the scalar-generated sign masks.
+        for (int d = 0; d < DH; ++d) v[d] = nd(rng);
+        check_pack(v, 0xCAFEBABEu);
+
+        // bf16-input pack path (used by pack_plane_bf16) vs float scalar.
+        std::mt19937 rngb(313 + DH + KVH);
+        for (int it = 0; it < 64; ++it) {
+            uint16_t bits[DH];
+            float vf[DH];
+            for (int d = 0; d < DH; ++d) {
+                bits[d] = flm::tq4::float_to_bf16_bits(nd(rngb) * 2.5f);
+                vf[d] = flm::tq4::bf16_bits_to_float(bits[d]);
+            }
+            uint8_t cs[DH / 2], cv[DH / 2], cp[DH / 2];
+            uint16_t qs = 0, qv = 0, qp = 0;
+            (void)flm::tq4::pack_row4_scalar<DH>(vf, seed, cb, cs, &qs);
+            (void)flm::tq4::pack_row4_bf16_avx512<DH>(bits, seed, cb, cv, &qv);
+            (void)flm::tq4::pack_row_k4_bf16<DH>(bits, seed, cb, cp, &qp);
+            if (std::memcmp(cs, cv, DH / 2) != 0 ||
+                std::memcmp(cv, cp, DH / 2) != 0)
+                ++pack_bf16_bad;
+            const int dq = std::abs((int)qs - (int)qv);
+            if (dq > 1) ++q_bad;
+            else if (dq == 1) ++q_delta1;
+        }
+
+        // Explicit unpack patterns: all nibbles, extremes and random codes at
+        // several RMS scales.
+        for (int pat = 0; pat < 5; ++pat) {
+            uint8_t codes[DH / 2];
+            for (int b = 0; b < DH / 2; ++b) {
+                if (pat == 0) codes[b] = 0x00;
+                else if (pat == 1) codes[b] = 0xFF;
+                else if (pat == 2) codes[b] = 0x88;
+                else if (pat == 3) codes[b] = (uint8_t)(b * 37 + 11);
+                else codes[b] = (uint8_t)((b * 73 + 29) ^ (b << 3));
+            }
+            static const uint16_t RMSV[] = {0, 1, 512, 12345, 65535};
+            for (uint16_t rq : RMSV) check_unpack(codes, rq);
+        }
+
+        // The scalar cutoff threshold for each CB4 midpoint must round ties to
+        // the higher index; the vector quantiser compares x >= threshold.
+        int cutoff_bad = 0;
+        for (int c = 0; c < 15; ++c) {
+            const float t = flm::tq4::avx512_detail::STD_THRESHOLDS[c];
+            const float below = std::nextafterf(t, -1.0e30f);
+            if (flm::tq4::nearest(cb, 16, t) != c + 1 ||
+                flm::tq4::nearest(cb, 16, below) != c)
+                ++cutoff_bad;
+        }
+        check(cutoff_bad == 0, "%s: %d/15 scalar nearest cutoff thresholds wrong",
+              label, cutoff_bad);
+        check(pack_code_bad == 0,
+              "%s: pack AVX-512 vs scalar code bytes differ in %d/%d cases",
+              label, pack_code_bad, pack_cases);
+        check(pack_dispatch_bad == 0,
+              "%s: public pack_row_k4 dispatch differs from AVX-512 in %d cases",
+              label, pack_dispatch_bad);
+        check(pack_bf16_bad == 0,
+              "%s: bf16-input pack differs from scalar in %d/64 cases", label,
+              pack_bf16_bad);
+        check(q_bad == 0,
+              "%s: rms16 slot differed by more than 1 in %d cases", label,
+              q_bad);
+        check(max_rms_rel < 1e-5,
+              "%s: pack RMS max relative difference %.3g too large", label,
+              max_rms_rel);
+        check(unpack_bad == 0,
+              "%s: unpack AVX-512 vs scalar differ in %d/%d cases", label,
+              unpack_bad, unpack_cases);
+        check(unpack_bf16_bad == 0,
+              "%s: unpack bf16-bit AVX-512 vs scalar differ in %d cases",
+              label, unpack_bf16_bad);
+        std::printf("  %s: %d pack cases byte-exact (%d f32 + 64 bf16 inputs, "
+                    "max RMS rel %.2g, rms16 +-1: %d), "
+                    "%d unpack cases bit-exact (float+bf16), 15/15 cutoff ties\n",
+                    label, pack_cases, pack_cases, max_rms_rel, q_delta1,
+                    unpack_cases);
+    }
+#else
+    (void)label;
+    std::printf("  %s: AVX-512 not enabled in this build; scalar fallback only\n",
+                label);
+#endif
+}
+
+template <int DH, int KVH>
+void bench_geometry_avx512(const char* label) {
+    (void)KVH;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if constexpr (DH == 256 || DH == 128) {
+        const float* cb = flm::tq4::CB;
+        const uint32_t seed = flm::tq4::SEED;
+        constexpr int ROWS = 16;
+        constexpr int REPS = 512;
+        constexpr int TOTAL = ROWS * REPS;
+        std::vector<float> in((size_t)ROWS * DH);
+        for (int r = 0; r < ROWS; ++r)
+            for (int d = 0; d < DH; ++d)
+                in[(size_t)r * DH + d] =
+                    std::sin(0.013f * (float)(r * DH + d)) * 1.7f +
+                    0.3f * std::cos(0.031f * (float)(r * 7 + d));
+        std::vector<uint8_t> codes((size_t)ROWS * (DH / 2));
+        std::vector<uint16_t> rq(ROWS);
+        double acc = 0.0;
+        const auto barrier = [] {
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ __volatile__("" ::: "memory");
+#endif
+        };
+        double t0 = omp_get_wtime();
+        for (int rep = 0; rep < REPS; ++rep)
+            for (int r = 0; r < ROWS; ++r) {
+                const int idx = (rep * 7 + r) & (ROWS - 1);
+                uint16_t q = 0;
+                const float rms = flm::tq4::pack_row4_scalar<DH>(
+                    in.data() + (size_t)idx * DH, seed, cb,
+                    codes.data() + (size_t)idx * (DH / 2), &q);
+                acc += (double)rms + (double)q +
+                       (double)codes[(size_t)idx * (DH / 2)];
+                barrier();
+            }
+        const double pack_scalar_s = omp_get_wtime() - t0;
+
+        t0 = omp_get_wtime();
+        for (int rep = 0; rep < REPS; ++rep)
+            for (int r = 0; r < ROWS; ++r) {
+                const int idx = (rep * 7 + r) & (ROWS - 1);
+                uint16_t q = 0;
+                const float rms = flm::tq4::pack_row4_avx512<DH>(
+                    in.data() + (size_t)idx * DH, seed, cb,
+                    codes.data() + (size_t)idx * (DH / 2), &q);
+                acc += (double)rms + (double)q +
+                       (double)codes[(size_t)idx * (DH / 2)];
+                barrier();
+            }
+        const double pack_avx_s = omp_get_wtime() - t0;
+
+        // Fill the packed plane deterministically with the AVX-512 path for
+        // the unpack timings (outside the timed loops).
+        for (int r = 0; r < ROWS; ++r)
+            (void)flm::tq4::pack_row4_avx512<DH>(
+                in.data() + (size_t)r * DH, seed, cb,
+                codes.data() + (size_t)r * (DH / 2), &rq[r]);
+        std::vector<float> out((size_t)ROWS * DH);
+        t0 = omp_get_wtime();
+        for (int rep = 0; rep < REPS; ++rep)
+            for (int r = 0; r < ROWS; ++r) {
+                const int idx = (rep * 7 + r) & (ROWS - 1);
+                flm::tq4::unpack_row4_scalar<DH>(
+                    codes.data() + (size_t)idx * (DH / 2), rq[idx], cb,
+                    out.data() + (size_t)idx * DH);
+                acc += (double)out[(size_t)idx * DH];
+                barrier();
+            }
+        const double unpack_scalar_s = omp_get_wtime() - t0;
+
+        t0 = omp_get_wtime();
+        for (int rep = 0; rep < REPS; ++rep)
+            for (int r = 0; r < ROWS; ++r) {
+                const int idx = (rep * 7 + r) & (ROWS - 1);
+                flm::tq4::unpack_row4_avx512<DH>(
+                    codes.data() + (size_t)idx * (DH / 2), rq[idx], cb,
+                    out.data() + (size_t)idx * DH);
+                acc += (double)out[(size_t)idx * DH];
+                barrier();
+            }
+        const double unpack_avx_s = omp_get_wtime() - t0;
+
+        // Keep the accumulated outputs observable.
+        volatile double sink = acc;
+        (void)sink;
+        const double ps = pack_scalar_s / TOTAL * 1e9;
+        const double pa = pack_avx_s / TOTAL * 1e9;
+        const double us = unpack_scalar_s / TOTAL * 1e9;
+        const double ua = unpack_avx_s / TOTAL * 1e9;
+        std::printf("  %-18s pack %8.1f -> %6.1f ns/row (x%.1f) | "
+                    "unpack %7.1f -> %5.1f ns/row (x%.1f)\n",
+                    label, ps, pa, ps / pa, us, ua, us / ua);
+    }
+#else
+    (void)label;
+#endif
+}
+
 template <int DH, int KVH>
 void run_geometry(const char* label, size_t key_bytes_per_plane,
                   size_t cols) {
@@ -1638,6 +1938,7 @@ void run_geometry(const char* label, size_t key_bytes_per_plane,
     test_geometry_boundaries<DH, KVH>(label);
     test_geometry_bf16_staging<DH, KVH>(label);
     test_geometry_subrange<DH, KVH>(label);
+    test_geometry_avx512_cross<DH, KVH>(label);
 }
 
 } // namespace
@@ -1662,6 +1963,11 @@ int main() {
     run_geometry<256, 2>("Qwen4 256x2", 264, 1);
     run_geometry<128, 2>("synthetic 128x2", 136, 1);
     run_geometry<128, 4>("synthetic 128x4", 272, 2);
+
+    section("AVX-512 row-codec micro-benchmark (ns/row)");
+    bench_geometry_avx512<256, 4>("Qwen3.8 256x4");
+    bench_geometry_avx512<256, 2>("Qwen4 256x2");
+    bench_geometry_avx512<128, 2>("synthetic 128x2");
 
     // Shared kv_layer_idx mapping for hybrid stacks (attention at il%4==3).
     section("kv_layer_idx mapping");
