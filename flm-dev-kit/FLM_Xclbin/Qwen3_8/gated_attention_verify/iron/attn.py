@@ -15,28 +15,23 @@ import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
 from aie.helpers.dialects.ext.scf import _for as range_
 from aie.dialects import memref
-from aie.ir import IntegerAttr, IntegerType
 
 from utils import connect_port, mlir_context, tile_with_location, lock_acquire, lock_release
 from utils import AIE_CT_IP, AIE_MT_IP, comment_print, ShimTile
 
-from constants import L_TOKENS, ATTN_G
+from constants import L_TOKENS, ATTN_G, PLANE4, TQ4
+from tq4 import (TQGeometry, alloc_ct_plane_buffers, alloc_lut_pair,
+                 alloc_memtile_chunk_buffers, kv_lut_ty, packed_code_ty,
+                 packed_rms_ty, packed_scratch_ty, qk_lut_ty,
+                 KV_CODE_LOCKS, KV_RMS_LOCKS, MT_K_CODE_LOCKS, MT_K_RMS_LOCKS,
+                 MT_O_LOCKS, MT_V_CODE_LOCKS, MT_V_RMS_LOCKS, QK_CODE_LOCKS,
+                 QK_RMS_LOCKS)
 
 # The context is streamed to the CUs in chunks of this many keys, and both
 # attention kernels count their inner loop down by it. It is not a free
 # parameter: attn_qk builds its causal mask from an aie::vector<int, 16>, so 16
 # is baked into the kernel and this constant only names it.
 L_CHUNK = 16
-
-# The 4-bit plane build (-DPLANE4_KV): codes and rms arrive inside one 4224-B
-# chunk per column (see verify/npu/tq4_plane4.hpp), the CT expands codes into an
-# 8 KiB bf16 scratch and the kernels take the rms as a contiguous u16 vector.
-PLANE4 = os.environ.get("PLANE4_KV") == "1"
-P4_CHUNK_CODE_BYTES = L_CHUNK * 2 * (256 // 2)   # 4096: 16 keys x 2 heads x 128 B
-P4_CHUNK_RMS_BYTES = 2 * L_CHUNK * 4             # 128:  2 heads x 16 keys x u32 slot
-P4_CU_CODE_BYTES = L_CHUNK * (256 // 2)          # 2048: one head's 16 keys
-P4_CU_RMS_BYTES = L_CHUNK * 4                    # 64:   one head's 16 keys x u32
-P4_SCRATCH_BYTES = L_CHUNK * 256                 # 4096 bf16 = 8192 B
 
 
 class qk_tile(AIE_CT_IP):
@@ -81,6 +76,12 @@ class qk_tile(AIE_CT_IP):
         self.KV_HEADS_PER_CU = model_config.kv_heads_per_cu
         self.DH = model_config.DH
         self.lc = L_CHUNK
+        # The packed geometry of this build: 16-key chunks, 2 heads per column,
+        # 4-byte rms slots. The sizes below come from it, not from literals.
+        self.tq_geom = TQGeometry(head_dim = self.DH,
+                                  kv_heads = model_config.num_kv_heads,
+                                  keys_per_chunk = L_CHUNK,
+                                  l_tokens = L_TOKENS)
 
         self.attn_q_ty = np.ndarray[(self.Q_HEADS_PER_CU_PADDED * self.DH,), self.dtype]
         self.attn_s_ty = s_ty
@@ -90,17 +91,16 @@ class qk_tile(AIE_CT_IP):
         # indexes them by the token counter; k stays double buffered.
         # The TQ4 build adds the two LUT buffers; the base build keeps the
         # old signature and RTP layout.
-        TQ4 = os.environ.get("TQ4_KV") == "1"
         self.TQ4 = TQ4
         self.PLANE4 = PLANE4
-        self.lut_ty = np.ndarray[(32,), np.dtype[np.int16]]
+        self.lut_ty = qk_lut_ty()
         if PLANE4:
             # Plane4: one CU's row is 2 KiB of 4-bit codes + a 64-B rms vector,
             # and the expanded bf16 tile lives in a per-core scratch (the kernel
             # expands chunk by chunk, so one 8 KiB buffer is enough).
-            self.code_ty = np.ndarray[(P4_CU_CODE_BYTES,), np.dtype[np.int8]]
-            self.rms_ty = np.ndarray[(P4_CU_RMS_BYTES,), np.dtype[np.int8]]
-            self.scratch_ty = np.ndarray[(P4_SCRATCH_BYTES,), self.dtype]
+            self.code_ty = packed_code_ty(self.tq_geom)
+            self.rms_ty = packed_rms_ty(self.tq_geom)
+            self.scratch_ty = packed_scratch_ty(self.tq_geom)
             qk_args = [self.attn_q_ty] * L_TOKENS + [self.code_ty, self.code_ty,
                       self.rms_ty, self.rms_ty, self.scratch_ty,
                       self.attn_s_ty, self.attn_s_ty, self.L_ty]
@@ -115,11 +115,12 @@ class qk_tile(AIE_CT_IP):
         self.attn_qk = ctx.func("attn_qk", qk_args)
 
         if PLANE4:
-            self.k_code_0 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"k_code_0_{self.ct_row}_{self.ct_col}")
-            self.k_code_1 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"k_code_1_{self.ct_row}_{self.ct_col}")
-            self.k_rms_0 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"k_rms_0_{self.ct_row}_{self.ct_col}")
-            self.k_rms_1 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"k_rms_1_{self.ct_row}_{self.ct_col}")
-            self.k_scratch = ctx.buffer(tile = self.located_tile, dtype = self.scratch_ty, name = f"k_scratch_{self.ct_row}_{self.ct_col}")
+            k_bufs = alloc_ct_plane_buffers(ctx, self.located_tile, self.tq_geom, "k")
+            self.k_code_0 = k_bufs.code_0
+            self.k_code_1 = k_bufs.code_1
+            self.k_rms_0 = k_bufs.rms_0
+            self.k_rms_1 = k_bufs.rms_1
+            self.k_scratch = k_bufs.scratch
         else:
             self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
             self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
@@ -158,10 +159,8 @@ class qk_tile(AIE_CT_IP):
         if PLANE4:
             # Codes and rms arrive on two credits per chunk. The kernel's names
             # are the ones in kernels/attn_qk.cc.
-            self.codes_ready = aie.lock(self.ct, lock_id = 2, init = 0)
-            self.codes_free  = aie.lock(self.ct, lock_id = 3, init = 2)
-            self.rms_ready   = aie.lock(self.ct, lock_id = 8, init = 0)
-            self.rms_free    = aie.lock(self.ct, lock_id = 9, init = 2)
+            self.codes_ready, self.codes_free = QK_CODE_LOCKS.alloc(self.ct)
+            self.rms_ready, self.rms_free = QK_RMS_LOCKS.alloc(self.ct)
         else:
             self.k_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
             self.k_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
@@ -173,19 +172,11 @@ class qk_tile(AIE_CT_IP):
         self.L_buffer = ctx.buffer(f"RTP_L_attn_qk_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
 
         # aie::parallel_lookup reads ab and cd in the same cycle, so the two
-        # K tables must sit in different banks.  The kernel fills them at
-        # entry; they are buffers only for the mem_bank placement.
+        # K tables must sit in different banks (0 and 3).  The kernel fills
+        # them at entry; they are buffers only for the mem_bank placement.
         if TQ4 or PLANE4:
-            self.lut_ab = ctx.buffer(tile = self.located_tile,
-                                     dtype = self.lut_ty,
-                                     name = f"lut_ab_{self.ct_row}_{self.ct_col}")
-            self.lut_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
-                IntegerType.get_signless(32), 0)
-            self.lut_cd = ctx.buffer(tile = self.located_tile,
-                                     dtype = self.lut_ty,
-                                     name = f"lut_cd_{self.ct_row}_{self.ct_col}")
-            self.lut_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
-                IntegerType.get_signless(32), 3)
+            self.lut_ab, self.lut_cd = alloc_lut_pair(ctx, self.located_tile,
+                                                     "lut", self.lut_ty)
 
         self.__call__()
 
@@ -305,6 +296,10 @@ class kv_tile(AIE_CT_IP):
         self.KV_HEADS_PER_CU = model_config.kv_heads_per_cu
         self.DH = model_config.DH
         self.lc = L_CHUNK
+        self.tq_geom = TQGeometry(head_dim = self.DH,
+                                  kv_heads = model_config.num_kv_heads,
+                                  keys_per_chunk = L_CHUNK,
+                                  l_tokens = L_TOKENS)
 
         self.attn_o_ty = np.ndarray[(self.DH * self.NQ_PER_CU_PADDED, ), self.dtype]
         self.attn_s_ty = s_ty
@@ -317,18 +312,18 @@ class kv_tile(AIE_CT_IP):
         if ATTN_G > 1:
             self.L_ty = np.ndarray[(16, ), np.dtype[np.int32]]
         self.s_ty = s_ty
-        self.TQ4 = os.environ.get("TQ4_KV") == "1"
+        self.TQ4 = TQ4
         self.PLANE4 = PLANE4
-        self.lut5_ty = np.ndarray[(64,), np.dtype[np.int16]]
+        self.lut5_ty = kv_lut_ty()
         # ATTN_G > 1: one fp32 y accumulator per token of the group, as tile
         # buffers rather than kernel statics so the allocator places them by
         # bank (a static 8 KiB y is already all the core's data region holds).
         self.attn_y_ty = np.ndarray[(self.NQ_PER_CU_PADDED * self.DH, ), np.dtype[np.float32]]
         self.n_y = ATTN_G if ATTN_G > 1 else 0
         if PLANE4:
-            self.code_ty = np.ndarray[(P4_CU_CODE_BYTES,), np.dtype[np.int8]]
-            self.rms_ty = np.ndarray[(P4_CU_RMS_BYTES,), np.dtype[np.int8]]
-            self.scratch_ty = np.ndarray[(P4_SCRATCH_BYTES,), self.dtype]
+            self.code_ty = packed_code_ty(self.tq_geom)
+            self.rms_ty = packed_rms_ty(self.tq_geom)
+            self.scratch_ty = packed_scratch_ty(self.tq_geom)
             kv_args = [self.attn_s_ty, self.attn_s_ty,
                        self.code_ty, self.code_ty, self.rms_ty, self.rms_ty,
                        self.scratch_ty,
@@ -368,26 +363,19 @@ class kv_tile(AIE_CT_IP):
         # 4-bit too, so only the first 16 of these 64 entries are filled; the
         # buffer keeps its old size so the RTP layout does not move.
         if self.TQ4 or PLANE4:
-            self.lutv_ab = ctx.buffer(tile = self.located_tile,
-                                      dtype = self.lut5_ty,
-                                      name = f"lutv_ab_{self.ct_row}_{self.ct_col}")
-            self.lutv_ab.owner.attributes["mem_bank"] = IntegerAttr.get(
-                IntegerType.get_signless(32), 0)
-            self.lutv_cd = ctx.buffer(tile = self.located_tile,
-                                      dtype = self.lut5_ty,
-                                      name = f"lutv_cd_{self.ct_row}_{self.ct_col}")
-            self.lutv_cd.owner.attributes["mem_bank"] = IntegerAttr.get(
-                IntegerType.get_signless(32), 3)
+            self.lutv_ab, self.lutv_cd = alloc_lut_pair(ctx, self.located_tile,
+                                                       "lutv", self.lut5_ty)
         # Declared here, consumed by the qk tile to the north. The name carries
         # that tile's coordinates so the two agree on which buffer is which.
         self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         self.s_buffer_1 = ctx.buffer(f"s_shared_buffer_1_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         if PLANE4:
-            self.v_code_0 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"v_code_0_{self.ct_row}_{self.ct_col}")
-            self.v_code_1 = ctx.buffer(tile = self.located_tile, dtype = self.code_ty, name = f"v_code_1_{self.ct_row}_{self.ct_col}")
-            self.v_rms_0 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"v_rms_0_{self.ct_row}_{self.ct_col}")
-            self.v_rms_1 = ctx.buffer(tile = self.located_tile, dtype = self.rms_ty, name = f"v_rms_1_{self.ct_row}_{self.ct_col}")
-            self.v_scratch = ctx.buffer(tile = self.located_tile, dtype = self.scratch_ty, name = f"v_scratch_{self.ct_row}_{self.ct_col}")
+            v_bufs = alloc_ct_plane_buffers(ctx, self.located_tile, self.tq_geom, "v")
+            self.v_code_0 = v_bufs.code_0
+            self.v_code_1 = v_bufs.code_1
+            self.v_rms_0 = v_bufs.rms_0
+            self.v_rms_1 = v_bufs.rms_1
+            self.v_scratch = v_bufs.scratch
         else:
             self.v_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}")
             self.v_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_1_{self.ct_row}_{self.ct_col}")
@@ -407,10 +395,8 @@ class kv_tile(AIE_CT_IP):
         if PLANE4:
             # The kernel's names; 8/9 are the codes pair, 6/7 the rms pair (the
             # qk tile's 6/7 are its own locks, reached only by _down_*).
-            self.codes_ready = aie.lock(self.ct, lock_id = 8, init = 0)
-            self.codes_free  = aie.lock(self.ct, lock_id = 9, init = 2)
-            self.rms_ready   = aie.lock(self.ct, lock_id = 6, init = 0)
-            self.rms_free    = aie.lock(self.ct, lock_id = 7, init = 2)
+            self.codes_ready, self.codes_free = KV_CODE_LOCKS.alloc(self.ct)
+            self.rms_ready, self.rms_free = KV_RMS_LOCKS.alloc(self.ct)
         else:
             self.v_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
             self.v_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
@@ -628,6 +614,10 @@ class attn_memtile(AIE_MT_IP):
         self.lc = L_CHUNK
         self.NQ_PER_CU = model_config.q_heads_per_group                 # 6, real
         self.cus_per_column = model_config.cus_per_column               # 2
+        self.tq_geom = TQGeometry(head_dim = self.DH,
+                                  kv_heads = model_config.num_kv_heads,
+                                  keys_per_chunk = L_CHUNK,
+                                  l_tokens = L_TOKENS)
 
         self.kv_row = self.KV_HEADS_PER_COLUMN * self.DH                # 512
         self.cu_row = self.KV_HEADS_PER_CU * self.DH                    # 256
@@ -646,16 +636,17 @@ class attn_memtile(AIE_MT_IP):
             # A 4224-B chunk per column: 4096 B of codes + 128 B of rms (64 B
             # per head). The shim sends it as one stream; the two BDs below
             # split it.
-            self.p4_code_ty = np.ndarray[(P4_CHUNK_CODE_BYTES,), np.dtype[np.int8]]
-            self.p4_rms_ty = np.ndarray[(P4_CHUNK_RMS_BYTES,), np.dtype[np.int8]]
-            self.k_code_0 = aie.buffer(self.mt, self.p4_code_ty, name = f"k_code_mem_0_{self.mt_row}_{self.mt_col}")
-            self.k_code_1 = aie.buffer(self.mt, self.p4_code_ty, name = f"k_code_mem_1_{self.mt_row}_{self.mt_col}")
-            self.v_code_0 = aie.buffer(self.mt, self.p4_code_ty, name = f"v_code_mem_0_{self.mt_row}_{self.mt_col}")
-            self.v_code_1 = aie.buffer(self.mt, self.p4_code_ty, name = f"v_code_mem_1_{self.mt_row}_{self.mt_col}")
-            self.k_rms_0 = aie.buffer(self.mt, self.p4_rms_ty, name = f"k_rms_mem_0_{self.mt_row}_{self.mt_col}")
-            self.k_rms_1 = aie.buffer(self.mt, self.p4_rms_ty, name = f"k_rms_mem_1_{self.mt_row}_{self.mt_col}")
-            self.v_rms_0 = aie.buffer(self.mt, self.p4_rms_ty, name = f"v_rms_mem_0_{self.mt_row}_{self.mt_col}")
-            self.v_rms_1 = aie.buffer(self.mt, self.p4_rms_ty, name = f"v_rms_mem_1_{self.mt_row}_{self.mt_col}")
+            self.p4_code_ty = packed_code_ty(self.tq_geom, chunk=True)
+            self.p4_rms_ty = packed_rms_ty(self.tq_geom, chunk=True)
+            mt_bufs = alloc_memtile_chunk_buffers(self.located_tile, self.tq_geom)
+            self.k_code_0 = mt_bufs.k_code_0
+            self.k_code_1 = mt_bufs.k_code_1
+            self.v_code_0 = mt_bufs.v_code_0
+            self.v_code_1 = mt_bufs.v_code_1
+            self.k_rms_0 = mt_bufs.k_rms_0
+            self.k_rms_1 = mt_bufs.k_rms_1
+            self.v_rms_0 = mt_bufs.v_rms_0
+            self.v_rms_1 = mt_bufs.v_rms_1
         else:
             self.kv_chunk_ty = np.ndarray[(self.lc, self.kv_row), np.dtype[bfloat16]]
             self.k_buffer_0 = aie.buffer(self.mt, self.kv_chunk_ty, name = f"k_mem_buffer_0_{self.mt_row}_{self.mt_col}")
@@ -665,25 +656,15 @@ class attn_memtile(AIE_MT_IP):
 
         # Each chunk is consumed by both CUs, so a producer credit comes back
         # only after the second one has taken it: cons_0 -> cons_1 -> prod.
-        self.k_prod_lock   = aie.lock(self.mt, lock_id = 0, init = 2)
-        self.k_cons_lock_0 = aie.lock(self.mt, lock_id = 1, init = 0)
-        self.k_cons_lock_1 = aie.lock(self.mt, lock_id = 2, init = 0)
-        self.v_prod_lock   = aie.lock(self.mt, lock_id = 3, init = 2)
-        self.v_cons_lock_0 = aie.lock(self.mt, lock_id = 4, init = 0)
-        self.v_cons_lock_1 = aie.lock(self.mt, lock_id = 5, init = 0)
+        self.k_prod_lock, self.k_cons_lock_0, self.k_cons_lock_1 = MT_K_CODE_LOCKS.alloc(self.mt)
+        self.v_prod_lock, self.v_cons_lock_0, self.v_cons_lock_1 = MT_V_CODE_LOCKS.alloc(self.mt)
         # o fills CU 0's half then CU 1's, then leaves once, to this column's
         # gate tile: prod_0 -> prod_1 -> cons -> prod_0.
-        self.o_prod_lock_0 = aie.lock(self.mt, lock_id = 6, init = 1)
-        self.o_prod_lock_1 = aie.lock(self.mt, lock_id = 7, init = 0)
-        self.o_cons_lock   = aie.lock(self.mt, lock_id = 8, init = 0)
+        self.o_prod_lock_0, self.o_prod_lock_1, self.o_cons_lock = MT_O_LOCKS.alloc(self.mt)
         if PLANE4:
             # The rms streams carry their own credit pairs (the spike's 9..14).
-            self.kr_prod_lock   = aie.lock(self.mt, lock_id = 9, init = 2)
-            self.kr_cons_lock_0 = aie.lock(self.mt, lock_id = 10, init = 0)
-            self.kr_cons_lock_1 = aie.lock(self.mt, lock_id = 11, init = 0)
-            self.vr_prod_lock   = aie.lock(self.mt, lock_id = 12, init = 2)
-            self.vr_cons_lock_0 = aie.lock(self.mt, lock_id = 13, init = 0)
-            self.vr_cons_lock_1 = aie.lock(self.mt, lock_id = 14, init = 0)
+            self.kr_prod_lock, self.kr_cons_lock_0, self.kr_cons_lock_1 = MT_K_RMS_LOCKS.alloc(self.mt)
+            self.vr_prod_lock, self.vr_cons_lock_0, self.vr_cons_lock_1 = MT_V_RMS_LOCKS.alloc(self.mt)
 
         # **k and v leave transposed, and differently from each other.** The two
         # kernels consume them as mmul B operands, not as rows: attn_qk wants k
@@ -704,9 +685,9 @@ class attn_memtile(AIE_MT_IP):
         if PLANE4:
             # One head's 2048-B plane of the column chunk: 16 keys x 128 B,
             # key stride 256 B. The spike's M1 recipe, byte-exact there.
-            self.k_order = [(16, 8), (self.lc, 256), (8, 1)]
+            self.k_order = self.tq_geom.code_dma_order(rows = self.lc)
             self.v_order = self.k_order
-            self.p4_cu_len = self.lc * (self.DH // 2)          # 2048
+            self.p4_cu_len = self.tq_geom.cu_code_len          # 2048
         else:
             self.k_order = [(self.cu_row // 8, 8), (self.lc, self.kv_row), (8, 1)]
             self.v_order = [(self.lc // 8, self.lc // 2 * self.kv_row),
@@ -760,7 +741,7 @@ class attn_memtile(AIE_MT_IP):
                         aie.next_bd(block[7 + 2 * i])
                     with block[7 + 2 * i]:
                         lock_acquire(self.kr_cons_lock_0, 1)
-                        aie.dma_bd(r, offset = 0, len = P4_CU_RMS_BYTES)
+                        aie.dma_bd(r, offset = 0, len = self.tq_geom.cu_rms_bytes)
                         lock_release(self.kr_cons_lock_1, 1)
                         aie.next_bd(block[6 + (2 * i + 2) % 4])
 
@@ -771,12 +752,12 @@ class attn_memtile(AIE_MT_IP):
                                             (self.k_code_1, self.k_rms_1)]):
                     with block[11 + 2 * i]:
                         lock_acquire(self.k_cons_lock_1, 1)
-                        aie.dma_bd(c, offset = 128, len = self.p4_cu_len, dimensions = self.k_order)
+                        aie.dma_bd(c, offset = self.tq_geom.code_bytes, len = self.p4_cu_len, dimensions = self.k_order)
                         lock_release(self.k_prod_lock, 1)
                         aie.next_bd(block[12 + 2 * i])
                     with block[12 + 2 * i]:
                         lock_acquire(self.kr_cons_lock_1, 1)
-                        aie.dma_bd(r, offset = P4_CU_RMS_BYTES, len = P4_CU_RMS_BYTES)
+                        aie.dma_bd(r, offset = self.tq_geom.cu_rms_bytes, len = self.tq_geom.cu_rms_bytes)
                         lock_release(self.kr_prod_lock, 1)
                         aie.next_bd(block[11 + (2 * i + 2) % 4])
 
@@ -808,7 +789,7 @@ class attn_memtile(AIE_MT_IP):
                         aie.next_bd(block[31 + 2 * i])
                     with block[31 + 2 * i]:
                         lock_acquire(self.vr_cons_lock_0, 1)
-                        aie.dma_bd(r, offset = 0, len = P4_CU_RMS_BYTES)
+                        aie.dma_bd(r, offset = 0, len = self.tq_geom.cu_rms_bytes)
                         lock_release(self.vr_cons_lock_1, 1)
                         aie.next_bd(block[30 + (2 * i + 2) % 4])
 
@@ -819,12 +800,12 @@ class attn_memtile(AIE_MT_IP):
                                             (self.v_code_1, self.v_rms_1)]):
                     with block[35 + 2 * i]:
                         lock_acquire(self.v_cons_lock_1, 1)
-                        aie.dma_bd(c, offset = 128, len = self.p4_cu_len, dimensions = self.v_order)
+                        aie.dma_bd(c, offset = self.tq_geom.code_bytes, len = self.p4_cu_len, dimensions = self.v_order)
                         lock_release(self.v_prod_lock, 1)
                         aie.next_bd(block[36 + 2 * i])
                     with block[36 + 2 * i]:
                         lock_acquire(self.vr_cons_lock_1, 1)
-                        aie.dma_bd(r, offset = P4_CU_RMS_BYTES, len = P4_CU_RMS_BYTES)
+                        aie.dma_bd(r, offset = self.tq_geom.cu_rms_bytes, len = self.tq_geom.cu_rms_bytes)
                         lock_release(self.vr_prod_lock, 1)
                         aie.next_bd(block[35 + (2 * i + 2) % 4])
 

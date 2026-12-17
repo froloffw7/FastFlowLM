@@ -15,22 +15,15 @@ from aie.helpers.dialects.ext.scf import _for as range_
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
-from constants import L_TOKENS
+from constants import L_TOKENS, PLANE4
+from tq4 import TQGeometry, env_flag
 
-# The 4-bit plane build: one block per column, [2048 B codes][64 B rms], after
-# the 2048 B of bf16 rotated rows the packer reads.  A column's block leaves as
-# a single 2112-B transfer, exactly the plane's chunk order.
-PLANE4 = os.environ.get("PLANE4_KV") == "1"
-P4_CODE_OFF = 256 * 4 * 2          # 2048: bf16 rows kept in front of the codes
-P4_COL = 8 * 2 * 128 + 2 * 8 * 4   # 2112: codes + rms for one column
-P4_BYTES = P4_CODE_OFF + 2 * P4_COL   # 6272
 # Debug tap (build define -DPLANE4_DUMP): one extra MM2S BD copies the pass
-# buffers' [2048,6272) -- codes + rms for both columns -- to DDR once per pass.
+# buffers' packed tail -- codes + rms for every column -- to DDR once per pass.
 # It shares the k/v MM2S channel (a third channel does not exist) and routes by
 # a packet id to IT3's free S2MM channel. Nothing is allocated without it.
-PLANE4_DUMP = os.environ.get("PLANE4_DUMP") == "1"
+PLANE4_DUMP = env_flag("PLANE4_DUMP")
 P4_DUMP_PKT = 12
-P4_DUMP_BYTES = P4_BYTES - P4_CODE_OFF         # 4224: the K pass buffer
 
 
 class RoPE(AIE_CT_IP):
@@ -80,6 +73,9 @@ class RoPE(AIE_CT_IP):
         self.DK = model_config.DK
         self.DV = model_config.DV
         self.num_attn_cus = model_config.num_attn_cus
+        self.tq_geom = TQGeometry(head_dim = model_config.DH,
+                                  kv_heads = model_config.num_kv_heads,
+                                  l_tokens = L_TOKENS)
         q_heads_per_group = model_config.num_heads // model_config.num_kv_heads
         self.DQ_PADDED = (q_heads_per_group + model_config.q_heads_padding - 1) // model_config.q_heads_padding * model_config.q_heads_padding * model_config.num_kv_heads * model_config.head_dim
         self.q_in_ty = np.ndarray[(self.DQ,), self.dtype]
@@ -87,8 +83,10 @@ class RoPE(AIE_CT_IP):
         comment_print(f"DQ: {self.DQ}, DK: {self.DK}, DV: {self.DV}, DQ_PADDED: {self.DQ_PADDED}")
         self.q_ty = np.ndarray[(self.DQ_PADDED,), self.dtype]
         if PLANE4:
-            self.k_ty = np.ndarray[(P4_BYTES,), np.dtype[np.int8]]
-            self.v_ty = np.ndarray[(P4_BYTES,), np.dtype[np.int8]]
+            # One pass buffer per plane: [DK bf16 rows][one 2112-B block per
+            # column: 2048 B codes + 64 B rms], the geometry's packed order.
+            self.k_ty = np.ndarray[(self.tq_geom.rope_pass_bytes,), np.dtype[np.int8]]
+            self.v_ty = np.ndarray[(self.tq_geom.rope_pass_bytes,), np.dtype[np.int8]]
         else:
             self.k_ty = np.ndarray[(self.DK,), self.dtype]
             self.v_ty = np.ndarray[(self.DV,), self.dtype]
@@ -139,7 +137,7 @@ class RoPE(AIE_CT_IP):
             self.dump_ready = self.k_pass_lock
             self.dump_prod  = self.v_pass_lock
             self.dump_buffer = ctx.buffer(tile = self.located_tile,
-                                          dtype = np.ndarray[(P4_DUMP_BYTES,), np.dtype[np.int8]],
+                                          dtype = np.ndarray[(self.tq_geom.rope_tail_bytes,), np.dtype[np.int8]],
                                           name = f"rope_dump_{self.ct_row}_{self.ct_col}")
 
         # q leaves in one packet per attention CU. A CU owns one kv head, so its
@@ -182,7 +180,7 @@ class RoPE(AIE_CT_IP):
         rope_args = [self.q_ty, self.k_ty, self.v_ty, self.q_in_ty,
                      self.kv_in_ty, self.rope_ty]
         if PLANE4_DUMP:
-            rope_args += [np.ndarray[(P4_DUMP_BYTES,), np.dtype[np.int8]]]
+            rope_args += [np.ndarray[(self.tq_geom.rope_tail_bytes,), np.dtype[np.int8]]]
         self.rope = ctx.func(link_with[:-2], rope_args)
 
         self.__call__()
@@ -287,35 +285,35 @@ class RoPE(AIE_CT_IP):
             # 0 and 1 here made id 0 ambiguous at column 4 between a qk core and
             # the shim, and the q that never arrived stalled every CU.
             if PLANE4:
-                # Four transfers per plane, once per pass: column 0 codes,
-                # column 1 codes, column 0 rms, column 1 rms. Same channel and
-                # the same packet id per column, so each destination shim sees
-                # its codes before its rms. The kernel releases four credits on
-                # each 'cons' lock, so every BD takes one.
-                # Codes: 2 KiB per column. Rms: one 32-B transfer per head,
-                # 4-B slots, so every destination offset stays word-aligned.
-                # One 2112-B transfer per column per plane (codes then rms),
-                # so the whole pass is four BDs: the plane's append descriptors
-                # split each transfer into its code and rms BDs in order.
-                p4_k = [(self.k_pkt_base + 0, P4_CODE_OFF, P4_COL),
-                        (self.k_pkt_base + 1, P4_CODE_OFF + P4_COL, P4_COL)]
-                for i, (pkt, off, ln) in enumerate(p4_k):
+                # One transfer per column per plane: the column's 2112 B block
+                # (codes then rms) at its offset in the pass buffer. Same
+                # channel and the same packet id per column, so each
+                # destination shim sees its codes before its rms. The kernel
+                # releases four credits on each 'cons' lock for the two-column
+                # build, so every BD takes one; the ring below generalises to
+                # any num_cols (a column's first transfer takes the plane's
+                # cons lock, its last returns the plane's prod lock).
+                ncol = self.tq_geom.num_cols
+                p4 = [("k", c, self.k_buffer, self.k_pkt_base + c,
+                       self.k_cons_lock, self.k_prod_lock, self.p4_p1)
+                      for c in range(ncol)]
+                p4 += [("v", c, self.v_buffer, self.v_pkt_base + c,
+                        self.v_cons_lock, self.v_prod_lock, self.p4_p2)
+                       for c in range(ncol)]
+                for i, (plane, col, buf, pkt, cons, prod, mid) in enumerate(p4):
+                    first = col == 0
+                    last = col == ncol - 1
+                    nxt = block[5 + (i + 1) % len(p4)]
+                    if plane == "v" and last and PLANE4_DUMP:
+                        nxt = block[24]
                     with block[5 + i]:
-                        lock_acquire(self.k_cons_lock if i == 0 else self.p4_p1, 1)
+                        lock_acquire(cons if first else mid, 1)
                         aie.dma_bd_packet(0, pkt)
-                        aie.dma_bd(self.k_buffer, offset = off, len = ln)
-                        lock_release(self.p4_p1 if i == 0 else self.k_prod_lock, 1)
-                        aie.next_bd(block[7] if i == 1 else block[6])
-                p4_v = [(self.v_pkt_base + 0, P4_CODE_OFF, P4_COL),
-                        (self.v_pkt_base + 1, P4_CODE_OFF + P4_COL, P4_COL)]
-                for i, (pkt, off, ln) in enumerate(p4_v):
-                    with block[7 + i]:
-                        lock_acquire(self.v_cons_lock if i == 0 else self.p4_p2, 1)
-                        aie.dma_bd_packet(0, pkt)
-                        aie.dma_bd(self.v_buffer, offset = off, len = ln)
-                        lock_release(self.p4_p2 if i == 0 else self.v_prod_lock, 1)
-                        aie.next_bd((block[24] if PLANE4_DUMP else block[5])
-                                    if i == 1 else block[8])
+                        aie.dma_bd(buf,
+                                   offset = self.tq_geom.rope_column_code_offset(col),
+                                   len = self.tq_geom.rope_col_bytes)
+                        lock_release(prod if last else mid, 1)
+                        aie.next_bd(nxt)
                 if PLANE4_DUMP:
                     with block[24]:
                         lock_acquire(self.dump_ready, 1)

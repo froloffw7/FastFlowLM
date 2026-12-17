@@ -13,6 +13,7 @@ from iron.models import *
 
 from constants import *
 from constants import L_TOKENS
+from tq4 import TQGeometry
 
 from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
@@ -44,6 +45,14 @@ def flow_arch(model_type: str = "QWEN3_8_27B"):
 
     model_config = get_model_config(model_type)
     print(f"// model_config: {model_config}")
+    # Packed-format columns: kv_heads // heads_per_col = 2 for Qwen3.8's four
+    # KV heads. This graph gives each packed column one attention column with
+    # two CUs, so the packed count and the attention count agree; the tile map
+    # below reserves columns 4 and 5 for them.
+    tq_geom = TQGeometry(head_dim = model_config.DH,
+                         kv_heads = model_config.num_kv_heads,
+                         l_tokens = L_TOKENS)
+    assert model_config.num_attn_columns == tq_geom.num_cols
     with mlir_mod_ctx() as mctx:
         @aie.device(dev)
         def device_body():
@@ -182,6 +191,7 @@ def flow_arch(model_type: str = "QWEN3_8_27B"):
             # Each column owns two kv heads, stages their context through its
             # own memtile in chunks of 16 keys, and assembles its two CUs'
             # output into one contiguous run before the shim writes DDR.
+            attn_col_ids = tuple(range(4, 4 + tq_geom.num_cols))
             attn_columns = [
                 attn_column(
                     attn_qk_tiles = [CT[0][col], CT[2][col]],
@@ -195,7 +205,7 @@ def flow_arch(model_type: str = "QWEN3_8_27B"):
                     qk_link_with = model_config.attn_qk_link_with,
                     kv_link_with = model_config.attn_kv_link_with,
                 )
-                for col in (4, 5)
+                for col in attn_col_ids
             ]
 
             # Instantiate IPs with multiple CTs/MTs
