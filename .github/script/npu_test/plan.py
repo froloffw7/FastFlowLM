@@ -38,6 +38,8 @@ PR_CHAT = {
     "hunyuan": "hy-mt2-flash:1.8b",
     "hy-memory": None,        # 30B; runs when the change touches it
     "inkling-2": None,        # 15 GB package; runs when the change touches it
+    # The inkling-2 engine with a draft package (needs the same 15 GB package); runs when the change touches it.
+    "inkling-2-dflash2": None,
     "nanbeige": "nanbeige4.1:3b",
     "qwen3vl": "qwen3vl-it:4b",
     "qwen3vl-flash": "qwen3vl-flash:4b",
@@ -57,7 +59,16 @@ PR_CHAT = {
     # The qwen3.8-mtp engine with a draft package (Qwen3_8DFlash2 derives from
     # Qwen3_8MTP), which qwen3.8-mtp:27b already covers; up to 3 min on Windows.
     "qwen3.8-dflash2": None,
+    # The qwen3.5 engine with a draft package (needs qwen3.5:4b as its base);
+    # runs when the change touches it.
+    "qwen3.5-dflash2": None,
     "minicpm-v-4.7-moe": None,  # 22 GB, the only model of its engine; runs when the change touches it
+    "minicpm-v-4.7-bf16": None,  # 3 GB unquantized package, the only model of its engine; runs when the change touches it
+    "minicpm-v-4.7-q80": None,  # 3 GB Q8_0 package, the only model of its engine; runs when the change touches it
+    "qwen4": None,            # 45 GB, the only model of its engine; runs when the change touches it
+    # The qwen4 engine with a 425 MB draft that needs the same 45 GB package;
+    # runs when the change touches it, as the qwen3.5/qwen3.8 dflash2 ones do.
+    "qwen4-dflash2": None,
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -75,8 +86,15 @@ PR_CHAT = {
     "qwen2vl": "qwen2.5vl-it:3b",
 }
 
+# Transcription-only families: the server's ASR model (-a), tested through
+# /v1/audio/transcriptions by the asr suite's "whisper" list.
+# Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
+# whisper:medium). Same set as flm::is_whisper_family in the app.
+WHISPER_FAMILIES = {"whisper-v3", "whisper"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
+
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"embed-gemma", "d3", "whisper-v3", "r2t2"}
+NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES
 
 # Backends that run their models on the GPU rather than the NPU. Only a run
 # that asks for one (--backend) tests its models.
@@ -97,15 +115,17 @@ PR_GPU = {
     "gpt-oss": "gpt-oss-oga-hipep:120b",
     "laguna": "laguna2.1-oga-hipep:33b-a3b",
     "nemotron-h": "nemotron3.5-lightning-oga-hipep:30b-a3b",
+    "step3.5": "step3.5-flash-oga-hipep:196b-a11b",
 }
 
 # Families whose PR_GPU model the install and pr tiers test only when the
 # change touches the family (--families), so that every pull request tests
 # just the newest Qwen and Gemma: Qwen2.5 and Gemma 3, the generations before;
 # gemma4-12b, a second Gemma 4 family; gpt-oss, whose one model is 69 GB; and
-# laguna and nemotron-h, on the TemplateChat frontend that only they use.
+# laguna, nemotron-h and step3.5, on the TemplateChat frontend that only they
+# use (Step's one model is 60 GB).
 PR_GPU_WHEN_TOUCHED = {"qwen2", "gemma3", "gemma4-12b", "gpt-oss",
-                       "laguna", "nemotron-h"}
+                       "laguna", "nemotron-h", "step3.5"}
 
 # Suites with a fixed NPU model list that a GPU backend run gives its own chat
 # models instead: the OpenAI contract (tools, streaming, errors, usage) holds
@@ -116,7 +136,13 @@ BACKEND_SUITES = {"api", "shutdown"}
 # Models that reason even when asked not to. Their answer comes after the
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
-                          "nanbeige", "gpt-oss", "inkling-2"}
+                          "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2",
+                          "step3.5"}
+
+# Of those, the ones whose reasoning outgrows the API tests' default budget
+# (run_all.py --reasoning-budget, 1024 tokens): Step 3.5 Flash reasons for
+# about 2,900 tokens before a JSON schema answer.
+REASONING_BUDGETS = {"step3.5": 4096}
 
 # Per-suite model lists for the tiers that do not derive from PR_CHAT.
 SUITE_MODELS = {
@@ -124,7 +150,7 @@ SUITE_MODELS = {
         "install": [],
         "pr": ["qwen3:0.6b", "gemma4-it:e2b"],
         "full": ["qwen3:0.6b", "qwen3:4b", "qwen3-it:4b", "gemma4-it:e2b", "qwen3.5:2b",
-                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b"],
+                 "llama3.2:3b", "gpt-oss:20b", "lfm2.5-tk:1.2b", "qwen2.5-it:3b"],
     },
     "prefix_cache": {
         "install": [],
@@ -143,8 +169,11 @@ SUITE_MODELS = {
     # always tested; these are the chat models with an audio encoder.
     "asr_chat": {
         "install": [],
-        # 12b has its own audio front end, separate from the e2b/e4b one.
-        "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "nemotron3.5-bolt:e4b", "gemma4-it:12b"],
+        # 12b has its own audio front end, separate from the e2b/e4b one. e4b
+        # keeps the e4b-shaped kernels covered (the chat suite picks e2b);
+        # nemotron3.5-bolt:e4b, the same engine, front end and shape, runs
+        # nightly and when its family is touched.
+        "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"],
         "full": None,  # every catalog model with asr=true, Whisper aside
     },
     "embedding": {
@@ -160,9 +189,21 @@ SUITE_MODELS = {
     "whisper": {
         "install": ["whisper-v3:turbo"],
         "pr": ["whisper-v3:turbo"],
-        "full": None,  # every whisper-v3 model
+        "full": None,  # every model of TRANSCRIBE_FAMILIES
     },
 }
+
+# The api suite on the pr tier: one of its two models per OS, instead of both
+# OSes repeating both (about 6 minutes per XRT job). Most api tests run with
+# either model, so they still run on both OSes. Those a model gates run on one
+# OS per pull request and on both nightly (the full tier keeps every model):
+# Windows takes qwen3:0.6b, whose gated cases (messages_pr_budget reading the
+# server log, the qwen3 /health and /tokenize alias, openrouter_effort, the
+# nested thinking switch) touch OS-dependent file and HTTP handling; Linux
+# takes gemma4-it:e2b, whose gated cases are image decoding (test_images, the
+# image-input listing). A Plan with no host_os (the unit tests) or a run that
+# names its models (--models) keeps the full pr list.
+API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
 INSTALL_CHAT = ["qwen3:0.6b"]
 
@@ -191,6 +232,10 @@ class Model:
     @property
     def always_thinks(self) -> bool:
         return self.family in ALWAYS_THINKS_FAMILIES
+
+    @property
+    def reasoning_budget(self) -> int | None:
+        return REASONING_BUDGETS.get(self.family) if self.always_thinks else None
 
     @property
     def translation(self) -> bool:
@@ -237,7 +282,7 @@ def load_catalog(flm_bin: str,
 class Plan:
     def __init__(self, catalog: dict[str, Model], tier: str, families: list[str],
                  only_models: list[str] | None = None, backend: str = "",
-                 required: list[str] | None = None):
+                 required: list[str] | None = None, host_os: str = ""):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -251,6 +296,9 @@ class Plan:
         # run the entries with new weights (hipep_models): tested on every
         # tier, even past --models, and downloaded whatever their size.
         self.required = list(required or [])
+        # "linux" or "windows" on a CI run (run.py), else empty: picks the pr
+        # tier's api model (API_PR_BY_OS).
+        self.host_os = host_os
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
@@ -332,28 +380,35 @@ class Plan:
             return self.chat()
         table = SUITE_MODELS[name]
         listed = table[self.tier]
+        if (name == "api" and self.tier == "pr" and self.host_os in API_PR_BY_OS
+                and not self.only_models):
+            listed = API_PR_BY_OS[self.host_os]
         if listed is None:  # full tier: derive from the catalog
             listed = {
                 "asr_chat": [m.id for m in self.catalog.values()
-                             if m.asr and m.family != "whisper-v3"],
+                             if m.asr and m.family not in TRANSCRIBE_FAMILIES],
                 "embedding": self._family("embed-gemma"),
                 "decision": self._family("d3"),
-                "whisper": self._family("whisper-v3"),
+                "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
             }[name]
         extra = []
         if self.tier == "install":
             extra = {
-                "asr_chat": self._added(lambda m: m.asr and m.family != "whisper-v3"),
+                "asr_chat": self._added(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._added(lambda m: m.family == "d3"),
                 "embedding": self._added(lambda m: m.family == "embed-gemma"),
-                "whisper": self._added(lambda m: m.family == "whisper-v3"),
+                "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
-                "asr_chat": self._touched(lambda m: m.asr and m.family != "whisper-v3"),
+                "api": self._touched(lambda m: m.family in {
+                    "gemma4e-dflash",
+                    "gemma4e-dflash-flash",
+                }),
+                "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(lambda m: m.family == "d3"),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
-                "whisper": self._touched(lambda m: m.family == "whisper-v3"),
+                "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         return self._known(list(listed) + extra)
 

@@ -175,7 +175,7 @@ void test_embedding_extension() {
 class MarkerEmbedding : public AutoEmbeddingModel {
 public:
     explicit MarkerEmbedding(float value) : AutoEmbeddingModel(nullptr), value_(value) {}
-    EmbeddingResult embed(const json&, std::function<bool()>) override { return {{value_}, 0}; }
+    EmbeddingResult embed(const json&, std::function<bool()>, EmbeddingPolicy) override { return {{value_}, 0}; }
 private:
     float value_;
 };
@@ -183,6 +183,8 @@ private:
 void test_frontend_provider_selection() {
     FrontendRegistry registry;
     registry.register_frontend("shared", [](void*) { return MarkerFrontend(1); }, "first");
+    TEST_REQUIRE(registry.generation_provider("shared", "") == "first");
+    RequireThrows([&] { registry.generation_provider("shared", "missing"); });
     TEST_REQUIRE(Marker(registry.create("shared", nullptr)) == 1);
     registry.register_frontend("shared", [](void*) { return MarkerFrontend(2); }, "second");
     RequireContains(RequireThrows([&] { registry.create("shared", nullptr); }), "Ambiguous");
@@ -207,6 +209,7 @@ void test_frontend_provider_selection() {
     RequireThrows([&] { marker("missing"); });
     registry.register_embedding("embedding", [](void*) { return std::make_unique<MarkerEmbedding>(3); });
     TEST_REQUIRE(marker() == 3);
+    RequireContains(RequireThrows([&] { registry.generation_provider("embedding", ""); }), "does not support generation");
     RequireThrows([&] { registry.create("embedding", nullptr); });
     RequireThrows([&] { registry.create_embedding("shared", nullptr); });
 }
@@ -624,8 +627,11 @@ void test_extensions_cannot_claim_protected_builtin_families() {
             }
         }
     }
+    TEST_REQUIRE(is_reserved_builtin_family("whisper-v3"));
+    TEST_REQUIRE(is_reserved_builtin_family("whisper"));
     TEST_REQUIRE(is_reserved_builtin_family("embed-gemma"));
     TEST_REQUIRE(is_reserved_builtin_family("d3"));
+    TEST_REQUIRE(is_reserved_builtin_family("d1"));
     TEST_REQUIRE(!is_reserved_builtin_family("gemma4e"));
     TEST_REQUIRE(builtin_frontend_requires_builtin_engine("qwen3.6-moe"));
     TEST_REQUIRE(builtin_frontend_requires_builtin_engine("gemma4-12b"));

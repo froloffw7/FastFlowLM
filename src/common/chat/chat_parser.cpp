@@ -608,6 +608,100 @@ void parse_glm_xml_block(const std::string& body, bool closed, const param_types
     add_call(calls, name, out);
 }
 
+// ---------------------------------------------------------------- minicpm xml
+
+const std::string MINICPM_NAME_CLOSE = "\">";
+const std::string MINICPM_PARAM_OPEN = "<param name=\"";
+const std::string MINICPM_PARAM_CLOSE = "</param>";
+const std::string CDATA_OPEN = "<![CDATA[";
+const std::string CDATA_CLOSE = "]]>";
+
+/// \brief The call in one MiniCPM block: f"><param name="k">v</param>...
+/// \note The block starts after the opener's '<function name="'. MiniCPM5's template
+///       writes a string raw and anything else as JSON, either one in a CDATA section
+///       when it holds "<", "&" or a newline, so a value is typed by the tool's schema
+///       the way a Qwen XML one is, and kept exactly as written: no whitespace around
+///       it is layout. A raw value ends at its first "</param>", a CDATA one at its "]]>".
+void parse_minicpm_xml_block(const std::string& body, bool closed, const param_types& types,
+                             std::vector<chat_tool_call>& calls) {
+    const size_t name_end = body.find(MINICPM_NAME_CLOSE);
+    if (name_end == npos && !closed) {
+        return; // the name may still be growing
+    }
+    const std::string name = trim(body.substr(0, name_end));
+    if (name.empty()) {
+        return;
+    }
+    std::string out = "{";
+    bool first = true;
+    size_t p = name_end == npos ? npos : name_end + MINICPM_NAME_CLOSE.size();
+    while (p != npos) {
+        const size_t open = body.find(MINICPM_PARAM_OPEN, p);
+        if (open == npos) {
+            break;
+        }
+        const size_t key_begin = open + MINICPM_PARAM_OPEN.size();
+        const size_t key_end = body.find(MINICPM_NAME_CLOSE, key_begin);
+        if (key_end == npos) {
+            if (!closed) {
+                add_call(calls, name, out);
+                return; // the key is still being written
+            }
+            break;
+        }
+        const std::string key = body.substr(key_begin, key_end - key_begin);
+        const size_t value_begin = key_end + MINICPM_NAME_CLOSE.size();
+
+        std::string raw;
+        size_t value_end = npos; // past the value's "</param>"
+        bool value_closed = false;
+        if (starts_with_at(body, value_begin, CDATA_OPEN)) {
+            const size_t text_begin = value_begin + CDATA_OPEN.size();
+            const size_t cdata_end = body.find(CDATA_CLOSE, text_begin);
+            raw = body.substr(text_begin, (cdata_end == npos ? body.size() : cdata_end) - text_begin);
+            if (cdata_end != npos) {
+                value_closed = true;
+                const size_t close = body.find(MINICPM_PARAM_CLOSE, cdata_end + CDATA_CLOSE.size());
+                value_end = close == npos ? npos : close + MINICPM_PARAM_CLOSE.size();
+            } else if (!closed) {
+                raw = cut_partial_marker(raw, {&CDATA_CLOSE});
+            }
+        } else if (!closed && partial_marker_at(body, value_begin, body.size(), CDATA_OPEN)) {
+            raw.clear(); // a CDATA section, or text that starts like one: what follows will tell
+        } else {
+            const size_t close = body.find(MINICPM_PARAM_CLOSE, value_begin);
+            raw = body.substr(value_begin, (close == npos ? body.size() : close) - value_begin);
+            if (close != npos) {
+                value_closed = true;
+                value_end = close + MINICPM_PARAM_CLOSE.size();
+            } else if (!closed) {
+                raw = cut_partial_marker(raw, {&MINICPM_PARAM_CLOSE});
+            }
+        }
+        const type_set allowed = types.of(name, key);
+
+        out += first ? "\"" : ",\"";
+        first = false;
+        chat_json_escape_append(out, key);
+        out += "\":";
+        if (!value_closed && !closed) {
+            if (allowed == type_set{"string"}) {
+                // strings stream as they come; anything else waits for its end
+                out += '"';
+                chat_json_escape_append(out, raw);
+            }
+            add_call(calls, name, out);
+            return;
+        }
+        out += xml_value_to_json(raw, allowed);
+        p = value_end;
+    }
+    if (closed) {
+        out += '}';
+    }
+    add_call(calls, name, out);
+}
+
 // ---------------------------------------------------------------- lfm2 / gemma4
 
 void parse_lfm2_block(const std::string& body, bool closed, std::vector<chat_tool_call>& calls) {
@@ -682,6 +776,9 @@ void parse_tool_block(const chat_format_spec& spec, const std::string& body, boo
         case chat_format_kind::GLM_XML:
             parse_glm_xml_block(body, closed, types, calls);
             break;
+        case chat_format_kind::MINICPM_XML:
+            parse_minicpm_xml_block(body, closed, types, calls);
+            break;
         case chat_format_kind::LFM2_PYTHONIC:
             parse_lfm2_block(body, closed, calls);
             break;
@@ -722,6 +819,66 @@ stray_close classify_stray_close(const std::string& text, size_t from, size_t at
     }
     const char next = text[after];
     return is_ws(next) || std::string("`'\")>].,;:!?").find(next) != npos ? stray_close::TEXT : stray_close::MARKUP;
+}
+
+/// \brief Parse the tool block that starts at begin, complete or cut off by the end of the text
+/// \note An unterminated block at the very end of a finished generation is parsed as far as it goes, like the
+///       stream saw it.
+/// \return the index past its end marker, or npos when the text ends inside it
+size_t parse_tool_block_at(const chat_format_spec& spec, const std::string& text, size_t begin, bool is_partial,
+                           const param_types& types, std::vector<chat_tool_call>& calls) {
+    size_t hold = npos;
+    const size_t end = chat_format_tool_end(spec, text, begin, is_partial, hold);
+    if (end != npos) {
+        parse_tool_block(spec, text.substr(begin, end - begin), true, types, calls);
+        return end + spec.tool_end.size();
+    }
+    std::string body = text.substr(begin, hold == npos ? npos : hold - begin);
+    if (is_partial && hold == npos) {
+        body = cut_partial_marker(body, {&spec.tool_end, &spec.stop_marker});
+    }
+    parse_tool_block(spec, body, !is_partial, types, calls);
+    return npos;
+}
+
+/// \brief Where the next call's opener starts at or after from; the tag in prose, or one the text may yet turn into
+///        prose, does not count
+/// \return npos when there is none
+size_t next_call_start(const chat_format_spec& spec, const std::string& text, size_t from) {
+    for (size_t at = text.find(spec.tool_start, from); at != npos; at = text.find(spec.tool_start, at + 1)) {
+        if (chat_format_call_head(spec, text, at + spec.tool_start.size()) == chat_call_head::CALL) {
+            return at;
+        }
+    }
+    return npos;
+}
+
+/// \brief The calls of a batch that follow a closed call without their <tool_call> opener
+/// \note Qwen3.6-35B-A3B on the NPU writes the later calls of a batch as "</tool_call>\n<function=...>...</tool_call>":
+///       taken as prose, those calls never ran. Only a <function= right after a closed call counts, so the tag
+///       named in prose stays text. Prose that itself starts with "<function=" right after a call is read as a
+///       call, as text after a bare <tool_call> is: a stream cannot tell the two apart, and must stay prefix-stable.
+///       These calls are outside the tool grammar, whose trigger is "<tool_call>\n<function=": their names and
+///       arguments are not constrained.
+///       One that leaves out its "</tool_call>" too ends where the next call starts, so it does not take that
+///       call's end and its arguments.
+/// \param pos just past the closed call; moved past the calls read here
+/// \return true when nothing after them is left to parse: a call still open at the end, or a stream that may
+///         still be writing "<function="
+bool qwen_xml_calls_without_opener(const chat_format_spec& spec, const std::string& text, bool is_partial,
+                                   const param_types& types, size_t& pos, std::vector<chat_tool_call>& calls) {
+    while (true) {
+        const size_t next = skip_ws(text, pos);
+        if (!starts_with_at(text, next, XML_FUNCTION_OPEN)) {
+            return is_partial && next < text.size() && partial_marker_at(text, next, text.size(), XML_FUNCTION_OPEN);
+        }
+        const size_t next_call = next_call_start(spec, text, next);
+        pos = parse_tool_block_at(spec, text.substr(0, next_call), next, is_partial && next_call == npos, types, calls);
+        if (pos == npos) {
+            pos = next_call;
+            return next_call == npos;
+        }
+    }
 }
 
 chat_msg parse_tagged(const chat_format_spec& spec, const std::string& full_text, bool is_partial,
@@ -850,21 +1007,14 @@ chat_msg parse_tagged(const chat_format_spec& spec, const std::string& full_text
             break; // a call, or the tag in prose: what follows will tell
         }
 
-        size_t body_begin = at + tool_start.size();
-        size_t hold = npos;
-        size_t body_end = chat_format_tool_end(spec, text, body_begin, is_partial, hold);
-        if (body_end == npos) {
-            std::string body = text.substr(body_begin, hold == npos ? npos : hold - body_begin);
-            if (is_partial && hold == npos) {
-                body = cut_partial_marker(body, {&spec.tool_end, &stop_marker});
-            }
-            // an unterminated block at the very end of a finished generation
-            // is parsed as far as it goes, like the stream saw it
-            parse_tool_block(spec, body, !is_partial, types, msg.tool_calls);
+        pos = parse_tool_block_at(spec, text, at + tool_start.size(), is_partial, types, msg.tool_calls);
+        if (pos == npos) {
             break;
         }
-        parse_tool_block(spec, text.substr(body_begin, body_end - body_begin), true, types, msg.tool_calls);
-        pos = body_end + spec.tool_end.size();
+        if (spec.kind == chat_format_kind::QWEN_XML &&
+            qwen_xml_calls_without_opener(spec, text, is_partial, types, pos, msg.tool_calls)) {
+            break;
+        }
     }
 
     msg.reasoning = reasoning.join(!is_partial);

@@ -19,7 +19,7 @@ parent: Models
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma3:1b
 ```
 
@@ -39,7 +39,7 @@ flm run gemma3:1b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma3:4b
 ```
 
@@ -66,7 +66,7 @@ flm run gemma3:4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4-it:e2b
 ```
 
@@ -103,10 +103,11 @@ flm run gemma4-it:e2b
 - **Prefill speed:** the 18 layers that only reuse other layers' KV caches run as a single decode step on the last token, and the projections of the other 24 layers run on a block-float NPU kernel (`dequant_mm_bfp.xclbin`). On the CI runner (`flm bench`) prefill is about 26 % faster at 1k tokens, 82 % at 4k and 117 % at 16k than before, decode about 9 % faster; image and audio input are faster too. Nothing changes in the model files or the quantization.
 - **Default Context Length:** 64k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
 - **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+- **Faster decoding:** [`gemma4-mtp:e4b`](../gemma4-mtp/) (and single-turn [`gemma4e-mtp-flash:e4b`](../gemma4-mtp/#-model-card-gemma-4-e4b-it--mtp-flash)) adds Google's 4-layer MTP speculative-decoding assistant (~159 MB) on top of these weights for prompts within 1,024 tokens (FLM v1.0.16 or later)
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4-it:e4b
 ```
 
@@ -145,7 +146,7 @@ flm run gemma4-it:e4b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4-it:12b
 ```
 
@@ -182,7 +183,7 @@ flm run gemma4-it:12b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4e-flash:e2b
 ```
 
@@ -225,7 +226,7 @@ flm run gemma4e-flash:e2b
 
 ▶️ Run with FastFlowLM in PowerShell:  
 
-```shell
+```powershell
 flm run gemma4e-flash:e4b
 ```
 

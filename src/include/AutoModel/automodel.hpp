@@ -29,6 +29,7 @@
 #include "prompt_reuse.hpp"
 #include "lm_config.hpp"
 #include "AutoModel/model_backend.hpp"
+#include "model_request_error.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "modules/sampler.hpp"
 #include "utils/utils.hpp"
@@ -76,6 +77,7 @@ struct chat_token_logprob {
 };
 
 struct chat_meta_info_t {
+    int thinking_budget = 0;  ///< Per turn; zero means no manual reasoning-token limit.
 	int max_prefill_len;
     int prompt_tokens;        // whole prompt, cached prefix included
     int cached_prompt_tokens; // subset of prompt_tokens served from the KV cache
@@ -156,27 +158,6 @@ inline std::optional<int> normalize_requested_max_new_tokens(
 }
 
 using json = nlohmann::ordered_json;
-
-class ModelRequestError final : public std::runtime_error {
-public:
-	/// \param type the OpenAI error type: "model_error", or "invalid_request_error" when the request itself is at fault
-	ModelRequestError(int http_code, bool session_cleared, std::string message,
-	                  std::string type = "model_error", std::string param = {})
-	    : std::runtime_error(std::move(message)),
-	      http_code_(http_code),
-	      session_cleared_(session_cleared),
-	      type_(std::move(type)),
-	      param_(std::move(param)) {}
-	int http_code() const noexcept { return http_code_; }
-	bool session_cleared() const noexcept { return session_cleared_; }
-	const std::string& type() const noexcept { return type_; }
-	const std::string& param() const noexcept { return param_; }
-private:
-	int http_code_;
-	bool session_cleared_;
-	std::string type_;
-	std::string param_;
-};
 
 class AutoModel {
 protected:
@@ -368,9 +349,10 @@ protected:
 	/// \param tokens the prompt without its last generation-prompt tokens (what is prefilled)
 	/// \param full_tokens the same tokens, kept intact: _shared_insert erases the part the engine already holds from `tokens`
 	/// \param match_len what _prefix_resume returned
-	/// \param boundary_marker the text that opens the first user turn, e.g. "<|im_start|>user": everything before it is
-	///        the shared head (system + tools), saved as its own slot while prefilling when it is long enough
-	/// \param payload image payload or nullptr; a prompt with images is not split at the boundary
+	/// \param boundary_marker the text that opens a user turn, e.g. "<|im_start|>user": everything before the first one is
+	///        the shared head (system + tools), saved as its own slot while prefilling when it is long enough, and everything
+	///        before the last one the history, saved as well when the prompt before this one shared it
+	/// \param payload image payload or nullptr; a prompt with images is not split at the boundary or the history
 	/// \param last_image_token_index as _shared_insert's first_len_run
 	bool _prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_info, std::vector<int>& tokens, const std::vector<int>& full_tokens,
 	                    const std::vector<uint64_t>& image_hashes, size_t match_len, const std::string& boundary_marker,
@@ -382,6 +364,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
 	/// \param api the library's `<engine>_state_api(engine)`, nullptr if the engine cannot save its context
@@ -398,7 +381,7 @@ protected:
 
 	/// \brief insert a text-only prompt through the slots (use when _prefix_slot_mode() said yes)
 	/// \param tokens the whole rendered prompt; its last `trim` tokens are left out of the prefill
-	/// \param boundary_marker the text that opens the first user turn (see _prefix_insert)
+	/// \param boundary_marker the text that opens a user turn (see _prefix_insert)
 	bool _prefix_text_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, size_t trim, const std::string& boundary_marker,
 	                         std::function<bool()> is_cancelled, std::optional<int> requested_max_new_tokens = std::nullopt);
 
@@ -415,8 +398,17 @@ protected:
 	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested) const;
 	buffer<bf16> _chunked_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled = [] { return false; }, void* payload = nullptr, int first_len_run = 0);
 	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; });
+	/// \brief Use the normal streaming loop with an optional batched decoder.
+	/// \note The callback can decline with an empty result. It stops at EOS or the token budget
+	///       and leaves only its final sample pending in the engine.
+	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+	                            std::function<bool()> is_cancelled,
+	                            const std::function<std::vector<int>(int, int)>& decode_batch);
 
 	/// \brief asked by _shared_generate after every decoded token; true ends the reply as a length stop
+	/// \note When _shared_generate runs with a decode_batch callback, this hook is only consulted at
+	///       batch boundaries after the committed batch drains; models requiring per-token stop checks
+	///       must not combine _stop_generation() with decode_batch.
 	virtual bool _stop_generation(const chat_meta_info_t& meta_info) const { (void)meta_info; return false; }
 
 	/// \brief Render the chat template for a request
@@ -440,10 +432,18 @@ protected:
 	void _begin_turn(chat_meta_info_t& meta_info, const std::vector<int>& prompt_tokens);
 
 	/// \brief Sample the next token under the request's constraint
-	/// \param logits the logits of the token about to be sampled, masked in place
+	/// \param logits the logits of the token about to be sampled
 	/// \param meta_info the request, carrying the constraint
+	/// \param ahead earlier sampled tokens in this batch not yet counted in generated_tokens
 	/// \return the sampled token, already reported to the constraint
-	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info);
+	int _sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead = 0);
+
+	/// \brief Whether EOS must be masked before this verify-row or plain-sample token
+	bool _eos_masked(const chat_meta_info_t& meta_info, int ahead) const;
+
+	/// \brief Sample verify rows until a draft differs, a stop token, or the bonus row
+	std::vector<int> _sample_draft(const bf16* rows, int vocab, const int* drafts, int n_drafts,
+	                               chat_meta_info_t& meta_info);
 
 	/// \brief _sample() for one verify row of a speculative batch
 	/// \param row the row's vocab fp32 logits
@@ -514,6 +514,7 @@ public:
 	virtual std::string backend_id() const noexcept {
 		return backend_ ? backend_->id() : std::string();
 	}
+	virtual bool supports_manual_thinking_budget() const { return false; }
 
 	/// \brief Get the current context length
 	/// \return the current context length
@@ -614,6 +615,8 @@ public:
 	/// \brief Set the frequency penalty
 	/// \param frequency_penalty the frequency penalty
 	void set_frequency_penalty(float frequency_penalty);
+	/// Set either signed additive penalty without changing the other model default.
+	void set_additive_penalties(std::optional<float> presence, std::optional<float> frequency);
 
 	/// \brief Set the penalty window
 	/// \param penalty_window how many generated tokens the penalties look at:
@@ -622,7 +625,12 @@ public:
 
 	/// \brief Restart sampling from a seed, with an empty penalty window
 	/// \param seed the seed
+	/// \note Marks the request as seeded (see seeded_request()) until the next restore_request_settings().
 	void set_seed(uint64_t seed);
+
+	/// \brief Whether the current request set a seed
+	/// \note Speculative engines then decide when to speculate from the tokens alone, so the same seed gives the same text.
+	bool seeded_request() const { return this->seeded_request_; }
 
 	/// \brief Start the ttft timer
 	/// \return the ttft timer
@@ -672,6 +680,10 @@ public:
 	/// \note Extension frontends override this instead of exposing a C++
 	///       Tokenizer object across the stable ABI.
 	virtual std::vector<int> encode_text(const std::string& text);
+
+	/// A private host-only renderer for diagnostics, or null if this frontend cannot reproduce
+	/// its prompt without a live engine. No device, cache or per-request state is shared.
+	virtual std::unique_ptr<AutoModel> make_prompt_renderer() const { return {}; }
 
 	/// \brief Path used by the host grammar engine for this tokenizer.
 	virtual std::string tokenizer_json_path() const;
@@ -757,7 +769,7 @@ public:
 		return true;
 	}
 	/// \brief Whether the chat template is shown the request's tools
-	/// \note Models too small for tool calling leave them out of the prompt
+	/// \note A model that is not shown them gets no tool grammar and refuses a forced call
 	virtual bool tools_enabled() const {
 		return true;
 	}

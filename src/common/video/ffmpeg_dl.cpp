@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -106,13 +108,8 @@ struct Api {
     void (*sws_freeContext)(SwsContext*) = nullptr;
 };
 
-#ifdef FLM_NO_FFMPEG_DL
-using Handle = void*;
-Handle open_lib(const std::string&) { return nullptr; }
-void* sym(Handle, const char*) { return nullptr; }
-std::string sep() { return "/"; }
-std::string lib_name(const char*, int) { return std::string(); }
-#elif defined(_WIN32)
+#ifndef FLM_NO_FFMPEG_DL
+#if defined(_WIN32)
 using Handle = HMODULE;
 Handle open_lib(const std::string& name) { return LoadLibraryA(name.c_str()); }
 void* sym(Handle h, const char* n) { return reinterpret_cast<void*>(GetProcAddress(h, n)); }
@@ -135,6 +132,7 @@ std::string lib_name(const char* stem, int major) {
 /// The set of majors that go together: (avformat, avcodec, avutil, swscale) of FFmpeg 6, 7, 8.
 struct Release { int format, codec, util, sws; };
 const Release RELEASES[] = {{62, 62, 60, 9}, {61, 61, 59, 8}, {60, 60, 58, 7}};
+#endif
 
 struct Loaded {
     Api api;
@@ -142,11 +140,28 @@ struct Loaded {
     std::string why;
 };
 
+#ifdef FLM_NO_FFMPEG_DL
+Loaded load_all(const std::string&) {
+    Loaded L;
+    L.why = "this build has no FFmpeg run-time loading (FLM_VIDEO_FFMPEG=OFF)";
+    return L;
+}
+#else
 Loaded load_all(const std::string& dir_in) {
     Loaded L;
     std::string dir = dir_in;
     if (dir.empty()) {
-        if (const char* env = std::getenv("FLM_FFMPEG_DIR")) dir = env;
+        // Only honour FLM_FFMPEG_DIR when it names an existing absolute directory, so a relative or bogus value
+        // cannot make the loader pick up libraries relative to the current working directory.
+        if (const char* env = std::getenv("FLM_FFMPEG_DIR")) {
+            std::error_code ec;
+            const std::filesystem::path p(env);
+            if (p.is_absolute() && std::filesystem::is_directory(p, ec)) {
+                dir = p.lexically_normal().string();
+            } else {
+                std::fprintf(stderr, "[video] ignoring FLM_FFMPEG_DIR='%s': not an absolute path to an existing directory\n", env);
+            }
+        }
     }
     std::string last;
     for (const Release& r : RELEASES) {
@@ -159,11 +174,7 @@ Loaded load_all(const std::string& dir_in) {
         Handle util = open("avutil", r.util), codec = open("avcodec", r.codec), fmt = open("avformat", r.format),
                sws = open("swscale", r.sws);
         if (!util || !codec || !fmt || !sws) {
-#ifdef FLM_NO_FFMPEG_DL
-            last = "this build has no FFmpeg run-time loading (FLM_VIDEO_FFMPEG=OFF)";
-#else
             last = "could not load libavformat/libavcodec/libavutil/libswscale of FFmpeg 6, 7 or 8";
-#endif
             continue;
         }
         Api& a = L.api;
@@ -217,6 +228,7 @@ Loaded load_all(const std::string& dir_in) {
     L.why = last.empty() ? "FFmpeg shared libraries not found" : last;
     return L;
 }
+#endif
 
 /// Encoded bytes as an FFmpeg input.
 struct MemoryInput {

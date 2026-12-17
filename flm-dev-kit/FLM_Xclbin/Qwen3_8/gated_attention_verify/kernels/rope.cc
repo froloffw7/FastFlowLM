@@ -348,7 +348,9 @@ void rope(
         _lock_acquire(k_prod_lock, 1);
         _lock_acquire(v_prod_lock, 1);
 #endif
+#if !defined(SKIP_ROPE)  // timing experiment: locks only
         pseduo_rope_kv(k, v, kv_in, rope_w, t);
+#endif
         _lock_release(qkv_prod_lock);
 #if !defined(PLANE4_KV)
         _lock_release(v_cons_lock, 1);
@@ -357,7 +359,9 @@ void rope(
 
         _lock_acquire(qkv_cons_lock);
         _lock_acquire(q_prod_lock);
+#if !defined(SKIP_ROPE)
         pseduo_rope_q(q, q_in, rope_w, t);
+#endif
         _lock_release(q_cons_lock);
         _lock_release(qkv_prod_lock);
     }

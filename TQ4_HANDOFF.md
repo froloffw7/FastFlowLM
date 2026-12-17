@@ -1122,3 +1122,55 @@ clean.  Live plane4 full gate `/tmp/opencode/fixlive_gate.log`: load line
 `2 + 2 is 4.` + `BANANA`; Paris `Paris`; croft512 prompt 8426 completion
 512, decode 3.791 tps, md5 `0e6395ad974bd16c37d99d242a35ca8d`, finish
 `length`; observed verify 128.5-129.8 ms/row in that run.
+
+## Session 16 (Merge upstream 1.0.16/1.0.17)
+
+Merged upstream `be2ecd04` (`chore/bump-1.0.17`, merge-base `2a29fac1`) into
+`tq4-kv` (`HEAD` before merge `26c0c289`; backup branch/tag
+`backup/tq4-kv-pre-1.0.17`) with `git merge --no-ff --no-commit be2ecd04`.
+Pre-existing untracked files (`MERGE_WITH_UPSTREAM_0.16.md`, the three
+`gated_attention_verify/iron/probe_*_aie.py` scripts, `opencode.jsonc`,
+`strace.sh`, `src/xclbins/Qwen3.8-27B-NPU2/attention_prefill_lq8.xclbin`)
+were preserved.
+
+- **Registries.** Resolved `build_units.json` on the upstream basis (removed
+  duplicate `Qwen3_5/decode_switches` / `vision_switches`, kept
+  `dflash2_layer`, `verify_switches`, `prefill/vision_switches_acc16`) and
+  retained `gated_attention_verify_plane4`, `gated_attention_prefill_lq8`,
+  `gated_attention_prefill_headpar`. `kernel_assignment.json/.md` and
+  `rtp_addresses.lock.txt` kept the plane4 slot and `43008/20768` stanza;
+  `python3 -m json.tool` passes.
+- **Host / server.** `utils.hpp` keeps `steady_clock` and upstream
+  `find_model_list(bool quiet)`; `src/src/main.cpp` has the updated call.
+  `rest_handler.cpp` keeps `adopt_legacy_top_level_system()` and the closing
+  timestamp log inside upstream `run_chat_turn`, using `current_chat_tag()`.
+- **gate_delta_net_verify.** Combined `Q4K_MAC_LEGACY`/`STREAM_ONLY` with
+  upstream `QWEN3_5_4B`, `Q4K_V2`, `Q4K_V3`, `Q4K_SKIP_MATH`; `proj_main.cc`
+  keeps the buffer-less default path and allocates V3's pass-A scratch only
+  for `Q4K_V3 && Q4K_V2`; `q4_core.h` has no `_Q4K_x_bf16_L` ambiguity. Kernel
+  compile passes for default, `Q4K_V2=1 Q4K_V3=1`, and `Q4K_MAC_LEGACY=1`.
+- **Attention verify.** Preserved every `PLANE4_KV`/`TQ4_KV` branch, locks 8/9,
+  codes/rms and the Chess `#error`; upstream `ATTN_G` edits apply only to the
+  plain bf16 path (TQ4/plane4 keep the shipped non-fused Peano `attn_fv`).
+  Added compile-time guard (`kernels/aie_array_layout.h`:
+  `(PLANE4_KV || TQ4_KV) && defined(ATTN_G) && ATTN_G != 1` -> `#error`) and
+  the matching Python early guard in `iron/constants.py`. TQ4 kernel compile
+  passes; guard test fails with the expected `#error` at `ATTN_G=2`.
+- **Limits.** `qwen3_8mtp_npu` keeps `max_context() = 130944` (`MAX_L`) and
+  `decode_window() = 32768`; no `16377` clamp.
+
+Gates: no conflict markers (`git diff --check` reports only upstream
+whitespace/CRLF); `devkit_check.py` ok and 357 `test_devkit_*.py` tests OK;
+engine clean rebuild (`FLM_USE_HRX=1 make clean && make -j8 CXX=g++-15`,
+`libqwen3_8mtp_npu.so` md5 `426e5b52dbdd8e23c1d3304d27281b5d`) installed into
+`/tmp/opencode/flm_p3` (previous saved as `libqwen3_8mtp_npu.so.pre-merge-1.0.17`);
+`src/build` Ninja build ok; host `tq4_plane4_test`: `M2 GATE: PASS`.
+Control plane4 xclbin rebuild passes the RTP gate (`qk 43008 / kv 20768`) and
+all seven kernel object md5s equal a `HEAD` control build; artifact size is
+475434 B. Rebuilt `layer.xclbin` md5 varies per `aiecc.py` run (UUID/timestamp
+plus nondeterministic code bytes even on repeated identical builds); shipped
+`src/xclbins/Qwen3.8-27B-NPU2/attention_layer_plane4.xclbin` is unchanged at
+md5 `47dfc31f2f0078a3a0416b282fc0d3ca` / 475434 B.
+**Live NPU smoke (plane4/V4, grow gate) is blocked in this environment:**
+there is no `/dev/accel/accel0` (`/dev/accel` and `amdxdna` are absent), so no
+server was launched; run the six live gates on an NPU host before shipping.

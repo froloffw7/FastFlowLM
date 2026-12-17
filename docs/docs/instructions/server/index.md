@@ -12,7 +12,7 @@ has_children: true
 
 Open PowerShell and enter:
 
-```bash
+```powershell
 flm serve llama3.2:1b
 ```
 
@@ -40,7 +40,7 @@ flm serve lfm2:1.2b -a whisper-v3:turbo
 
 Each loaded model holds NPU hardware contexts, and the driver allows only 16 per NPU device. An LLM together with **both** Whisper and the embedding model can exceed that limit, in which case the model that loads last fails (`DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed`). If that happens, load at most one of Whisper / the embedding model next to the LLM, or use separate server processes as shown below. Leaving out `-e` does not keep the embedding model off the NPU: a `/v1/embeddings` request loads the embedding model it names whether or not `-e` was given.
 
-`-a` / `-e` take a model tag; `-a 1` / `-e 1` still select the default ASR (`whisper-v3:turbo`) / embedding (`embed-gemma:300m`) model. `-e` only preloads the embedding model at startup.
+`-a` / `-e` take a model tag (for example `-a whisper:medium`); `-a 1` / `-e 1` still select the default ASR (`whisper-v3:turbo`) / embedding (`embed-gemma:300m`) model. `-e` only preloads the embedding model at startup.
 
 ### Run model types in separate server processes (different ports)
 
@@ -56,12 +56,13 @@ flm serve lfm2:1.2b --port 52628
 ## Decision Model (System One)
 
 A decision model answers typed questions about a state (choices, yes / no, scores) with a probability for every
-option, over `POST /v1/systemone`; requests may carry images (base64 data URLs). It is served next to a chat model or
-on its own:
+option, over `POST /v1/systemone`; requests may carry images (base64 data URLs), and with `d1-omni:2b` also audio
+clips and spoken questions plus estimate, date, text and box answers. It is served next to a chat model or on its own:
 
 ```shell
 flm serve --decision d3:lite                 # decision model only
 flm serve qwen3.5:4b --decision d3:lite      # next to a chat model
+flm serve --decision d1-omni:2b              # d1: text, pictures and audio
 ```
 
 `GET /v1/systemone/models` lists the loaded decision model with its input limit and modalities. Requests share the
@@ -69,7 +70,11 @@ NPU with the chat model and run one at a time, so a decision waits for a chat co
 second `flm serve` for the decision model does not avoid this (the two processes contend for the NPU). The decision
 model takes one NPU hardware context, two once a prompt of 1,536 tokens or more arrives, and two more on the first
 request with images; mind this when the chat model and others already use most of the device's 16. Request format, a smoke test and latency:
-[Decision 3.0 (d3)](https://fastflowlm.com/docs/models/d3/).
+[Decision 3.0 (d3)](https://fastflowlm.com/docs/models/d3/) and [Decision d1 (d1-omni)](https://fastflowlm.com/docs/models/d1/).
+
+## Automatic Model Routing (Experimental)
+
+Add `--auto-model` (and optionally `--auto-models "<tag1>,<tag2>"`) to `flm serve` to enable `model: "auto"` on `POST /v1/chat/completions`, a virtual `auto` row in `GET /v1/models`, and the read-only `POST /v1/route` preview endpoint. Combining `--auto-model` with `--max-loaded-models 2` and `--decision d3:mini` enables dual-device busy bypass and semantic difficulty routing. See [Automatic Model Routing](auto_model_routing.md).
 
 ## Set Context Length at Launch
 
@@ -77,7 +82,7 @@ The default context length for each model can be found [here](https://fastflowlm
 
 To change it at launch, in PowerShell, run:
 
-```bash
+```powershell
 flm serve llama3.2:1b --ctx-len 8192
 ```
 
@@ -88,7 +93,7 @@ flm serve llama3.2:1b --ctx-len 8192
 
 Show current FLM port (default) in PowerShell:  
   
-  ```shell
+  ```powershell
   flm port
   ```
 
@@ -108,9 +113,15 @@ Set a custom port at launch:
 
 `GET /v1/flm/devices` is an FLM-specific, read-only snapshot. For example:
 
-```shell
+```powershell
+Invoke-RestMethod http://localhost:52625/v1/flm/devices | ConvertTo-Json -Depth 5
+```
+
+```bash
 curl http://localhost:52625/v1/flm/devices
 ```
+
+> In PowerShell, `curl` is an alias for `Invoke-WebRequest`, which does not take curl's `-H`, `-d` or `-F` options. Use `Invoke-RestMethod`, or call `curl.exe` explicitly (`curl.exe http://localhost:52625/v1/flm/devices`).
 
 `devices` contains a `gpu` and an `npu` entry. Each has `device`, `name` (the adapter's driver description as
 Windows reports it), `utilization_percent`
@@ -146,7 +157,7 @@ This keeps processing stable and orderly when multiple requests arrive.
 
 To change it at launch, in PowerShell, run:
   
-```shell
+```powershell
 flm serve llama3.2:1b --q-len 20
 ```
 
@@ -155,14 +166,25 @@ flm serve llama3.2:1b --q-len 20
 Set the maximum number of concurrent socket connections to control network resource usage.  
 👉 *Recommended:* set sockets **equal to or greater than** the queue length.  
 
-- **Default:** 10  
+- **Default:** 10 (serving `minicpm-v-4.7-q80`, whose requests run in batches: 2 x batch + 2 + `--q-len`, 28 by default)  
 - **Change with:** `--socket` (or `-s`)  
 
 To change it at launch, in PowerShell, run:
 
-```shell
+```powershell
 flm serve llama3.2:1b --socket 20
 ```
+
+## Connection Timeouts and Lifecycle
+
+`flm serve` bounds each network phase with three serve-only options (positive whole seconds): `--idle-timeout` (default `5` s), `--read-timeout` (default `30` s), and `--write-timeout` (default `30` s).
+
+- **`--idle-timeout`** is a **header deadline**: the full request headers must arrive within it, counted from TCP accept and, on a reused connection, from the end of the previous reply. Partial header bytes do not extend it, and handling a request does not count against it.
+- **`--read-timeout`** bounds stalls while reading a request body (reset as bytes arrive).
+- **`--write-timeout`** bounds each response or streaming chunk write. If a client stops reading a stream (slow consumer or paused UI) for 30 s, FLM cancels the active generation and closes the connection so the accelerator and connection slot are released.
+- **Connection reuse:** an HTTP/1.1 connection carries further requests after a successful reply, a CORS `OPTIONS` preflight reply, or a stream that ended normally; requests on one connection are answered in order. FLM sends `Connection: close` and closes the socket on a client `Connection: close`, on HTTP/1.0, on error replies (status 400 and above), and on the last request allowed by `--max-requests-per-connection` (default `100`; `1` closes after every reply). A stream that is cancelled or fails after its headers were sent still ends with its final event, then the connection closes. An idle connection holds its `--socket` slot until its header deadline expires.
+
+See [Connection Timeouts (Server Mode)](https://fastflowlm.com/docs/instructions/cli/#-connection-timeouts-server-mode) for the CLI flags and defaults.
 
 ### Cross-Origin Resource Sharing (CORS)
 

@@ -7,6 +7,7 @@
 #include "AutoModel/model_extension_frontend.hpp"
 #include "AutoEmbeddingModel/auto_embedding_model.hpp"
 #include "model_extension_detail.hpp"
+#include "whisper/whisper_family.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -352,14 +353,15 @@ void FrontendDeleter::operator()(AutoModel* frontend) noexcept {
 }
 
 bool is_reserved_builtin_family(std::string_view family) {
-    return family == "whisper-v3" || family == "embed-gemma" || family == "d3";
+    return flm::is_whisper_family(family) || family == "embed-gemma" || family == "d3" || family == "d1";
 }
 
 bool builtin_frontend_requires_builtin_engine(std::string_view family) {
     // Keep in sync with the frontends that reinterpret_cast lm_engine or
     // dereference an unchecked dynamic_cast of it.
     return family == "qwen3.6-moe" || family == "minicpm-v-4.7" ||
-           family == "minicpm-v-4.7-moe" || family == "gemma4-12b";
+           family == "minicpm-v-4.7-moe" || family == "minicpm-v-4.7-bf16" ||
+           family == "minicpm-v-4.7-q80" || family == "gemma4-12b";
 }
 
 FrontendRegistry::FrontendRegistry() {
@@ -424,6 +426,13 @@ bool FrontendRegistry::has(const std::string& family) const {
     std::lock_guard lock(mutex_);
     const auto first = factories_.lower_bound({family, ""});
     return first != factories_.end() && first->first.family == family;
+}
+
+std::string FrontendRegistry::generation_provider(const std::string& family, const std::string& provider) const {
+    std::lock_guard lock(mutex_);
+    const auto entry = SelectFrontend(factories_, family, provider);
+    if (!entry->second.generation) throw std::runtime_error("Model family '" + family + "' provider does not support generation");
+    return entry->first.provider;
 }
 
 std::unique_ptr<AutoEmbeddingModel> FrontendRegistry::create_embedding(

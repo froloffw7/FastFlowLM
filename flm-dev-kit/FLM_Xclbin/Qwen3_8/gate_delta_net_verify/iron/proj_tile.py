@@ -17,7 +17,7 @@ from utils import mlir_context, tile_with_location, connect_dma, dma_port, conne
 from utils import AIE_CT_IP, AIE_MT_IP
 
 from utils import ENABLE_CHESSCC
-from constants import proj_pkt_id, proj_x_pkt_id, L_TOKENS, Q4K_MAC_LEGACY
+from constants import proj_pkt_id, proj_x_pkt_id, L_TOKENS, Q4K_MAC_LEGACY, Q4K_V2, Q4K_V3
 
 from typing import Any, List
 # phase 1: qkv proj, D -> (D + D // 2) to RoPE
@@ -88,14 +88,15 @@ class proj_tile_main(AIE_CT_IP):
         
         proj_args = [self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, self.m_pkt_ty, self.linear_w_ty, self.x_slice_ty, np.int32]
         self.extra_args = []
-        if not ENABLE_CHESSCC and Q4K_MAC_LEGACY:
-            # Peano + the legacy vector x scalar kernel only: the column-sum
-            # cache of proj_main.cc, sized as there, as two buffers of this tile.
-            # Peano links the kernel's statics into one region, which has no
-            # room for it.  The default mmul path gets its group sums from the
-            # matmul and does not read this cache, so it is not allocated --
-            # 17 KiB at L = 8 and 34 KiB at L = 16 is the difference between a
-            # 16-token core fitting its 64 KiB data memory or not.
+        if not ENABLE_CHESSCC and (Q4K_MAC_LEGACY or (Q4K_V2 and Q4K_V3)):
+            # Peano + the legacy vector x scalar kernel (or Q4K_V3 pass A
+            # scratch): the column-sum cache of proj_main.cc, sized as there,
+            # as two buffers of this tile.  Peano links the kernel's statics
+            # into one region, which has no room for it.  The default mmul
+            # path gets its group sums from the matmul and does not read this
+            # cache, so it is not allocated -- 17 KiB at L = 8 and 34 KiB at
+            # L = 16 is the difference between a 16-token core fitting its
+            # 64 KiB data memory or not.
             col_block = model_config.q4nx_col_block_size
             max_k = max(model_config.hidden_size, model_config.intermediate_size,
                         getattr(model_config, "linear_DV", 0), getattr(model_config, "DQ", 0))
@@ -119,18 +120,33 @@ class proj_tile_main(AIE_CT_IP):
                 else:
                     self.proj(self.y_buffer_0, self.w_buffer_0, self.x_buffer_0, self.y_buffer_1, self.w_buffer_1, self.x_buffer_1, constant(0), *self.extra_args)
         
+        # x arrives [token][col]. With FLM_Q4K_XT the write is regrouped into
+        # [col / 8][token][8]: one 8 x 8 tile of the matrix unit per 8 columns,
+        # contiguous, so the kernel loads it instead of stitching 8 pieces.
+        # Same byte count, same locks; only the write addresses change.
+        x_dims = None
+        if os.environ.get("FLM_Q4K_XT", "0") == "1":
+            assert self.x_slice_size % 8 == 0
+            x_dims = [(L_TOKENS, 8), (self.x_slice_size // 8, 8 * L_TOKENS), (8, 1)]
+
         @aie.mem(self.ct)
         def mem_body(block):
             s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_buffer_0)
+                if x_dims is None:
+                    aie.dma_bd(self.x_buffer_0)
+                else:
+                    aie.dma_bd(self.x_buffer_0, offset = 0, len = self.x_slice_size * L_TOKENS, dimensions = x_dims)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_buffer_1)
+                if x_dims is None:
+                    aie.dma_bd(self.x_buffer_1)
+                else:
+                    aie.dma_bd(self.x_buffer_1, offset = 0, len = self.x_slice_size * L_TOKENS, dimensions = x_dims)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
             

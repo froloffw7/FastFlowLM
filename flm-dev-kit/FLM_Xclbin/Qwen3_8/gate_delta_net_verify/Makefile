@@ -24,6 +24,14 @@ export L_TOKENS
 Q4K_MAC_LEGACY ?= 0
 export Q4K_MAC_LEGACY
 
+# Upstream q4_k mmul variants: Q4K_V2 uses the bfp16 matrix unit directly,
+# Q4K_V3 adds its two-pass schedule (requires Q4K_V2).  Q4K_SKIP_MATH is the
+# upstream timing knob (data movement only).
+Q4K_V2 ?= 0
+export Q4K_V2
+Q4K_V3 ?= 0
+export Q4K_V3
+
 # Stream-only build: the projection cores consume the weight stream but skip the
 # dequant/mmul, so the layer's wall clock is the DMA path alone.
 STREAM_ONLY ?= 0
@@ -32,6 +40,12 @@ export STREAM_ONLY
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS}
 ifeq ($(Q4K_MAC_LEGACY),1)
 KERNEL_ARGS += -DQ4K_MAC_LEGACY
+endif
+ifeq ($(Q4K_V2),1)
+KERNEL_ARGS += -DQ4K_V2
+endif
+ifeq ($(Q4K_V3),1)
+KERNEL_ARGS += -DQ4K_V3
 endif
 ifeq ($(STREAM_ONLY),1)
 KERNEL_ARGS += -DSTREAM_ONLY=1

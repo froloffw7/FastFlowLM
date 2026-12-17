@@ -182,7 +182,8 @@ permissions:
 
 # A superseded pull request commit only holds the NPU and HIPEP runners up, so
 # a new push cancels its run. Pushes to main, nightly runs and tags each get
-# their own group and always finish.
+# their own group here and always finish, except a push to main's NPU test
+# jobs, which a newer push to main cancels (see test-lin-xrt-portable).
 concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
@@ -524,6 +525,7 @@ jobs:
       hrx-suites: ${{ steps.stage.outputs.hrx-suites }}
       families: ${{ steps.stage.outputs.families }}
       required: ${{ steps.stage.outputs.required }}
+      hrx-required: ${{ steps.stage.outputs.hrx-required }}
     steps:
       - name: Check the dev-kit builds
         env:
@@ -1005,6 +1007,16 @@ jobs:
       && needs.build-lin-xrt-portable.result == 'success'
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-lin-xrt-portable' || format('npu-test-{0}-test-lin-xrt-portable', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - &checkout-tests
@@ -1061,7 +1073,17 @@ jobs:
       && needs.build-lin-hrx-portable.result == 'success'
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-lin-hrx-portable' || format('npu-test-{0}-test-lin-hrx-portable', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
       - name: Download package
@@ -1080,7 +1102,7 @@ jobs:
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: linux-hrx-portable
-          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
+          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required || needs.changes.outputs.new-models }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
@@ -1106,6 +1128,16 @@ jobs:
       && needs.build-lin-source-portable.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-lin-source-portable' || format('npu-test-{0}-test-lin-source-portable', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
       - *checkout-tests
@@ -1146,6 +1178,16 @@ jobs:
       && needs.build-lin-extension-xrt.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-lin-extension-xrt' || format('npu-test-{0}-test-lin-extension-xrt', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
       - *checkout-tests
@@ -1192,6 +1234,16 @@ jobs:
       && needs.build-lin-extension-hrx.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-lin-extension-hrx' || format('npu-test-{0}-test-lin-extension-hrx', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
       - *checkout-tests
@@ -1333,6 +1385,16 @@ jobs:
       && needs.build-win-xrt.result == 'success'
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-win-xrt' || format('npu-test-{0}-test-win-xrt', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
@@ -1381,13 +1443,15 @@ jobs:
   # kinds whose changed-models allows it (the STX Halo, not the shared
   # runners; every kind that runs when none of those does): they download
   # first, with 420 minutes for all of them, a failure if one does not, and
-  # the job gets 600 minutes, as an NPU test job does for its new models. A
+  # the job gets 600 minutes, as an NPU test job does for its new models; a
+  # job that tests a model with a long API run (step3.5's) gets two hours
+  # more on any tier (hipep_machines.py computes matrix.minutes). A
   # change may add or re-pin many at once. Each kind skips the models larger
   # than its memory holds (max-model-gb), required ones too, and a dispatch
   # that names models (models) tests only those and the required ones.
   # npu_test pulls the models first, outside the requests' timeouts, and they
   # stay on the runner: only its first run, or a new revision of a model,
-  # downloads (about 33 GB for the pr tier's, 500 GB for all), and a model
+  # downloads (about 33 GB for the pr tier's, 560 GB for all), and a model
   # verified before whose pins and files are unchanged is not verified again
   # (a required one always is).
   test-win-hipep:
@@ -1413,7 +1477,17 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.hipep-machines) }}
     runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: ${{ matrix.changed-models != '' && 600 || matrix.tier == 'full' && 360 || 120 }}
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-win-hipep-{0}', matrix.id) || format('npu-test-{0}-test-win-hipep-{1}', github.run_id, matrix.id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    timeout-minutes: ${{ matrix.minutes }}
     steps:
       - *checkout-tests
       - name: Download package
@@ -1478,7 +1552,17 @@ jobs:
       && needs.build-win-hrx.result == 'success'
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-win-hrx' || format('npu-test-{0}-test-win-hrx', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
       - name: Download package
@@ -1497,7 +1581,7 @@ jobs:
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-hrx
-          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
+          required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required || needs.changes.outputs.new-models }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
@@ -1521,6 +1605,16 @@ jobs:
       && needs.build-win-source.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-win-source' || format('npu-test-{0}-test-win-source', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
       - *checkout-tests
@@ -1561,6 +1655,16 @@ jobs:
       && needs.build-win-extension-xrt.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-win-extension-xrt' || format('npu-test-{0}-test-win-extension-xrt', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
       - *checkout-tests
@@ -1607,6 +1711,16 @@ jobs:
       && needs.build-win-extension-hrx.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
+    # A push to main tests the newest commit only: a push run that arrives
+    # while an older one's NPU tests run or wait cancels them, so a burst of
+    # merges takes the shared NPU runners once. Each push run tests its own
+    # merge's diff, so a cancelled run's scope (a new model, an ASR change)
+    # is left to the pull request that tested it and to the nightly. Tags (a
+    # release calls this workflow on a push of the tag), pull requests and
+    # every other event keep a group of their own and always finish.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-win-extension-hrx' || format('npu-test-{0}-test-win-extension-hrx', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
       - *checkout-tests

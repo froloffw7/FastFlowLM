@@ -348,10 +348,13 @@ BENCH_CI = re.compile(
 # they can: cpu-tests.yml builds and runs the src/test and src/tests
 # programs it lists (oga_hipep through oga_hipep_tests.ps1),
 # pr-security-scan.yml reads the scan configs, smolvla-package.yml tests
-# itself. The rest run on a schedule or dispatch (build-container.yml, which
+# itself. The rest run on
+# a schedule or dispatch (build-container.yml, which
 # builds the root Dockerfile into the image the Linux builds pull; the weekly
-# scan; release.yml, which calls Build and Test, never the other way), or by
-# hand (the engine test harnesses under src/test, the developer scripts).
+# scan; auto-label.yml, on new issues and pull requests; release.yml, which
+# calls Build and Test, never the other way; signing-test.yml, which signs
+# the latest release's files), or by hand (the engine test harnesses under
+# src/test, the developer scripts).
 # src/test is all of it but NPU_TEST_INPUTS, which a Build and Test job reads.
 # Workflows, actions and script/ci files are also outside when they are not
 # in build_and_test_closure, so a new standalone workflow and its script need
@@ -363,8 +366,8 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"^(Dockerfile$"
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
-    r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan"
-    r"|build-container|release)\.yml$"
+    r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
+    r"|build-container|release|signing-test)\.yml$"
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
@@ -429,8 +432,9 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 # staged or swapped for them (devkit_xclbin_plan.py maps them to no unit);
 # devkit-static still runs (devkit_catalog) for the copyright-notice check of
 # an added file. Only C/C++ sources: host.mk is parsed by make bitstream and
-# -includes host/*.d. minicpm_ocr/vision_overlay/ is left out: its bitstream
-# recipe writes and compares host/op_configs.hpp and host/overlay_layout.hpp.
+# -includes host/*.d. minicpm_ocr/vision_overlay/, MiniCPM_V_Q80/vision_overlay/,
+# MiniCPM_V_Q80/vision_overlay2/ and MiniCPM_V_Q80/prefill_overlay/ are left out: their bitstream recipes write and
+# compare host/op_configs.hpp and host/overlay_layout.hpp.
 # The regex is the shape; xclbin_no_bitstream() also requires host/ or
 # visualize.py to sit directly in the deepest build unit (build_units.json)
 # holding the file, so a unit named host, or a host/ inside a unit's kernel
@@ -438,7 +442,7 @@ DEVKIT_DLL_NO_BUILD = re.compile(
 XCLBIN = "flm-dev-kit/FLM_Xclbin/"
 BUILD_UNITS = f"{XCLBIN}build_units.json"
 XCLBIN_NO_BITSTREAM = re.compile(
-    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/)(?:[^/]+/)+"
+    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/|MiniCPM_V_Q80/vision_overlay2?/|MiniCPM_V_Q80/prefill_overlay/)(?:[^/]+/)+"
     r"(?:host/(?:[^/]+/)*[^/]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|inl)|visualize\.py)$")
 
 
@@ -604,10 +608,16 @@ ENGINES = {
     # Qwen3VL_Flash derives from Qwen3VL and its engine includes qwen3vl_npu.
     ("qwen3vl",):                            ("qwen3vl", "qwen3vl-flash"),
     ("qwen3vl_flash",):                      ("qwen3vl-flash",),
-    ("qwen3_5vl",):                          ("qwen3.5",),
+    # qwen3.5-dflash2 is the same engine and frontend with a draft package.
+    ("qwen3_5vl",):                          ("qwen3.5", "qwen3.5-dflash2"),
     ("minicpm_v_4_7", "minicpm_v"):          ("minicpm-v-4.7",),
     ("minicpm_v_4_7_moe", "minicpm_v_moe"): ("minicpm-v-4.7-moe",),
+    ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
+    ("minicpm_v_4_7_q80", "minicpm_v_q80"):   ("minicpm-v-4.7-q80",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
+    ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
+    # qwen4-dflash2 is the same engine and frontend with a draft package.
+    ("qwen4_moe", "qwen4"):                  ("qwen4", "qwen4-dflash2"),
     ("qwen3_6_moe",):                        ("qwen3.6-moe",),
     # qwen3.8-dflash2 is the same engine with a draft package (Qwen3_8DFlash2 derives from Qwen3_8MTP).
     ("qwen3_8mtp", "qwen3_8_mtp"):           ("qwen3.8-mtp", "qwen3.8-dflash2"),
@@ -621,20 +631,25 @@ ENGINES = {
     ("gemma4_12b",):                         ("gemma4-12b",),
     ("hunyuan",):                            ("hunyuan",),
     ("hy_mem", "hy_memory"):                 ("hy-memory",),
-    ("inkling2",):                           ("inkling-2",),
+    # inkling-2-dflash2 is the same engine and frontend with a draft package.
+    ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
-    ("lfm3",):                               ("lfm3",),
+    # d1 (LiquidAI d1-Omni) runs its one-pass decision backbone on the lfm3 engine.
+    ("lfm3",):                               ("lfm3", "lfm3-dspark", "d1"),
+    ("d1",):                                 ("d1",),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("d3",):                                 ("d3",),
-    ("whisper",):                            ("whisper-v3",),
+    ("whisper",):                            ("whisper-v3", "whisper"),
     # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
     # its streaming frontend.
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
+    # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
+    ("cohere_asr",):                         ("cohere-transcribe2",),
     # A frontend with no engine library: its families run on oga-hipep alone.
-    ("template_chat",):                      ("laguna", "nemotron-h"),
+    ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
     ("qwen3_5_omni",):                       (),
 }
@@ -651,18 +666,31 @@ CORE_FAMILIES = {
     "qwen36": ("qwen3.6-moe",),
 }
 
+# Frontend sources that hold more than their engine's frontend:
+# modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash, and both
+# run its _speculative_loop.
+FRONTEND_FAMILIES = {
+    "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
+}
+
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
-    ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3",)),
+    ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3", "whisper")),
+    ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
+    # d1's own contract and model (first match wins: before the shared decision code)
+    ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1_"
+     r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
-     r"|src/include/decision_model\.hpp$|src/test/d3_video/fixtures/", ("d3",)),
+     r"|src/include/decision_model\.hpp$", ("d3", "d1")),
+    ("d3 video fixtures", r"src/test/d3_video/fixtures/", ("d3",)),
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
-    # An oga-hipep header that the qwen3.5 frontend includes in every package.
-    ("header the qwen3.5 frontend includes", r"src/include/oga/oga_vision\.hpp$", ("qwen3.5",)),
+    # An oga-hipep header that the qwen3.5 and minicpm-v-4.7 frontends include in every package.
+    ("header the qwen3.5 and minicpm-v-4.7 frontends include", r"src/include/oga/oga_vision\.hpp$",
+     ("qwen3.5", "minicpm-v-4.7")),
 )
 
 # The oga-hipep backend, in the Windows XRT package only, runs on the GPU the
@@ -701,7 +729,7 @@ SHARED_TESTS = re.compile(r"^src/test/phi4_core/test_model_downloader\.cpp$")
 # with the test scripts moved to npu_test.
 ASR_ONLY = re.compile(
     r"^(src/(common|include)/whisper/"
-    r"|src/xclbins/Whisper-V3-Turbo-NPU2/"
+    r"|src/xclbins/Whisper-(V3-Turbo|Medium)-NPU2/"
     r"|src/lib/(xrt|hrx)/[^/]*whisper_npu"
     r"|src/(common|include)/models/qwen3_asr/"
     r"|src/(common|include)/AutoModel/modeling_qwen3_asr[^/]*\.(cpp|hpp)$"
@@ -718,7 +746,7 @@ ASR_ONLY = re.compile(
     r"|\.github/script/npu_test/assets/asr_eval/)")
 # These host /v1/audio/transcriptions but also every other endpoint, so they
 # count only when a changed line is about audio or speech.
-ASR_SHARED = re.compile(r"^src/server/(rest_handler|server)\.cpp$")
+ASR_SHARED = re.compile(r"^src/server/(rest_handler|server|server_routes)\.cpp$")
 ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b|mp3|flac"
                        r"|\bogg\b|opus|m4a|\bpcm\b|resampl", re.IGNORECASE)
 
@@ -745,11 +773,12 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
     """The suites that exercise models of these families."""
     out = set()
     for fam in families:
-        if fam == "d3":
+        if fam in ("d3", "d1"):
+            # decision models answer System One requests only, never chat
             out.add("decision")
         elif fam == "embed-gemma":
             out.add("embedding")
-        elif fam == "whisper-v3":
+        elif fam in ("whisper-v3", "whisper"):
             out.add("asr")
         else:
             out |= {"chat", "prefix_cache"}
@@ -1297,6 +1326,8 @@ def engine_families(path: str, xclbin_families: dict[str, set]) -> Optional[tupl
         return f"{parts[3]} core backend", CORE_FAMILIES[parts[3]]
     if top in ("include", "common") and sub == "AutoModel" and len(parts) == 4:
         m = re.match(r"modeling_(\w+?)(_image|_audio)?\.(hpp|cpp)$", parts[3])
+        if m and m.group(1) in FRONTEND_FAMILIES:
+            return f"frontend modeling_{m.group(1)}", FRONTEND_FAMILIES[m.group(1)]
         if m and m.group(1) in ENGINE_FAMILIES:
             return f"frontend modeling_{m.group(1)}", ENGINE_FAMILIES[m.group(1)]
         return None

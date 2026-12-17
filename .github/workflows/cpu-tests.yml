@@ -16,6 +16,43 @@ permissions:
   contents: read
 
 jobs:
+  model-residency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shared-memory admission
+        run: |
+          cmake -S src/test/model_residency -B build-residency
+          cmake --build build-residency
+          ctest --test-dir build-residency --output-on-failure
+
+  auto-route:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run automatic model routing tests
+        run: |
+          cmake -S src/test/auto_route -B build-auto-route -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-auto-route -j"$(nproc)"
+          ctest --test-dir build-auto-route --output-on-failure
+
+  http-session:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test the HTTP transport without an accelerator
+        run: |
+          sudo apt-get update && sudo apt-get install -y libboost-dev
+          cmake -S src/test/http_session -B build-http-session -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-http-session -j2
+          ctest --test-dir build-http-session --output-on-failure
+
   # The d3 System One contract (src/common/decision) against fixtures written by the upstream
   # package: prompt bytes, request/question errors and answer objects. CPU only, no NPU.
   d3-contract:
@@ -30,6 +67,21 @@ jobs:
           cmake -S src/test/d3_contract -B build-d3-contract -DCMAKE_BUILD_TYPE=Release
           cmake --build build-d3-contract -j"$(nproc)"
           ctest --test-dir build-d3-contract --output-on-failure
+
+  # d1 System One contract (src/common/decision/d1_*): Python str/re and parsing.py semantics, and
+  # the package's prompts, sequences, slots, refusals and answers. CPU only, no NPU.
+  d1-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the d1 contract tests
+        run: |
+          cmake -S src/test/d1_contract -B build-d1-contract -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-d1-contract -j"$(nproc)"
+          ctest --test-dir build-d1-contract --output-on-failure
 
   # continue_final_message (src/common/chat): where the prompt is cut on the template shapes the
   # models ship, and how the output parser reads the continued text. CPU only, no NPU.
@@ -145,6 +197,16 @@ jobs:
             -I src/include -I "$inc" \
             src/tests/hrx_exe_key_test.cpp -o /tmp/hrx_exe_key_test
           /tmp/hrx_exe_key_test
+          # hrx::Runtime::shutdown() (#792) against a fake HRX: once with Runtime::get()'s static exported, as
+          # in flm, and once without, where shutdown() must refuse.
+          g++ -std=c++17 -O2 -Wall -Wextra -rdynamic \
+            -I src/include -I "$inc" \
+            src/tests/hrx_runtime_shutdown_test.cpp -o /tmp/hrx_runtime_shutdown_test
+          /tmp/hrx_runtime_shutdown_test
+          g++ -std=c++17 -O2 -Wall -Wextra -DEXPECT_UNSUPPORTED \
+            -I src/include -I "$inc" \
+            src/tests/hrx_runtime_shutdown_test.cpp -o /tmp/hrx_runtime_shutdown_test_unexported
+          /tmp/hrx_runtime_shutdown_test_unexported
 
   # Tool calling (src/common/chat): the output parser on what models write, and the decoding grammar
   # against the calls the chat templates render. CPU only, no NPU.
@@ -269,6 +331,21 @@ jobs:
           cmake --build build-http-guard -j"$(nproc)"
           ctest --test-dir build-http-guard --output-on-failure
 
+  # Finding model_list.json: FLM_CONFIG_PATH is honoured, and `--json` commands do not announce it on stderr (a
+  # caller that merges stderr into stdout must still read one JSON document). CPU only.
+  model-list-path:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model list path test
+        run: |
+          cmake -S src/test/model_list_path -B build-model-list-path -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-list-path -j"$(nproc)"
+          ctest --test-dir build-model-list-path --output-on-failure
+
   # Model catalog (WP-36): platform and backend filtering, the sweep of the shipped src/model_list.json, and
   # the capability record that GET /v1/models reports (tools, vision, thinking, context length). CPU only.
   model-catalog:
@@ -284,6 +361,22 @@ jobs:
           cmake --build build-model-catalog -j"$(nproc)"
           ctest --test-dir build-model-catalog --output-on-failure
 
+  # An empty or corrupt model config.json (an interrupted download) reads as needing a re-pull for that model
+  # only, with a warning on stderr; `flm list` keeps listing the rest. Downloader status logic only, no NPU.
+  model-config-tolerance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model config tolerance test
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+          cmake -S src/test/model_config_tolerance -B build-model-config-tolerance -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-config-tolerance -j"$(nproc)"
+          ctest --test-dir build-model-config-tolerance --output-on-failure
+
   # Local OGA model folders (--model-dir/--family): the catalog entry built from an OGA package folder, its tag, the
   # refusal messages, and model_list taking the entry. CPU only; the real-package check is opt-in by env.
   local-model-oga:
@@ -298,6 +391,62 @@ jobs:
           cmake -S src/test/local_model_oga -B build-local-model-oga -DCMAKE_BUILD_TYPE=Release
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
+
+  # --think / --tools on the command line: the on/off parser, and parse_options refusing a flag without --model-dir.
+  # Needs Boost program_options. The headers and library live under .ci-cache, same as the other
+  # caches in this repo (actions/cache, pinned), so a hit does not apt-get install them again.
+  # Restore only from a pull request (zizmor cache-poisoning); main saves a miss. A miss still
+  # installs, then the next main run fills the cache.
+  cli-switches:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Boost program_options
+        id: boost
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/boost-program-options
+          key: boost-program-options-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Boost program_options
+        if: steps.boost.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libboost-program-options-dev
+          root="${GITHUB_WORKSPACE}/.ci-cache/boost-program-options"
+          rm -rf "${root}"
+          mkdir -p "${root}"
+          while read -r pkg; do
+            while read -r path; do
+              if [ -f "${path}" ] || [ -L "${path}" ]; then
+                mkdir -p "${root}$(dirname "${path}")"
+                cp -a "${path}" "${root}${path}"
+              fi
+            done < <(dpkg -L "${pkg}")
+          done < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' 'libboost*' | awk '$1=="installed" {print $2}')
+          test -f "${root}/usr/include/boost/program_options.hpp"
+          test -n "$(find "${root}/usr/lib" -name 'libboost_program_options.so*' -print -quit)"
+      - name: Save Boost program_options
+        if: github.ref == 'refs/heads/main' && steps.boost.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/boost-program-options
+          key: boost-program-options-${{ runner.os }}-${{ runner.arch }}
+      - name: Build and run the CLI switch test
+        run: |
+          set -euo pipefail
+          root="${GITHUB_WORKSPACE}/.ci-cache/boost-program-options"
+          test -f "${root}/usr/include/boost/program_options.hpp"
+          libdir="$(find "${root}/usr/lib" -name 'libboost_program_options.so' -printf '%h\n' -quit)"
+          test -n "${libdir}"
+          cmake -S src/test/cli_switches -B build-cli-switches -DCMAKE_BUILD_TYPE=Release \
+            -DBoost_ROOT="${root}/usr"
+          cmake --build build-cli-switches -j"$(nproc)"
+          LD_LIBRARY_PATH="${libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            ctest --test-dir build-cli-switches --output-on-failure
 
   # Log privacy and download TLS (WP-15): the request log hides user text unless FLM_LOG_CONTENT=1, every
   # "Model RAW Output" dump goes through one switch, downloads verify TLS unless FLM_INSECURE_DOWNLOAD=1. CPU only.
@@ -359,6 +508,21 @@ jobs:
           cmake -S src/test/sampler -B build-sampler -DCMAKE_BUILD_TYPE=Release
           cmake --build build-sampler -j"$(nproc)"
           ctest --test-dir build-sampler --output-on-failure
+
+  # Whisper's per-window fallback rules (src/include/whisper/window_record.hpp): compression ratio, the sparse-segment
+  # trigger, the fallback and no-speech decisions, and the verbose_json window lookup. CPU only.
+  whisper-window:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the Whisper window tests
+        run: |
+          cmake -S src/test/whisper_window -B build-whisper-window -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-whisper-window -j"$(nproc)"
+          ctest --test-dir build-whisper-window --output-on-failure
 
   # image_raw (src/include/image/raw_rgb8.hpp): request parsing, the --allow-raw-path file read (confined to the
   # directory, also against a link swapped in mid-request), and the request log that keeps frame data out
@@ -478,6 +642,55 @@ jobs:
           persist-credentials: false
       - name: Check the exact-retry family lists against the catalog
         run: python3 src/test/openai_api_test/check_exact_retry_families.py
+
+  # The Gemma 4 frontend over a stub engine; no NPU. Only test_gemma4_frontend: the other src/test/gemma4_core
+  # tests need a product build.
+  gemma4-frontend-windows:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout submodules
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            git submodule update --init --depth 1 third_party/xgrammar third_party/tokenizers-cpp &&
+              git -C third_party/xgrammar submodule update --init --depth 1 3rdparty/dlpack && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 10
+          done
+          exit 1
+      # Restore only, as in oga-hipep-windows.
+      - name: Restore build dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\dev
+          key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+      - name: Set up build dependencies
+        shell: powershell
+        run: .github\script\ci\setup_windows_deps.ps1
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      # No $ErrorActionPreference = "Stop": configure warns on stderr about the targets it skips.
+      - name: Build and run the Gemma 4 frontend test
+        shell: powershell
+        run: |
+          cmake -S src/test/gemma4_core -B build-gemma4-frontend -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBOOST_INCLUDE_DIR=C:\dev\boost_1_88_0 `
+            -DXRT_INCLUDE_DIR=C:\dev\XRT\src\runtime_src\core\include `
+            -DXRT_LIB_DIR=C:\dev\xrtNPUfromDLL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-gemma4-frontend --target test_gemma4_frontend --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Also matches the _WAS_NOT_BUILT placeholder, so a skipped target fails the job.
+          ctest --test-dir build-gemma4-frontend --output-on-failure --no-tests=error `
+            -R '^test_gemma4_frontend(_WAS_NOT_BUILT)?$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # The oga-hipep backend (src/common/oga, src/include/oga) against a fake OGA C API: generator reuse and
   # rewind, images, package discovery, runtime install and uninstall; and the Qwen3.5 / GPT-OSS frontends that

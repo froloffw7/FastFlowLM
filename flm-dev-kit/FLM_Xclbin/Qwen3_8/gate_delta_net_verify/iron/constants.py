@@ -13,6 +13,8 @@ L_TOKENS = int(os.environ.get("L_TOKENS", "8"))
 # vector x scalar kernel needs that cache, and only then does proj_main take the
 # two extra buffers.  Mirrors Q4K_MAC_LEGACY in the top-level Makefile.
 Q4K_MAC_LEGACY = int(os.environ.get("Q4K_MAC_LEGACY", "0"))
+Q4K_V2 = int(os.environ.get("Q4K_V2", "0"))
+Q4K_V3 = int(os.environ.get("Q4K_V3", "0"))
 
 class proj_pkt_id(IntEnum):
     """The engine's y tree. One-hot, and the values are load-bearing.
@@ -95,6 +97,7 @@ class aux_to_rms_pkt_id(IntEnum):
 
 class ModelArch(IntEnum):
     QWEN3_8_27B = auto()
+    QWEN3_5_4B = auto()
 
 class QuantType(IntEnum):
     Q4_1 = auto()
@@ -102,5 +105,6 @@ class QuantType(IntEnum):
     Q4_K = auto()
     
 ModelArchNames: dict[ModelArch, str] = {
-    ModelArch.QWEN3_8_27B: "QWEN3_8_27B"
+    ModelArch.QWEN3_8_27B: "QWEN3_8_27B",
+    ModelArch.QWEN3_5_4B: "QWEN3_5_4B"
 }

@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <vector>
 #include "program_args.hpp"
+#include "build_features.hpp"
+#include "route/auto_route.hpp"
 
 namespace arg_utils {
 
@@ -39,6 +41,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "Examples:" << std::endl;
     std::cout << "\tflm run llama3.2:1b" << std::endl;
     std::cout << "\tflm run llama3.2:1b --asr whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm run llama3.2:1b --asr whisper:medium --timestamps" << std::endl;
     std::cout << "\tflm run llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --pmode balanced" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --force" << std::endl;
@@ -60,6 +63,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --embed embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve --model-dir C:\\models\\Qwen3-VL-4B-NPU2 --family qwen3vl" << std::endl;
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm serve -a whisper:medium" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve qwen3vl-it:4b --img-pre-resize 1" << std::endl;
@@ -78,6 +82,7 @@ inline void print_help(po::options_description& general) {
 /// \return true if parsing was successful, false otherwise
 bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
     std::string asr_arg, embed_arg;
+    std::string think_arg, tools_arg; // --think / --tools raw values, parsed below
     try {
         // Define the command line options
         po::options_description general("Allowed options");
@@ -87,11 +92,18 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("pmode", po::value<std::string>(&parsed_args.power_mode)->default_value("performance"),
              "Set power mode: powersaver, balanced, performance, turbo")
             ("asr,a", po::value<std::string>(&asr_arg)->default_value("0"),
-             "ASR model to load: a model tag (e.g. whisper-v3:turbo), 1 = the default ASR model, 0 = none")
+             "ASR model to load: a model tag (e.g. whisper-v3:turbo, whisper:medium), 1 = the default ASR model (whisper-v3:turbo), 0 = none")
+            ("timestamps", po::bool_switch(&parsed_args.timestamps),
+             "Run with a Whisper --asr model: print the transcript of an /input audio file as timed segments, "
+             "\"[00:00.000 --> 00:03.420]  text\"; the chat model still gets the plain text")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),
              "Serve a decision model next to the chat model, d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo or d3:ultra (POST /v1/systemone)")
+            ("auto-model", po::bool_switch(&parsed_args.auto_model),
+             "Serve (experimental): enable automatic model selection for model \"auto\" and POST /v1/route")
+            ("auto-models", po::value<std::string>(&parsed_args.auto_models)->default_value(""),
+             "Serve with --auto-model: comma-separated catalog chat model tags allowed for automatic routing")
             ("host", po::value<std::string>(&parsed_args.host)->default_value("127.0.0.1"), 
              "Set the server address (for serve command)")
             ("port,p", po::value<int>(&parsed_args.port)->default_value(-1), 
@@ -123,10 +135,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "(for run and serve). The folder is read in place: nothing is downloaded, verified or deleted")
             ("family", po::value<std::string>(&parsed_args.family)->default_value(""),
              "With --model-dir: the model family that runs the package, e.g. qwen3.5")
-            ("think", po::value<std::string>(&parsed_args.think)->default_value(""),
-             "With --model-dir: on or off for the model's thinking flag; default reads the chat template")
-            ("tools", po::value<std::string>(&parsed_args.tools)->default_value(""),
-             "With --model-dir: on or off for the model's tools flag; default reads the chat template")
+            ("think", po::value<std::string>(&think_arg)->default_value(""),
+             "With --model-dir: on or off (also true/false, 1/0) for the model's thinking flag; default reads the chat template")
+            ("tools", po::value<std::string>(&tools_arg)->default_value(""),
+             "With --model-dir: on or off (also true/false, 1/0) for the model's tools flag; default reads the chat template")
             ("prefill-chunk-len,pcl", po::value<int>(&parsed_args.prefill_chunk_len)->default_value(-1),
              "Set prefill chunk length")
             ("xclbin-folder", po::value<std::string>(&parsed_args.xclbin_folder)->default_value(""),
@@ -151,6 +163,18 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
             "Set the maximum number of socket connections allowed (for serve command)")
+            ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
+             "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+            ("allow-request-half-close", po::bool_switch(&parsed_args.allow_request_half_close),
+             "Serve: let a client finish reading a reply after closing its sending half (default: cancel on EOF)")
+            ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
+             "Seconds to receive a complete request header (serve)")
+            ("read-timeout", po::value<int>(&parsed_args.read_timeout)->default_value(30),
+             "Seconds without progress while reading a request body (serve)")
+            ("write-timeout", po::value<int>(&parsed_args.write_timeout)->default_value(30),
+             "Seconds to complete one response write (serve)")
+            ("max-requests-per-connection", po::value<int>(&parsed_args.max_requests_per_connection)->default_value(100),
+             "Requests one HTTP/1.1 connection may carry before the server closes it; 1: close after every reply (serve)")
             ("q-len,q", po::value<size_t>(&parsed_args.max_npu_queue)->default_value(10),
             "Set number of max npu queue length (for serve command)")
             ("cors", po::value<bool>(&parsed_args.cors)->default_value(1),
@@ -191,6 +215,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                   .positional(pos_desc)
                   .run(), vm);
         po::notify(vm);
+        parsed_args.socket_given = !vm["socket"].defaulted();
 
         // -a / -e take a model tag, or the legacy 0 / 1 (off / the default model)
         auto resolve_model_arg = [](const std::string& arg, bool& enabled, std::string& tag) {
@@ -220,9 +245,57 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             return true;
         }
 
+        if (!vm["max-loaded-models"].defaulted() &&
+            (parsed_args.command != "serve" || vm.count("version") ||
+             (parsed_args.max_loaded_models != 1 && parsed_args.max_loaded_models != 2))) {
+            std::cerr << "Error: --max-loaded-models requires serve and a value of 1 or 2\n";
+            return false;
+        }
+
+        if (parsed_args.allow_request_half_close && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --allow-request-half-close is only supported with serve\n";
+            return false;
+        }
+
+        if (parsed_args.auto_model && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --auto-model is only supported with serve\n";
+            return false;
+        }
+        if (!vm["auto-models"].defaulted()) {
+            if (parsed_args.command != "serve" || vm.count("version") || !parsed_args.auto_model) {
+                std::cerr << "Error: --auto-models requires serve with --auto-model\n";
+                return false;
+            }
+            std::vector<std::string> parsed_list;
+            std::string list_error;
+            if (!flm::route::parse_auto_models_list(parsed_args.auto_models, parsed_list, list_error)) {
+                std::cerr << "Error: " << list_error << "\n";
+                return false;
+            }
+        }
+
+        if (parsed_args.timestamps && (parsed_args.command != "run" || vm.count("version"))) {
+            std::cerr << "Error: --timestamps is only supported with run" << std::endl;
+            return false;
+        }
+        if (parsed_args.timestamps && !flm::kBuildHasAudio) {
+            std::cerr << "Error: --timestamps: " << flm::kNoAudioMessage << std::endl;
+            return false;
+        }
+
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
             std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
             return false;
+        }
+
+        for (const auto& [name, unit] : std::initializer_list<std::pair<const char*, const char*>>{
+                 {"idle-timeout", "seconds"}, {"read-timeout", "seconds"}, {"write-timeout", "seconds"},
+                 {"max-requests-per-connection", "requests"}}) {
+            if (vm[name].defaulted()) continue;
+            if (parsed_args.command != "serve" || vm.count("version") || vm[name].as<int>() <= 0) {
+                std::cerr << "Error: --" << name << " requires serve and a positive number of " << unit << "\n";
+                return false;
+            }
         }
 
         if (vm.count("version")) {
@@ -312,22 +385,20 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
         }
 
         // --think and --tools override what the chat template says, for a --model-dir folder only
-        const auto parse_switch = [&](const std::string& name, const std::string& value, int& mode) {
+        const auto parse_switch = [&](const char* name, const std::string& value, std::optional<bool>& out) {
             if (value.empty()) return true;
             if (parsed_args.model_dir.empty()) {
                 std::cerr << "Error: --" << name << " is only supported with --model-dir" << std::endl;
                 return false;
             }
-            if (value == "on") mode = 1;
-            else if (value == "off") mode = 0;
-            else {
-                std::cerr << "Error: --" << name << " takes on or off, not '" << value << "'" << std::endl;
+            if (!parse_on_off(value, out)) {
+                std::cerr << "Error: --" << name << " takes on or off (also true/false, 1/0), not '" << value << "'" << std::endl;
                 return false;
             }
             return true;
         };
-        if (!parse_switch("think", parsed_args.think, parsed_args.think_mode) ||
-            !parse_switch("tools", parsed_args.tools, parsed_args.tools_mode)) {
+        if (!parse_switch("think", think_arg, parsed_args.think_override) ||
+            !parse_switch("tools", tools_arg, parsed_args.tools_override)) {
             return false;
         }
 

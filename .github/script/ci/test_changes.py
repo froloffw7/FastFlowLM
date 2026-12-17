@@ -223,11 +223,16 @@ class Cli(unittest.TestCase):
                      ".github/workflows/smolvla-package.yml"):
             with self.subTest(path=path):
                 self.assertNotIn(path, c)
-        # Every action is used by Build and Test today.
+        # Every action is used by Build and Test, or by a workflow outside it
+        # (sign-dlls and sign-msi: signing-test.yml, and later release.yml).
         root = changes.REPO_ROOT
+        others = " ".join(p.read_text(encoding="utf-8", errors="replace")
+                          for p in (root / ".github/workflows").glob("*.y*ml")
+                          if f".github/workflows/{p.name}" not in c)
         for d in (root / ".github/actions").iterdir():
             with self.subTest(action=d.name):
-                self.assertIn(f".github/actions/{d.name}/", c)
+                self.assertTrue(f".github/actions/{d.name}/" in c or f"./.github/actions/{d.name}\n" in others,
+                                f"{d.name}: no workflow uses it")
 
     def test_closure_follows_uses_names_and_imports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -332,24 +337,34 @@ class Cli(unittest.TestCase):
     def test_engine_paths(self):
         cases = {
             "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
+            # d1 runs on the lfm3 engine; the frontend file selects it with the engine, as qwen3vl-flash above.
+            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark", "d1"},
+            "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark", "d1"},
             "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
+            # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
+            "src/common/AutoModel/modeling_gemma4e_dflash.cpp": {"gemma4e-dflash", "gemma4e-dflash-flash"},
+            "src/lib/hrx/gemma4e_dflash.dll": {"gemma4e-dflash"},
             "src/include/models/gemma_text/flm/aie2p/gemma_text_gemm.hpp": {"gemma3-text"},
             "src/include/models/qwen3/core/x.hpp": {"qwen3"},
             "src/common/models/qwen35/core/dev04/a.cpp": {"qwen3.5"},
             "src/detail/gemm/gemm.cpp": {"gemma4e", "gemma4e-flash"},
             "src/xclbins/Gemma3-4B-NPU2/a.xclbin": {"gemma3"},
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
-            "src/common/decision/py_json.cpp": {"d3"},
+            "src/common/decision/py_json.cpp": {"d3", "d1"},
+            "src/common/decision/d1_contract.cpp": {"d1"},
+            "src/common/AutoDecisionModel/d1_decision_model.cpp": {"d1"},
             "src/test/d3_video/fixtures/h264.mp4": {"d3"},
-            "src/include/whisper/whisper_npu.hpp": {"whisper-v3"},
+            "src/include/whisper/whisper_npu.hpp": {"whisper-v3", "whisper"},
+            "src/lib/xrt/libwhisper_npu.so": {"whisper-v3", "whisper"},
+            "src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin": {"whisper"},
             # Shared by every engine: the pr tier's one model per engine covers it.
             "src/lib/xrt/libgemm.so": set(),
             "src/common/AutoModel/automodel.cpp": set(),
             # The oga-hipep backend, which no NPU model runs.
             "src/common/oga/oga_runtime_install.cpp": set(),
             "src/include/oga/oga_api.hpp": set(),
-            # ...but for the header the qwen3.5 frontend includes in every package.
-            "src/include/oga/oga_vision.hpp": {"qwen3.5"},
+            # ...but for the header the qwen3.5 and minicpm-v-4.7 frontends include in every package.
+            "src/include/oga/oga_vision.hpp": {"qwen3.5", "minicpm-v-4.7"},
             # Engine test harnesses no CI job builds: nothing (see test_files_build_and_test_does_not_use).
             "src/test/gemma4_core/t.cpp": set(),
             "src/test/phi4_core/test_phi4_frontend.cpp": set(),
@@ -359,6 +374,7 @@ class Cli(unittest.TestCase):
 
     def test_asr_paths(self):
         for f in ("src/common/whisper/modeling_whisper.cpp", "src/xclbins/Whisper-V3-Turbo-NPU2/x",
+                  "src/xclbins/Whisper-Medium-NPU2/x",
                   "src/lib/hrx/libwhisper_npu.so", "src/common/AutoModel/modeling_gemma4e_audio.cpp",
                   "src/detail/gemma4e_npu/gemma4e_audio.cpp", "src/server/multipart.cpp",
                   ".github/script/npu_test/assets/asr_eval/expected.json"):
@@ -366,6 +382,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--files", "src/detail/gemma4e_npu/gemma4e_image.cpp")["asr_full"], "false")
         # No git to read the changed lines from: assume they matter.
         self.assertEqual(cli("--files", "src/server/server.cpp")["asr_full"], "true")
+        self.assertEqual(cli("--files", "src/server/server_routes.cpp")["asr_full"], "true")
 
     def test_unknown_base_runs_everything(self):
         out = cli("--base", "0" * 40, "--head", "HEAD")
@@ -387,6 +404,7 @@ class Cli(unittest.TestCase):
     def test_suites_scoped_to_the_change(self):
         cases = {
             ("src/common/whisper/whisper.cpp",): "asr",
+            ("src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin",): "asr",
             (".github/script/npu_test/assets/asr_eval/manifest.json",): "asr",
             ("src/common/AutoDecisionModel/auto_decision_model.cpp",): "decision",
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",
@@ -1136,7 +1154,7 @@ class DevKitFamilies(unittest.TestCase):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
         # gemma4e_dflash and gemma4e_dflash_flash include gemma4e's headers.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp")),
-                         {"qwen3.5", "d3"})
+                         {"qwen3.5", "qwen3.5-dflash2", "d3"})
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp")),
                          {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"})
         # A user does not pull in what it uses.
@@ -1183,7 +1201,7 @@ class DevKitFamilies(unittest.TestCase):
         del base["engines"]["lfm3_npu"]
         git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base)})
         d = changes.decide([changes.DEVKIT_ENGINES], git, None, changes.DevkitEngines.parse(json.dumps(head)))
-        self.assertEqual(d.devkit_families, {"qwen2", "lfm3"})
+        self.assertEqual(d.devkit_families, {"qwen2", "lfm3", "lfm3-dspark", "d1"})
         # Without the base to compare with: every family.
         d = changes.decide([changes.DEVKIT_ENGINES], None, None, changes.DevkitEngines.parse(json.dumps(head)))
         self.assertEqual(d.devkit_families, self.all)
@@ -1234,7 +1252,9 @@ class Prebuilts(unittest.TestCase):
             "src/lib/hrx/gemma4e_dflash.lib": {"gemma4e-dflash"},
             "src/lib/xrt/libqwen3vl_flash.so": {"qwen3vl-flash"},
             "src/lib/hrx/libhy_mem_npu.so": {"hy-memory"},
-            "src/lib/xrt/inkling2_npu.dll": {"inkling-2"},
+            "src/lib/xrt/inkling2_npu.dll": {"inkling-2", "inkling-2-dflash2"},
+            "src/lib/hrx/libminicpm5_moe_npu.so": {"minicpm5"},
+            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4", "qwen4-dflash2"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
@@ -1638,6 +1658,12 @@ class DevKitNoStage(unittest.TestCase):
         # Its bitstream recipe writes and compares these.
         o = self.out(f"{XB}minicpm_ocr/vision_overlay/host/op_configs.hpp")
         self.assertEqual((o["devkit_areas"], o["devkit_stage"]), ("xclbin", "true"))
+        o = self.out(f"{XB}MiniCPM_V_Q80/vision_overlay/host/op_configs.hpp")
+        self.assertEqual((o["devkit_areas"], o["devkit_stage"]), ("xclbin", "true"))
+        o = self.out(f"{XB}MiniCPM_V_Q80/vision_overlay2/host/op_configs.hpp")
+        self.assertEqual((o["devkit_areas"], o["devkit_stage"]), ("xclbin", "true"))
+        o = self.out(f"{XB}MiniCPM_V_Q80/prefill_overlay/host/op_configs.hpp")
+        self.assertEqual((o["devkit_areas"], o["devkit_stage"]), ("xclbin", "true"))
         # Not a C/C++ source: host.mk -includes host/*.d during make bitstream.
         self.assertEqual(self.out(f"{XB}Dequant_Q4_1_w128x512/host/host.d")["devkit_stage"], "true")
 
@@ -1757,9 +1783,12 @@ class DevKitNoStageGuards(unittest.TestCase):
     def test_only_known_units_reach_host_outside_host_mk(self):
         # make bitstream parses each unit's Makefile and its makefiles/*.mk.
         # These name host/ (or -Ihost) outside host.mk, and were checked: the
-        # Hy_* prefill_overlay regs and run.exe targets (no bitstream
-        # prerequisite), and vision_overlay, which XCLBIN_NO_BITSTREAM leaves out.
-        known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "minicpm_ocr/vision_overlay"}
+        # Hy_*, MiniCPM5 and Qwen4 prefill_overlay regs and run.exe targets (no
+        # bitstream prerequisite), and vision_overlay / vision_overlay2, which XCLBIN_NO_BITSTREAM
+        # leaves out.
+        known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
+                 "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay", "MiniCPM_V_Q80/vision_overlay",
+                 "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")

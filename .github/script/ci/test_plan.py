@@ -13,30 +13,40 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, Model, Plan  # noqa: E402
+from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan  # noqa: E402
+from npu_test.suites import serving  # noqa: E402
 
 
 def real_catalog() -> dict[str, dict]:
     return changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
 
 
-# PR_CHAT entries whose catalog entry has not reached main yet. A model's pull
-# request cannot carry its PR_CHAT line (npu_test/ is in devkit_swap.py's
-# SWAP_CI_PATHS, so a verified swap cannot come with it), so the line lands first.
-# Drop the family here once its entry is in src/model_list.json; it is harmless
-# to leave, since the entry then satisfies the check on its own.
-PR_CHAT_AHEAD_OF_CATALOG = {"inkling-2"}
+# PR_CHAT entries that landed before their family's catalog entry, back when
+# every family needed one (a model's pull request cannot carry the line:
+# npu_test/ is in devkit_swap.py's SWAP_CI_PATHS). A new family needs no line
+# now; drop a family here once its entry is in src/model_list.json.
+PR_CHAT_AHEAD_OF_CATALOG = {"minicpm-v-4.7-bf16", "minicpm-v-4.7-q80", "qwen3.5-dflash2"}
 
 
 class Tables(unittest.TestCase):
-    def test_pr_chat_names_every_chat_family(self):
-        """A family missing from PR_CHAT gets its smallest model on every pull
-        request, however large: name it, with None to leave it to the changes
-        that touch it."""
+    def test_pr_chat_names_only_catalog_chat_families(self):
+        """A new family needs no PR_CHAT line, so its pull request need not
+        edit npu_test/ (SWAP_CI_PATHS) and can carry its swap: missing, it
+        gets its smallest model on every pull request (plan.py). If that
+        model is too large to load on every pull request, set the family to
+        None afterwards, in a CI-only pull request (no swap). A line must
+        still name an NPU chat family of the catalog."""
         cat = real_catalog()
         npu = {changes.family_of(e) for mid, e in cat.items() if not changes.runs_on_gpu(mid, e)}
-        self.assertEqual(npu - NON_CHAT_FAMILIES - set(PR_CHAT), set())
         self.assertEqual(set(PR_CHAT) - npu - PR_CHAT_AHEAD_OF_CATALOG, set())
+        self.assertEqual(set(PR_CHAT) & NON_CHAT_FAMILIES, set())
+
+    def test_whisper_models_are_not_expected_in_v1_models(self):
+        """The serving suite leaves them out of /v1/models by catalog name."""
+        for model_id, entry in real_catalog().items():
+            if changes.family_of(entry) in WHISPER_FAMILIES:
+                with self.subTest(model=model_id):
+                    self.assertIn(model_id.split(":")[0], serving.NOT_LISTED)
 
     def test_pr_chat_models_are_npu_models_of_their_family(self):
         cat = real_catalog()
@@ -56,6 +66,8 @@ def plan(tier="pr", families=(), **kw) -> Plan:
         Model(id="big:8b", family="big", size=8e9),
         Model(id="d3:lite", family="d3", size=0.8e9),
         Model(id="d3:huge", family="d3", size=60e9),
+        Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=9e9),
+        Model(id="nemotron3.5-bolt-dflash-flash:e4b", family="gemma4e-dflash-flash", size=9e9),
         Model(id="new-oga-hipep:70b", family="qwen3", size=70e9, backend="oga-hipep"),
         Model(id="qwen3.5-oga-hipep:9b", family="qwen3.5", size=7.5e9, backend="oga-hipep"),
     )}
@@ -63,6 +75,56 @@ def plan(tier="pr", families=(), **kw) -> Plan:
 
 
 class Required(unittest.TestCase):
+    def test_transcription_models_join_the_whisper_list_not_chat(self):
+        """A transcription-only model (TRANSCRIBE_FAMILIES) is the server's
+        -a model: the asr suite's whisper list, never chat or asr_chat."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="whisper-v3:turbo", family="whisper-v3", size=0.6e9, asr=True),
+            Model(id="cohere-transcribe2:nano", family="cohere-transcribe2", size=0.9e9, asr=True),
+            Model(id="gemma4-it:e2b", family="gemma4e", size=3e9, asr=True),
+        )}
+        for tier in ("pr", "full"):
+            with self.subTest(tier=tier):
+                p = Plan(cat, tier, ["cohere-transcribe2"])
+                self.assertIn("cohere-transcribe2:nano", p.suite("whisper"))
+                self.assertNotIn("cohere-transcribe2:nano", p.suite("asr_chat"))
+                self.assertNotIn("cohere-transcribe2:nano", p.chat())
+        self.assertNotIn("cohere-transcribe2:nano", Plan(cat, "pr", []).suite("whisper"))
+
+    def test_dflash_tags_join_the_api_suite_when_touched(self):
+        bolt = plan(families=["gemma4e-dflash"])
+        self.assertIn("nemotron3.5-bolt-dflash:e4b", bolt.suite("api"))
+
+        flash = plan(families=["gemma4e-dflash-flash"])
+        self.assertIn("nemotron3.5-bolt-dflash-flash:e4b", flash.suite("api"))
+
+        untouched = plan()
+        self.assertNotIn("nemotron3.5-bolt-dflash:e4b", untouched.suite("api"))
+        self.assertNotIn("nemotron3.5-bolt-dflash-flash:e4b", untouched.suite("api"))
+
+    def test_the_pr_tier_api_suite_runs_one_model_per_os(self):
+        """Each OS runs the api suite with one of the two models; the full
+        tier, a run that names no OS and one that names its models keep both."""
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="gemma4-it:e2b", family="gemma4e", size=3e9),
+            Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=9e9),
+        )}
+        self.assertEqual(Plan(cat, "pr", [], host_os="linux").suite("api"), ["gemma4-it:e2b"])
+        self.assertEqual(Plan(cat, "pr", [], host_os="windows").suite("api"), ["qwen3:0.6b"])
+        # A run that names its models keeps the full pr list to pick from.
+        self.assertEqual(Plan(cat, "pr", [], host_os="linux", only_models=["qwen3:0.6b"]).suite("api"),
+                         ["qwen3:0.6b"])
+        self.assertEqual(Plan(cat, "pr", []).suite("api"), ["qwen3:0.6b", "gemma4-it:e2b"])
+        self.assertEqual(Plan(cat, "full", [], host_os="linux").suite("api"),
+                         ["qwen3:0.6b", "gemma4-it:e2b"])
+        # A touched dflash family still joins on both OSes.
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                self.assertIn("nemotron3.5-bolt-dflash:e4b",
+                              Plan(cat, "pr", ["gemma4e-dflash"], host_os=host).suite("api"))
+
     def test_a_new_model_runs_even_when_its_family_is_not_touched(self):
         p = plan(required=["big:120b", "d3:huge"])
         # "big" is in no PR_CHAT entry, so it gets its smallest model too.
@@ -70,6 +132,17 @@ class Required(unittest.TestCase):
         self.assertEqual(plan().chat(), ["big:8b", "qwen3:0.6b"])
         self.assertEqual(p.suite("decision"), ["d3:lite", "d3:huge"])
         self.assertEqual(p.missing(["chat", "decision"])[-1], "big:120b")
+
+    def test_a_family_missing_from_pr_chat_is_never_untested(self):
+        """What lets a new family land without a PR_CHAT line: its smallest
+        model runs on every pull request, even one whose change information
+        names no family (every engine restaged, or the changed files unknown),
+        so a swap of its engine is always tested."""
+        self.assertIn("big:8b", plan().chat())
+        self.assertIn("big:8b", plan(families=[], required=[]).chat())
+        # Its own pull request runs every model it adds besides.
+        p = plan(families=["big"], required=["big:120b", "big:8b"])
+        self.assertEqual(sorted(p.chat()), ["big:120b", "big:8b", "qwen3:0.6b"])
 
     def test_every_tier_tests_a_new_model(self):
         for tier in ("install", "pr", "full"):
@@ -118,6 +191,56 @@ class Required(unittest.TestCase):
         # A PR_GPU model gone from the catalog: the family's smallest stands in.
         del cat["qwen3.8-oga-hipep:27b"]
         self.assertEqual(chat("pr"), ["qwen3.5-oga-hipep:9b"])
+
+
+def whisper_plan(tier="pr", families=(), **kw) -> Plan:
+    cat = {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        Model(id="whisper-v3:turbo", family="whisper-v3", asr=True, size=1e9),
+        Model(id="whisper:medium", family="whisper", asr=True, size=0.8e9),
+        Model(id="gemma4-it:e2b", family="gemma4e", vlm=True, asr=True, size=3e9),
+        Model(id="r2t2:1.7b", family="r2t2", asr=True, size=2e9),
+    )}
+    return Plan(cat, tier, list(families), **kw)
+
+
+class Whisper(unittest.TestCase):
+    def test_every_whisper_family_is_not_chat(self):
+        self.assertEqual(WHISPER_FAMILIES, {"whisper-v3", "whisper"})
+        self.assertLessEqual(WHISPER_FAMILIES, TRANSCRIBE_FAMILIES)
+        self.assertLessEqual(TRANSCRIBE_FAMILIES, NON_CHAT_FAMILIES)
+
+    def test_a_new_whisper_model_goes_to_the_whisper_suite_only(self):
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                p = whisper_plan(tier, ["whisper"], required=["whisper:medium"])
+                self.assertIn("whisper:medium", p.suite("whisper"))
+                self.assertNotIn("whisper:medium", p.chat())
+                self.assertNotIn("whisper:medium", p.suite("asr_chat"))
+                self.assertIn("whisper:medium", p.planned(["asr"]))
+
+    def test_turbo_alone_when_the_change_is_elsewhere(self):
+        for tier in ("install", "pr"):
+            with self.subTest(tier=tier):
+                p = whisper_plan(tier)
+                self.assertEqual(p.suite("whisper"), ["whisper-v3:turbo"])
+                self.assertNotIn("whisper:medium", p.chat())
+        self.assertEqual(sorted(whisper_plan().chat()), ["gemma4-it:e2b", "qwen3:0.6b"])
+
+    def test_touching_the_whisper_family_adds_its_models(self):
+        p = whisper_plan(families=["whisper"])
+        self.assertEqual(sorted(p.suite("whisper")), ["whisper-v3:turbo", "whisper:medium"])
+
+    def test_full_tests_every_whisper_model_and_no_whisper_through_chat(self):
+        p = whisper_plan("full")
+        self.assertEqual(sorted(p.suite("whisper")), ["whisper-v3:turbo", "whisper:medium"])
+        self.assertEqual(sorted(p.suite("asr_chat")), ["gemma4-it:e2b", "r2t2:1.7b"])
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "qwen3:0.6b"])
+
+    def test_models_option_never_chats_with_whisper(self):
+        p = whisper_plan(only_models=["whisper:medium", "qwen3:0.6b"])
+        self.assertEqual(p.chat(), ["qwen3:0.6b"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,14 @@
 #include "typedef.hpp"
 #include "model_spec.h"
 
+// The 4-bit plane and TQ4-slot KV paths use one score row per invocation and
+// their own codes/rms credit pairs (locks 2/3 and 8/9). Grouped scoring
+// (ATTN_G > 1) is only implemented for the plain bf16 path; fail at compile
+// time rather than emit a bitstream that deadlocks or computes wrong scores.
+#if (defined(PLANE4_KV) || defined(TQ4_KV)) && defined(ATTN_G) && (ATTN_G != 1)
+#error "PLANE4_KV/TQ4_KV require ATTN_G == 1"
+#endif
+
 // calculate the number of repeats of x;
 // Each round, the MVM engine computes QKV_ROW_BLOCK_SIZE * MVM_CORES of rows for the output;
 constexpr int MVM_CORES = 16;

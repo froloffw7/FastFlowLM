@@ -9,6 +9,15 @@
     "vision_common"
   ],
   "engines": {
+    "cohere_asr_npu": {
+      "families": [
+        "cohere-transcribe2"
+      ],
+      "models": [
+        "cohere-transcribe2:nano"
+      ],
+      "uses": []
+    },
     "d3_npu": {
       "families": [
         "d3"
@@ -40,7 +49,8 @@
         "gemma4e-dflash"
       ],
       "models": [
-        "nemotron3.5-bolt-dflash:e4b"
+        "nemotron3.5-bolt-dflash:e4b",
+        "gemma4-mtp:e4b"
       ],
       "uses": [
         "gemma4e_npu"
@@ -51,10 +61,12 @@
         "gemma4e-dflash-flash"
       ],
       "models": [
-        "nemotron3.5-bolt-dflash-flash:e4b"
+        "nemotron3.5-bolt-dflash-flash:e4b",
+        "gemma4e-mtp-flash:e4b"
       ],
       "uses": [
-        "gemma4e_npu"
+        "gemma4e_npu",
+        "gemma4e_dflash"
       ]
     },
     "gemma4e_flash": {
@@ -144,10 +156,12 @@
     },
     "inkling2_npu": {
       "families": [
-        "inkling-2"
+        "inkling-2",
+        "inkling-2-dflash2"
       ],
       "models": [
-        "inkling-2:mini"
+        "inkling-2:mini",
+        "inkling-2-dflash2:mini"
       ],
       "uses": []
     },
@@ -167,10 +181,14 @@
     },
     "lfm3_npu": {
       "families": [
-        "lfm3"
+        "lfm3",
+        "lfm3-dspark",
+        "d1"
       ],
       "models": [
-        "lfm3:1.7b"
+        "lfm3:1.7b",
+        "lfm3-dspark:1.7b",
+        "d1-omni:2b"
       ],
       "uses": []
     },
@@ -187,12 +205,42 @@
       ],
       "uses": []
     },
+    "minicpm5_moe_npu": {
+      "families": [
+        "minicpm5"
+      ],
+      "models": [
+        "minicpm5:15b-a2.5b"
+      ],
+      "uses": []
+    },
+    "qwen4_moe_npu": {
+      "families": [
+        "qwen4",
+        "qwen4-dflash2"
+      ],
+      "models": [
+        "qwen4:35b-a3b",
+        "qwen4-dflash2:35b-a3b",
+        "qwen4-lowmem:35b-a3b"
+      ],
+      "uses": []
+    },
     "minicpm_ocr_npu": {
       "families": [
         "minicpm-ocr"
       ],
       "models": [
         "minicpm-ocr:1.0"
+      ],
+      "uses": []
+    },
+    "minicpm_v_4_7_bf16_npu": {
+      "families": [
+        "minicpm-v-4.7-bf16"
+      ],
+      "models": [
+        "minicpm-v-4.7-bf16:1b"
       ],
       "uses": []
     },
@@ -211,6 +259,15 @@
       ],
       "models": [
         "minicpm-v-4.7:1b"
+      ],
+      "uses": []
+    },
+    "minicpm_v_4_7_q80_npu": {
+      "families": [
+        "minicpm-v-4.7-q80"
+      ],
+      "models": [
+        "minicpm-v-4.7-q80:1b"
       ],
       "uses": []
     },
@@ -257,13 +314,15 @@
     },
     "qwen3_5vl_npu": {
       "families": [
-        "qwen3.5"
+        "qwen3.5",
+        "qwen3.5-dflash2"
       ],
       "models": [
         "qwen3.5:0.8b",
         "qwen3.5:2b",
         "qwen3.5:4b",
-        "qwen3.5:9b"
+        "qwen3.5:9b",
+        "qwen3.5-dflash2:4b"
       ],
       "uses": []
     },
@@ -337,10 +396,12 @@
     },
     "whisper_npu": {
       "families": [
-        "whisper-v3"
+        "whisper-v3",
+        "whisper"
       ],
       "models": [
-        "whisper-v3:turbo"
+        "whisper-v3:turbo",
+        "whisper:medium"
       ],
       "uses": []
     }

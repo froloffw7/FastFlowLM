@@ -7,6 +7,10 @@
 #include "model_downloader.hpp"
 #include "utils/utils.hpp"
 #include "download_model.hpp"
+#include <array>
+#include <charconv>
+#include <optional>
+#include <string_view>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
@@ -280,30 +284,52 @@ ModelDownloader::ModelStatus ModelDownloader::check_model_compatibility(const st
             throw std::runtime_error(
                 "Failed to open model config: " + config_path.string());
         }
-        const auto config = nlohmann::json::parse(config_file);
+        // An interrupted download can leave an empty or truncated config.json.
+        // That is one broken model, not a reason to fail every caller (flm list
+        // walks all of them): report it as outdated so a plain pull replaces it.
+        const auto config = nlohmann::json::parse(config_file, nullptr, /*allow_exceptions=*/false);
+        if (!config.is_object()) {
+            // Silent in sub-process mode: Lemonade on Windows reads `flm list
+            // --json` with stderr merged into stdout.
+            if (!sub_process_mode) {
+                std::cerr << "[WARNING]  Model config " << config_path.string()
+                          << " is empty or corrupt; run `flm pull " << new_model_tag
+                          << "` to repair it." << std::endl;
+            }
+            return ModelStatus::Outdated;
+        }
         const auto version = config.find("flm_version");
         flm_version = version == config.end() || version->is_null()
             ? std::string("0.0.0")
-            : version->get<std::string>();
+            : version->is_string() ? version->get<std::string>() : std::string();
     }
-    int l_l, m_l, r_l; //left, middle, right on local version
-    int l_r, m_r, r_r; //left, middle, right on requried version
-    int l_f, m_f, r_f; //left, middle, right on flm version
-    sscanf(__FLM_VERSION__, "%d.%d.%d", &l_f, &m_f, &r_f);
-    sscanf(flm_version.c_str(), "%d.%d.%d", &l_l, &m_l, &r_l);
-    sscanf(flm_min_version.c_str(), "%d.%d.%d", &l_r, &m_r, &r_r);
-    uint32_t local_version_u32 = l_l * 1000000 + m_l * 1000 + r_l;
-    uint32_t required_version_u32 = l_r * 1000000 + m_r * 1000 + r_r;
-    uint32_t flm_version_u32 = l_f * 1000000 + m_f * 1000 + r_f;
-
-    if (local_version_u32 > flm_version_u32) {
+    // An incomplete local config can be observed during a pull. Do not compare
+    // uninitialized components or overflow when checking such an installation.
+    const auto triplet = [](std::string_view s) -> std::optional<std::array<unsigned, 3>> {
+        std::array<unsigned, 3> parts{};
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), parts[i]);
+            if (error == std::errc::result_out_of_range) parts[i] = std::numeric_limits<unsigned>::max();
+            else if (error != std::errc{}) return std::nullopt;
+            s.remove_prefix(static_cast<size_t>(end - s.data()));
+            if (i + 1 < parts.size()) {
+                if (s.empty() || s.front() != '.') return std::nullopt;
+                s.remove_prefix(1);
+            }
+        }
+        return parts;
+    };
+    const auto local = triplet(flm_version), required = triplet(flm_min_version), runtime = triplet(__FLM_VERSION__);
+    if (!required || !runtime) return ModelStatus::Incompatible;
+    if (!local) return ModelStatus::Outdated; // an ordinary pull can repair the local config
+    if (*local > *runtime) {
         if (!sub_process_mode) {
             header_print("WARNING", "Local model " + model_tag + " version: " + flm_version + " > " + __FLM_VERSION__);
             header_print("WARNING", "Please update FLM to the latest version.");
         }
         return ModelStatus::Incompatible;
     }
-    if (local_version_u32 < required_version_u32) {
+    if (*local < *required) {
         if (!sub_process_mode) {
             header_print("WARNING", "Local model " + model_tag + " version: " + flm_version + " < " + flm_min_version);
             // header_print("FLM", "Re-pulling latest model...");
