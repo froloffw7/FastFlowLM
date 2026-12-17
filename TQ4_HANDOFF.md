@@ -1271,3 +1271,131 @@ and `TQ4_COMMON.md`).
     save-resume smoke was not rerun.
 - Docs: `TQ4_COMMON.md` (common vs Qwen3.8-specific map, geometry table,
   new-model checklist, `qwen4_moe_npu` note, limitations).
+
+## Session 18 (2026-12-17): `qwen4_moe_npu` host plane4 KV cache (Case A)
+
+Реализован Вариант А для `qwen4_moe_npu`: host plane4-кэш KV на общем
+`tq4/tq4.hpp` + `tq4/tq4_plane4.hpp`, без изменений xclbin/RTP и без
+изменения базовой bf16-ветки при выключенных флагах. Один коммит после
+зелёных гейтов: `TQ4 qwen4_moe: host plane4 KV cache (Case A)`.
+
+### Изменения
+
+- Новый адаптер `FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_tq4.hpp`:
+  `plane4_layout = flm::tq4::plane4_layout<DH, NKV>` (`DH=256, NKV=2`,
+  `static_assert` на `NUM_COLS=1`, `CHUNK_BYTES=4224`, `KEY_BYTES=264`,
+  `LAYER_KEY_BYTES=528`), флаги `FLM_TQ4=1` + `FLM_TQ4_PLANE4=1`
+  (plane4 только при обоих; предупреждение при `PLANE4` без `TQ4`),
+  обёртка `kv_layer_idx(il)` над `flm::tq4::kv_layer_idx(il, 4)` и
+  построчный `unpack_row_k_bf16`/`unpack_row_v_bf16` через общий
+  `unpack_row4` (без `#pragma omp`).
+- `model::state` (`qwen4_moe_forward.cpp`): логический `max_len` +
+  `plane_rows = ((max_len + 15) / 16) * 16`; при plane4 `kc[10]/vc[10]`
+  остаются пустыми, вместо них `p4_kv[10]` (`lay.total` на слой, K-плоскость
+  затем V), `p4_lay`, `plane_rows`; ленивые буферы на один текущий слой:
+  `p4_stage_k/v` (bf16 staging), `p4_scratch_k/v` (компактный gather),
+  `p4_write_k/v` (bf16-строки для упаковки).
+- `set_max_length()` при plane4 сохраняет существующие строки при смене
+  `plane_rows`: копирует префикс K/V-плоскостей (`min(old_plane,new_plane)`
+  байт), т.к. группировка 16-key чанков не зависит от высоты плоскости;
+  меняется только смещение `v_plane`.
+- Snapshots (`qwen4_moe_host.hpp` ABI не менялся): `save()` распаковывает
+  `[kv_from, length)` plane4 в bf16 `out.kc/out.vc` через общий
+  `unpack_plane_bf16/v_bf16`; `load_rows()` проверяет размеры и упаковывает
+  `[kv_from, length)` через `pack_plane_bf16/v_bf16(..., t0=in.kv_from)`,
+  не затирая префикс `[0, kv_from)` (включая строки в тех же 16-key группах).
+  `snapshot::bytes`/estimate не изменились.
+- `saved_context` (`qwen4_moe_npu_detail.hpp`): добавлены `kv_format` и
+  `kv_source` (`hybrid_engine_state::kKvRowsBf16`, `kKvSourceSlot`/`Plane4`);
+  `read_context()` заполняет их, `write_context()` проверяет оба слова до
+  любых изменений snapshot/rows/df и возвращает `-1` при несовпадении.
+- Запись внимания (`attn_block`): после q/k norm + host M-RoPE и округления
+  `f2bf` упаковывает именно bf16-строки K (после M-RoPE) и V (без RoPE) в
+  plane4 через `pack_plane_bf16`/`pack_plane_v_bf16` на `[P0, P0+T)`;
+  упаковка вызывается после `par_for` (не вложена в параллельную область).
+  `spec_commit`/`spec_cancel` не менялись: строки за `position()` не читаются,
+  повторный forward перезаписывает codes/rms хвоста на тех же позициях.
+- Чтение prefill (`T > 8`): ленивый staging только текущего слоя — распаковка
+  активного префикса `[0, P0+T)` построчным `par_for` в `p4_stage_k/v` перед
+  `attn_dense`/`attn_sparse` (не 10 слоёв сразу).
+- Чтение decode/verify (`T = 1..8`): dense-токены распаковывают только
+  активный префикс `[0, P0+td)`; sparse-токены собирают объединение `sel`
+  в компактный `p4_scratch_k/v` и перенумеровывают позиции: для
+  `attn_decode` (T=1) компактные строки идут в порядке `sel`, для `head`
+  используется `sel_compact[t]`, для `attn_sparse` переписываются
+  `keys[b].pos` через `lower_bound` по общему отсортированному `p4_spos`.
+  Для `T > 8` и плотных проходов позиции остаются абсолютными. OpenMP:
+  общие `pack_plane_*`/`unpack_plane_*` вызываются только на верхнем уровне
+  (запись/snapshots), построчный gather/staging — на кастомном `par_for` и
+  общем `unpack_row4`, без вложенных `#pragma omp parallel for`.
+- `attn_block` индексирует 10 attention-слоёв через
+  `q4m::tq4::kv_layer_idx(il)` (`flm::tq4::kv_layer_idx(il, 4)` = `0..9`);
+  GDN-массивы `conv`/`ssm` по-прежнему по сквозному `il`.
+
+### Сборка и статические гейты
+
+- Engine: `FLM_USE_HRX=1 make clean && make -j8 CXX=g++-15` —
+  `libqwen4_moe_npu.so` md5 `d99403770be97ac8ef846c1fb661cacb` (2,912,016 B),
+  без новых предупреждений в изменённых файлах; `make harness` —
+  `q4m_run` собран.
+- `src/build`: `ninja -C src/build -j8` — ok.
+- `devkit_check.py` — `ok`; `test_devkit_*.py` — 357 тестов OK.
+- Временный host-тест адаптера (`/tmp/opencode/test_q4m_tq4.cpp`):
+  roundtrip/gather/частичная упаковка `[5,13)+[13,20)==[5,20)`,
+  сохранение префикса и grow-copy 32→48, `kv_layer_idx` Qwen4 — PASS
+  (в репозиторий не добавлялся).
+- Host `q4m_run --logits` q17 (15 токенов): base и plane4 дают один top-1
+  (`271`) на последней позиции; prefill `T=15` и `T=14+decode` в plane4
+  когерентны (различия в logprob — чувствительность 4-битного кэша/порядок
+  суммирования, не NaN/мусор).
+
+### NPU-гейты (официальный пакет `Qwen4-35B-A3B-NPU2`, один инстанс)
+
+Все прогоны: `/dev/accel/accel0` присутствует, до/после `pgrep -af
+"flm-real|flm serve"` пуст, `rtp_addresses.lock.txt`/`src/xclbins/` не
+изменялись.
+
+- **Память `-c 131072`, свежий сервер** (`qwen4_mem2_plane4` / `qwen4_mem2_base`):
+  - base: `VmSize 69787272 kB`, `VmRSS 24302632 kB`, `RssAnon 3695300 kB`;
+  - plane4: `VmSize 67841632 kB`, `VmRSS 22357128 kB`, `RssAnon 1749660 kB`;
+  - экономия: `VmSize` −1,945,640 kB (1900.0 MiB = 1.855 GiB),
+    `VmRSS` −1,945,504 kB, `RssAnon` −1,945,640 kB — ровно ожидаемые
+    ~1.86 GiB (10 слоёв KV: 2560 MiB → 660 MiB).
+- **Короткие ответы** (reasoning_effort `none`, greedy): base и plane4
+  идентичны по md5: `17*23` → `391` (`5a4b25aa…`), BANANA →
+  `2 + 2 = 4. / The word is **BANANA**.` (`bd7c7ce2…`), Paris → `Paris`
+  (`e20d37a5…`).
+- **Длинные промпты** 545 / 1565 / 2765 / 3665 токенов: base и plane4
+  ответили `KIWI-7391` (md5 `724f7802…`), без NaN/мусора; >2051 токенов
+  (2765/3665) прошли через sparse-indexer (prefill 2048-чанк + второй
+  sparse-чанк и sparse decode).
+  Логи: `/tmp/opencode/qwen4_p4_gate_server.log`,
+  `/tmp/opencode/qwen4_base_gate_server.log`, `qwen4_{p4,base}_gate_*.out.json`.
+- **Рост контекста** `-c 512` → `/set r-eff none` → `/set ctx-len 12288`:
+  plane4 и base — `391` до и после grow, без ошибок
+  (`/tmp/opencode/qwen4_p4_grow2_grow.log`,
+  `/tmp/opencode/qwen4_base_grow_grow.log`). Для Qwen4 AutoModel не печатает
+  сообщение Qwen3.8 «Context grown…»; rows сохраняются копированием плоскостей
+  в `set_max_length()` (проверено отдельным host-тестом).
+- **Prefix cache save/resume**:
+  - простой end-slot: A1 (692 токена) → B (751) → A2 (723, A1 как префикс):
+    plane4 lookup hit, matched 692, prefill 0.536 s vs 2.033 s cold; ответ A2
+    (`391`) и md5 совпали с cold и с base
+    (`/tmp/opencode/qwen4_p4_pref_{cold,warm}_*`,
+    `/tmp/opencode/qwen4_base_pref_{cold,warm}_*`);
+  - boundary+end ancestor: P1 (2761) сохранил boundary slot1 (`kv_from=0`,
+    1927) и end slot2 (`kv_from=1927`, 2761), затем B (47) вытеснил live;
+    P2 (2786) resume slot2 matched 2761/2786, при этом восстановление шло
+    через `write_state_kv` boundary + `load_rows([1927,2761))` end с
+    сохранением префикса `[0,1927)`; ответ `KIWI-7391` совпал с cold
+    (`/tmp/opencode/qwen4_p4kv2_{cold,warm}_*`).
+- **Скорость** (`qwen4_speed_short` 42→96 токенов и `qwen4_speed_long`
+  3573→96 токенов, greedy):
+  | режим | prefill short | decode short | prefill >3.5k | decode sparse >3.5k |
+  |---|---:|---:|---:|---:|
+  | base | 71.00 tps (0.592 s) | 16.65 tps (5.765 s) | 326.50 tps (10.943 s) | 14.47 tps (6.634 s) |
+  | plane4 | 58.29 tps (0.721 s) | 14.94 tps (6.425 s) | 340.89 tps (10.481 s) | 11.93 tps (8.045 s) |
+  - накладные расходы gather-декванта: decode −10.3% на коротком контексте,
+    −17.6% на sparse >3.5k; prefill в пределах шума/без просадки.
+  Логи: `/tmp/opencode/qwen4_{p4,base}_speed_server.log` и
+  `qwen4_{p4,base}_speed_qwen4_speed_{short,long}.out.json`.

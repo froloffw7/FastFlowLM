@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "qwen4_moe_tq4.hpp"
 #include "utils/debug_utils.hpp"
 
 using namespace q4m;
@@ -44,6 +45,9 @@ qwen4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, qwen4_moe_n
     const nlohmann::json& t = text_config(this->config);
     check_config(t);
     this->MAX_L = std::clamp(MAX_L, 1, model_max_length(this->config));
+    if (q4m::tq4::plane4_requested() && !q4m::tq4::plane4())
+        header_print_r("WARNING", "qwen4_moe: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
+    if (q4m::tq4::plane4()) LOG_VERBOSE(1, "qwen4_moe: TQ4 plane4 KV cache (FLM_TQ4=1 FLM_TQ4_PLANE4=1)");
     LOG_VERBOSE(1, "qwen4_moe: D " << D << ", " << NL << " layers (attention every 4th), " << HC << " streams x rank " << HC_RANK
                                    << ", attention " << NH << "q/" << NKV << "kv x " << DH << ", GDN " << GK_H << "/" << GV_H
                                    << " x " << GDH << ", " << NE << " experts top-" << TOPK << " x " << FF << ", vocab " << VOCAB
@@ -639,6 +643,8 @@ const saved_context* as_context(const flm_state* s) {
 
 int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
     const int L = this->model.save(c.snap, kv_from);
+    c.kv_format = hybrid_engine_state::kKvRowsBf16;
+    c.kv_source = q4m::tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot;
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     c.rows.assign(this->seq_rows.begin() + std::min(head, this->seq_rows.size()), this->seq_rows.end());
     // the drafter's context goes with it, so a restore drafts what this sequence would (its taps go in now, as the
@@ -661,6 +667,8 @@ int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
 
 int qwen4_moe_npu::Impl::write_context(const saved_context& c, bool rows_only) {
     if (!c.snap.filled) return -1;
+    if (c.kv_format != hybrid_engine_state::kKvRowsBf16) return -1;
+    if (c.kv_source != (q4m::tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot)) return -1;
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     if (this->seq_rows.size() < head) return -1;   // the rows before kv_from are not live
     const int L = rows_only ? this->model.load_rows(c.snap) : this->model.load(c.snap);
