@@ -38,7 +38,6 @@
 #include <cstdlib>
 #include <stdexcept>
 
-#include "typedef.hpp"
 #include "tq4/tq4.hpp"
 
 namespace flm::tq4 {
@@ -204,7 +203,8 @@ inline void unpack_row4(const uint8_t* codes, uint16_t rms, const float* cb,
         out[d] = cb[(codes[d >> 1] >> (4 * (d & 1))) & 0xF];
     from_domain(out, DH, SEED);
     const float s = q16_to_rms(rms);
-    for (int d = 0; d < DH; ++d) out[d] = (float)(bf16)(out[d] * s);
+    for (int d = 0; d < DH; ++d)
+        out[d] = bf16_bits_to_float(float_to_bf16_bits(out[d] * s));
     if (rms_out) *rms_out = s;
 }
 

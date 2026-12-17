@@ -18,7 +18,8 @@
 /// and `ROTARY_DIM` for partial RoPE.
 ///
 /// Partial RoPE and the codec domain: RoPE rotates only the first
-/// `ROTARY_DIM` dims of a head, in adjacent pairs, while the codec's WHT/sign
+/// `ROTARY_DIM` dims of a head, using NeoX/rotate-half pairs
+/// `(i, i + ROTARY_DIM/2)` (`ROTARY_HALF`), while the codec's WHT/sign
 /// transform spans the whole `DH` row -- that is what `rotate_row_f32` and
 /// `from_domain_rows` do, and the host packer does exactly the same (partial
 /// rope, then the full-DH WHT). `ROTARY_DIM` is therefore metadata for the
@@ -410,6 +411,8 @@ __attribute__((always_inline)) inline void pack_row_bf16(bf16* row, uint32_t see
         ss += v * v;
     }
     const float rms = ss > 0.0f ? 1.0f / flm_rsqrt(ss * (1.0f / (float)G::DH)) : 0.0f;
+    const float inv = rms > 0.0f ? 1.0f / rms : 0.0f;
+    for (int c = 0; c < G::DH; ++c) row[c] = (bf16)((float)row[c] * inv);
     rotate_row_bf16<G>(row, seed, inv_sqrt);
     const uint16_t rq = rms_to_q(rms, rms_step);
     uint16_t* slots = reinterpret_cast<uint16_t*>(row);
@@ -628,10 +631,10 @@ __attribute__((always_inline)) inline void scale_probs_by_rms(
 // RoPE geometry
 // ---------------------------------------------------------------------------
 
-/// RoPE view of one head. The rotation covers [0, ROTARY_DIM) in adjacent
-/// pairs; [ROTARY_DIM, DH) is copied through. The codec domain transform is a
-/// separate, full-DH WHT (`rotate_row_f32`) applied after the rotation -- see
-/// the file comment.
+/// RoPE view of one head. The rotation covers [0, ROTARY_DIM) in NeoX/rotate-
+/// half pairs `(i, i + ROTARY_HALF)`; [ROTARY_DIM, DH) is copied through. The
+/// codec domain transform is a separate, full-DH WHT (`rotate_row_f32`)
+/// applied after the rotation -- see the file comment.
 template <int DH_, int ROTARY_DIM_, int VEC = 16>
 struct rope_geometry {
     static constexpr int DH = DH_;

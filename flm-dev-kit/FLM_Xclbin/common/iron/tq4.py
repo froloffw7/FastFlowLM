@@ -63,6 +63,7 @@ How a new model enables TQ
 from __future__ import annotations
 
 import os
+from math import prod
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
@@ -356,12 +357,26 @@ class TQGeometry:
         defaults to ``keys_per_chunk`` (the IRON chunk length).
         """
         rows = self.keys_per_chunk if rows is None else rows
-        return [(self.keys_per_chunk, 8), (rows, self.head_dim), (8, 1)]
+        return [(self.head_dim // 16, 8), (rows, self.head_dim), (8, 1)]
+
+    def rms_dma_order(self) -> List[Tuple[int, int]]:
+        """The k/v rms BD dims for one CU's plane: ``[key][slot B]``.
+
+        The rms slots are contiguous per key, so the wraps multiply to
+        ``cu_rms_len`` (16 x 4 = 64 at the production geometry).
+        """
+        return [(self.keys_per_chunk, self.rms_slot_bytes),
+                (self.rms_slot_bytes, 1)]
 
     @property
     def cu_code_len(self) -> int:
         """Element count of one CU's code BD: 16 x 128 = 2048."""
         return self.cu_code_bytes
+
+    @property
+    def cu_rms_len(self) -> int:
+        """Element count of one CU's rms BD: 16 x 4 = 64."""
+        return self.cu_rms_bytes
 
     @property
     def rms_word_bytes(self) -> int:
@@ -422,6 +437,8 @@ def self_check() -> Dict[str, Dict[str, int]]:
         assert g.cu_code_bytes * g.heads_per_col == g.chunk_code_bytes, name
         assert g.cu_rms_bytes * g.heads_per_col == g.chunk_rms_bytes, name
         assert g.cu_bytes == g.cu_code_bytes + g.cu_rms_bytes, name
+        assert prod(w for w, _ in g.code_dma_order()) == g.cu_code_len, name
+        assert prod(w for w, _ in g.rms_dma_order()) == g.cu_rms_len, name
         assert g.rope_tail_bytes == g.num_cols * g.rope_col_bytes, name
         assert g.rope_pass_bytes == g.rope_code_off + g.rope_tail_bytes, name
         assert g.rope_col_bytes == g.rope_col_code_bytes + g.rope_col_rms_bytes, name
