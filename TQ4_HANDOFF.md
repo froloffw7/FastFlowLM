@@ -1171,6 +1171,18 @@ all seven kernel object md5s equal a `HEAD` control build; artifact size is
 plus nondeterministic code bytes even on repeated identical builds); shipped
 `src/xclbins/Qwen3.8-27B-NPU2/attention_layer_plane4.xclbin` is unchanged at
 md5 `47dfc31f2f0078a3a0416b282fc0d3ca` / 475434 B.
-**Live NPU smoke (plane4/V4, grow gate) is blocked in this environment:**
-there is no `/dev/accel/accel0` (`/dev/accel` and `amdxdna` are absent), so no
-server was launched; run the six live gates on an NPU host before shipping.
+Live NPU smoke (`/dev/accel/accel0` present, strictly one instance at a time,
+no `flm-real`/`flm serve` left after each run) passed against `/tmp/opencode/flm_p3`:
+- plane4 server gate `/tmp/opencode/merge16_plane4_gate.log`: load line
+  `attention_layer_plane4.xclbin, RTP qk 43008, kv 20768`; q17 `391`;
+  BANANA `2 + 2 is 4.` + `BANANA`; Paris `Paris`; croft512 prompt 8426
+  completion 512, decode 3.853 tps, md5 `0e6395ad974bd16c37d99d242a35ca8d`,
+  finish `length`; verify 130.3-133.4 ms/row.
+- plane4 grow `/tmp/opencode/merge16_grow_plane4.log`: `-c 512` ->
+  `/set ctx-len 12288` -> `Context grown to 16384; caches were resized in
+  place and keep their contents`, `391` -> `391`, RTP 43008/20768.
+- V4 `FLM_TQ4_PLANE4=0` server gate `/tmp/opencode/merge16_v4_gate.log`:
+  load line `attention_layer.xclbin, RTP qk 57408, kv 36864`, q17 `391`,
+  BANANA `2 + 2 = 4.` + `BANANA`, Paris `Paris`; grow
+  `/tmp/opencode/merge16_grow_v4.log`: `391` -> `391` with the same
+  `Context grown to 16384...` message, RTP 57408/36864.
