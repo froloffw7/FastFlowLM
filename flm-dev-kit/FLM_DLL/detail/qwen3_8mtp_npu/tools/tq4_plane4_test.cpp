@@ -1663,6 +1663,22 @@ int main() {
     run_geometry<128, 2>("synthetic 128x2", 136, 1);
     run_geometry<128, 4>("synthetic 128x4", 272, 2);
 
+    // Shared kv_layer_idx mapping for hybrid stacks (attention at il%4==3).
+    section("kv_layer_idx mapping");
+    check(flm::tq4::kv_layer_idx(3, 4) == 0 &&
+              flm::tq4::kv_layer_idx(7, 4) == 1 &&
+              flm::tq4::kv_layer_idx(63, 4) == 15,
+          "Qwen3.8 kv_layer_idx: attention layers 3..63 must map to 0..15");
+    check(flm::tq4::kv_layer_idx(39, 4, 3) == 9,
+          "Qwen4 kv_layer_idx: layer 39 must map to attention ordinal 9");
+    check(flm::tq4::kv_layer_idx(2, 4) == -1 &&
+              flm::tq4::kv_layer_idx(-1, 4) == -1,
+          "kv_layer_idx accepted a non-attention/invalid layer");
+    auto is_attn = [](int i) { return i % 4 == 3; };
+    check(flm::tq4::kv_layer_idx_of(35, 40, is_attn) == 8 &&
+              flm::tq4::kv_layer_idx_of(34, 40, is_attn) == -1,
+          "kv_layer_idx_of does not match the layer_types scan");
+
     if (g_failures == 0) {
         std::printf("\nM2 GATE: PASS (all checks)\n");
         return 0;

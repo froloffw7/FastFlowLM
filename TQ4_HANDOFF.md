@@ -1186,3 +1186,88 @@ no `flm-real`/`flm serve` left after each run) passed against `/tmp/opencode/flm
   BANANA `2 + 2 = 4.` + `BANANA`, Paris `Paris`; grow
   `/tmp/opencode/merge16_grow_v4.log`: `391` -> `391` with the same
   `Context grown to 16384...` message, RTP 57408/36864.
+
+## Session 17 (2026-12-17): common TQ4 layer (host / kernels / IRON)
+
+Extracted the Qwen3.8 TQ4/plane4 implementation into a reusable common layer
+without changing plane4's format, byte layout, RTP pairs, xclbin names/slots,
+env flags or Qwen3.8 bitstreams. No port to `qwen4_moe_npu` (compatibility
+proved by the geometry-parameterised host test + kernel/IRON parameterisation
+and `TQ4_COMMON.md`).
+
+### Commits
+
+- `000c0a9b` **TQ4 common host codec.** New `FLM_DLL/include/tq4/{tq4.hpp,
+  tq4_plane4.hpp}`: model-independent codebook/WHT/nearest/pack/unpack,
+  16-bit RMS (`16/65535`), `plane4_layout<DH, KV_HEADS, 16, 2>` (and alias
+  `plane4_format`) with generic addressing/pack/unpack/bf16 staging and
+  sub-range `t0/n`; `kv_layer_idx`/`kv_layer_idx_of` helpers (Qwen3.8
+  `il%4==3` -> `0..15`; Qwen4 40 layers -> `0..9`). Qwen3.8 keeps thin
+  adapters in `verify/npu/{tq4.hpp,tq4_plane4.hpp}` + legacy `tq4_plane.hpp`
+  (V4 slot codec). `tq4_plane4_test.cpp` generalised to `256x4` (1056 B/key),
+  `256x2` (Qwen4 geometry, 528 B/key), `128x2`, `128x4`: layout tiling,
+  contract addresses, pinned golden + independent O(n^2) reference, nibble
+  spike, round-trip SNR/cos, boundaries/zero/sentinel, bf16 staging,
+  sub-range byte-exactness/neighbours (M2 GATE PASS).
+- `d0d3ee68` **TQ4 common AIE kernels.** New
+  `FLM_Xclbin/common/kernel/tq4_aie_common.h` (namespace `flm::tq4`,
+  `geometry<DH, KEYS, DB, L_ROWS, RMS_SLOT_BYTES, ROTARY_DIM>` and
+  `rope_geometry<DH, ROTARY_DIM, VEC>`): LUT init/dequant, slot rms,
+  expand_codes/_v, rms16_plane4, packers/codebook/nearest_code,
+  from_domain_rows/rotate helpers, shared rms-on-scores/probs hooks
+  (`scale_scores_by_rms`, `scale_probs_by_rms`). Qwen3.8
+  `verify/kernels/tq4_aie.h` and `prefill/kernel/tq4_aie.h` are thin
+  adapters (emitted-function macros keep codegen identical); `attn_qk.cc`/
+  `attn_kv.cc` call the shared hooks, `rope.cc` uses `rope_geometry` for
+  partial RoPE (Qwen3.8 actual `ROPE_DIM=64`, codec WHT spans `DH=256`).
+  Both `makefiles/kernel.mk` add `-I common/kernel` + header dependency.
+  Gate: base/TQ4/plane4 all 21 kernel `.o` md5s identical to pre-refactor
+  baseline; RTP gates `57344/36864`, `57408/36864`, `43008/20768`; plane4
+  xclbin 475434 B; prefill kernel builds (default/TQ4); alt geometry
+  `DH=128/64, ROTARY_DIM=32` compiles.
+- `3e030ce2` **IRON TQ mode.** New `FLM_Xclbin/common/iron/tq4.py`:
+  `TQMode`/`tq_mode_from_env` (plane4 > TQ4 > base, `ATTN_G==1` guard),
+  `TQGeometry` parameterised by `head_dim`/`kv_heads`/`keys_per_chunk=16`/
+  `heads_per_col=2`/`rms_slot=4`/`l_tokens=8` with `num_cols=kv_heads//2`,
+  packed tile types, LUT pair buffers `mem_bank` 0/3, CT/memtile buffer
+  factories preserving declaration order, descriptor split/10-bit/word-
+  aligned helpers and lock-chain constants. Qwen3.8 `constants.py`,
+  `attn.py`, `RoPE.py`, `layer_aie.py` use it (attention columns from
+  `num_cols`; Qwen3.8 stays 2 columns x 2 CUs). Gate: `layer.mlir`,
+  `input_with_addresses.mlir`, `rtp_addresses.txt` and extracted buffer maps
+  byte-identical to baseline for base (253 buffers)/TQ4 (269)/plane4 (301);
+  RTP pairs unchanged; plane4 xclbin 475434 B; geometry self-check 70/70
+  (256x4, 256x2, 128x2, 128x4); `bitstream.mk` tracks `common/iron/*.py`.
+- Phase 4 (this commit): `TQ4_COMMON.md`, `kv_layer_idx` checks in host test,
+  final gates and this handoff.
+
+### Final gates
+
+- Host: `tq4_plane4_test` `M2 GATE: PASS` (all four geometries + mapping);
+  `devkit_check.py` ok; 357 `test_devkit_*.py` tests OK; engine clean build
+  `FLM_USE_HRX=1 make clean && make -j8 CXX=g++-15` ok, lib md5
+  `9af5a2dd4660d048c11382be21ce0a5e`.
+- Kernel/bitstream: `.o` md5 21/21 MATCH; RTP base/TQ4/plane4 pass and match
+  lock `b68d5d6f…`; plane4 xclbin 475434 B (md5 non-reproducible); no writes
+  to `src/xclbins/` or `rtp_addresses.lock.txt`.
+- NPU (single instance, `/tmp/opencode/flm_final_p3` with new lib,
+  `/tmp/opencode/flm_final_base` for base; `FLM_Q38_PLANE4_RTP` unset):
+  - plane4: load line `attention_layer_plane4.xclbin, RTP qk 43008, kv 20768`;
+    `391`; BANANA `2 + 2 is 4.` + `BANANA`; Paris; exact-512 md5
+    `0e6395ad…`, decode 3.878 tps; exact-1542 md5 `14501c87…`, decode
+    3.821 tps; verify 128.2–205.0 ms/row (`/tmp/opencode/final_plane4_gate.log`).
+  - V4 (`FLM_TQ4_PLANE4=0`): RTP `57408/36864`; same answers/md5s; decode
+    4.083/4.015 tps; verify 130.2–194.9 ms/row
+    (`/tmp/opencode/final_v4_gate.log`).
+  - base (`FLM_TQ4=0`, base xclbin `a14b3226…`): RTP `57344/36864`; `391`,
+    BANANA `2 + 2 = 4.` + `BANANA`, Paris; exact md5s identical; decode
+    6.307/6.058 tps; verify 99.1–123.5 ms/row
+    (`/tmp/opencode/final_base_gate.log`).
+  - grow (`-c 512` -> `/set ctx-len 12288`): plane4 and V4 both
+    `Context grown to 16384; caches were resized in place and keep their
+    contents`, `391` -> `391` (`/tmp/opencode/final_grow_all.log`).
+  - After every run no `flm-real`/`flm serve` left, `/dev/accel/accel0`
+    present. Sequence paths were not changed, so >16k split/prefix
+    save-resume smoke was not rerun.
+- Docs: `TQ4_COMMON.md` (common vs Qwen3.8-specific map, geometry table,
+  new-model checklist, `qwen4_moe_npu` note, limitations).

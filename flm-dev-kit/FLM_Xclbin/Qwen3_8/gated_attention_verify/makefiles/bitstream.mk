@@ -10,6 +10,8 @@ BITSTREAM_O_DIR := build/$(MODEL_TYPE)/bitstream
 IRON_BOTH_SRC := $(wildcard ${HOME_DIR}/iron/*_aie.py)
 IRON_OTHER_SRC := $(wildcard ${HOME_DIR}/iron/*.py)
 IRON_OTHER_SRC += $(wildcard ${HOME_DIR}/iron/models/*.py)
+# Shared IRON TQ mode module imported by iron/constants.py.
+IRON_OTHER_SRC += $(wildcard $(realpath ${HOME_DIR}/../../common/iron)/*.py)
 IRON_BOTH_MLIR_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${MLIR_O_DIR}/%.mlir, ${IRON_BOTH_SRC})
 IRON_BOTH_XCLBIN_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_DIR}/from_iron/%.xclbin, ${IRON_BOTH_SRC})
 
