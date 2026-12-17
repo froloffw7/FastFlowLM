@@ -334,9 +334,10 @@ inline void pack_row_f32(bf16* row) {
 // ==========================================================================
 // The true 4-bit plane (TQ4_4BIT_PLAN.md, Fix A layout).
 //
-// The CT receives one column chunk as 2 KiB of codes (16 keys x 2 heads x
-// 128 B, key stride 256 B, head offset 128) plus a 32-B rms vector for the
-// core's head. The memtile has already transposed the head's codes to
+// The CT receives one CU's head slice as 2 KiB of codes (16 keys x 128 B for
+// that head, sliced out of the column's 4096-B chunk where key stride is
+// 256 B and head offset 128) plus a 64-B rms vector for the core's head. The
+// memtile has already transposed the head's codes to
 // [db16][key][8 B], so `expand_codes` walks 16 x 16 groups of 16 codes and
 // writes the [db8=32][key=16][dim8] bf16 tile the mmuls consume.
 // ==========================================================================

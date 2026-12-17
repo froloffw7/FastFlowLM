@@ -172,11 +172,15 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     //                          TQ4 prefill kernel reads 16-bit slots, which are
     //                          neither format -- bf16 prefill + one compress is
     //                          the only valid combination (plan §5)
-    if (qwen38::tq4::plane4()) {
-        if (!qwen38::tq4::enabled() || !qwen38::tq4::verify_tq4() ||
-            !qwen38::tq4::prefill_bf16())
+    //   FLM_PLANE4_DUMP=1      the plane4 build with the rope tap; same layout
+    //                          and prerequisite flags as FLM_TQ4_PLANE4=1
+    const bool plane4_build = qwen38::tq4::plane4() || qwen38::tq4::plane4_dump();
+    if (plane4_build) {
+        if (!qwen38::tq4::plane4() || !qwen38::tq4::enabled() ||
+            !qwen38::tq4::verify_tq4() || !qwen38::tq4::prefill_bf16())
             throw std::runtime_error(
-                "FLM_TQ4_PLANE4=1 needs FLM_TQ4=1, FLM_TQ4_VERIFY=1 and "
+                "the 4-bit plane (FLM_TQ4_PLANE4=1/FLM_PLANE4_DUMP=1) needs "
+                "FLM_TQ4_PLANE4=1, FLM_TQ4=1, FLM_TQ4_VERIFY=1 and "
                 "FLM_TQ4_PREFILL_BF16=1: the 4-bit plane is produced by the "
                 "host after a bf16 prefill and read by its own verify build. "
                 "See TQ4_4BIT_PLAN.md §5.");
@@ -203,12 +207,12 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
         : qwen38::tq4::plane4()    ? "attention_layer_plane4.xclbin"
                                    : "attention_layer.xclbin";
     const std::string attn_xclbin = utils::path_join(xclbin_dir, attn_xclbin_name);
-    // The plane4 flag now *implies* that file, so a package without it fails
+    // The plane4 flags now *imply* that file, so a package without it fails
     // here, naming it, instead of registering a V4 bitstream and hanging on
     // the first write.
-    if (qwen38::tq4::plane4() && !std::filesystem::exists(attn_xclbin))
+    if (plane4_build && !std::filesystem::exists(attn_xclbin))
         throw std::runtime_error(
-            "FLM_TQ4_PLANE4=1 needs " + attn_xclbin +
+            "FLM_TQ4_PLANE4=1/FLM_PLANE4_DUMP=1 needs " + attn_xclbin +
             ": the 4-bit plane is its own verify build "
             "(FLM_Xclbin/Qwen3_8/gated_attention_verify_plane4), and the V4 "
             "xclbin is not a substitute -- it reads bf16 slots and the pass "
@@ -1981,9 +1985,13 @@ int qwen3_8mtp_npu::Impl::read_state(hybrid_engine_state& base, int kv_from) {
 }
 
 /// @brief whether `st` holds what this engine's write_state needs (a state of another engine would not)
-static bool qwen38_state_fits(const qwen38_engine_state* st, qwen38::layer_stack& stack, uint32_t D, bool need_blobs) {
-    if (st == nullptr || !st->filled || stack.empty() || st->state.size() != stack.size() || st->kv_k.size() != stack.size() ||
-        st->kv_v.size() != stack.size() || st->context_length < st->kv_from || (int)st->ids.size() != st->context_length) {
+static bool qwen38_state_fits(const qwen38_engine_state* st, qwen38::layer_stack& stack, uint32_t D, bool need_blobs,
+                              int max_length) {
+    if (st == nullptr || !st->filled || stack.empty() || max_length <= 0 ||
+        st->state.size() != stack.size() || st->kv_k.size() != stack.size() ||
+        st->kv_v.size() != stack.size() || st->kv_from < 0 ||
+        st->context_length < st->kv_from || st->context_length > max_length ||
+        (int)st->ids.size() != st->context_length) {
         return false;
     }
     // The rows are bf16 in every cache format and the slot and plane4 caches
@@ -2012,7 +2020,7 @@ static bool qwen38_state_fits(const qwen38_engine_state* st, qwen38::layer_stack
 
 int qwen3_8mtp_npu::Impl::write_state_kv(const hybrid_engine_state& base) {
     const auto* st = dynamic_cast<const qwen38_engine_state*>(&base);
-    if (!qwen38_state_fits(st, stack, desc.D, false)) return -1;
+    if (!qwen38_state_fits(st, stack, desc.D, false, stack.attention_max_length())) return -1;
     if (df) df->reset();
     const int rows = st->context_length - st->kv_from;
     if (rows > 0) {
@@ -2027,7 +2035,7 @@ int qwen3_8mtp_npu::Impl::write_state_kv(const hybrid_engine_state& base) {
 
 int qwen3_8mtp_npu::Impl::write_state(const hybrid_engine_state& base) {
     const auto* st = dynamic_cast<const qwen38_engine_state*>(&base);
-    if (!qwen38_state_fits(st, stack, desc.D, true)) {
+    if (!qwen38_state_fits(st, stack, desc.D, true, stack.attention_max_length())) {
         header_print_r("FLM", "No valid state to write");
         return -1;
     }

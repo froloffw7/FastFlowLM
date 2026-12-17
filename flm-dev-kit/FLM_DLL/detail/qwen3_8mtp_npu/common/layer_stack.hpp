@@ -263,6 +263,11 @@ public:
     size_t size()  const { return layers_.size(); }
     decoder_layer& operator[](int i) { return *layers_[(size_t)i]; }
 
+    /// Current height of the attention KV cache in rows (`attn_engine::t.MAX_L`).
+    /// Grows with set_max_length(); state validation uses it as the bound for a
+    /// saved state's context_length.
+    int attention_max_length() const { return attn_eng_ ? attn_eng_->t.MAX_L : 0; }
+
     void reset() { for (auto& l : layers_) l->reset(); }
     /// Grows every layer, then re-hands the grown layout to the prefill op.
     /// It owns no BO sized by MAX_L, but MAX_L *is* the plane pitch and so is

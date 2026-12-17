@@ -235,7 +235,7 @@ struct attn_layout {
     /// is set the verify/decode path addresses the KV BO as the true 4-bit
     /// plane of `verify/npu/tq4_plane4.hpp`: a K plane and a V plane, each a
     /// sequence of 16-key groups whose per-column chunk interleaves 4096 B of
-    /// codes and 64 B of rms (1040 B per key, 4.0625 bit/element).
+    /// codes and 128 B of rms (1056 B per key, 4.125 bit/element).
     /// `kv_cache_size`, `k_at()`/`v_at()` and the plane rows
     /// keep their bf16 meaning, because the **prefill** core is still the bf16
     /// baseline: the engine holds a bf16 staging BO (`kv_cache_size`) through
@@ -251,9 +251,9 @@ struct attn_layout {
     static constexpr size_t ROPE_DUMP_WORDS = 4224 / sizeof(uint16_t);   // 2112 (K pass buffer)
 
     /// The 4-bit BO, in bf16 elements -- the unit `buffer<bf16>` is sized in.
-    /// MAX_L * 1040 bytes, so exactly half that many elements.
+    /// MAX_L * 1056 bytes, so exactly half that many elements.
     size_t plane4_words() const { return p4.total / sizeof(uint16_t); }
-    /// Bytes per key of the 4-bit plane (1040).
+    /// Bytes per key of the 4-bit plane (1056).
     size_t plane4_key_bytes() const { return p4.bytes() / (size_t)MAX_L; }
 
     // --- arg 0: | x | o | down | h2 |, each L_TOKENS x D --------------------
@@ -432,7 +432,7 @@ struct attn_layout {
         t.kv_cache_size = 2 * (size_t)t.MAX_L * static_cast<size_t>(t.DK);
 
         // **The optional 4-bit plane.** Same BO argument, different layout:
-        // two planes of [t/16][col][codes 4096 | rms 64], 520 B/key each. The
+        // two planes of [t/16][col][codes 4096 | rms 128], 528 B/key each. The
         // bf16 size above
         // stays the *staging* size -- prefill runs on the base bf16 core and
         // its k|v rows live there until to_packed() compresses them. Keeping

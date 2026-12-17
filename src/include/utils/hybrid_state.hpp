@@ -1,3 +1,6 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
 /// \file hybrid_state.hpp
 /// \brief hybrid_engine_state + hybrid_state_api<Engine>: the saved context of a model that mixes recurrent and
 ///        full-attention layers, and the flm_state_api table that hands it to a caller as an opaque flm_state
@@ -19,6 +22,8 @@ public:
     /// \param fixed_bytes host bytes of the recurrent state, summed over the linear layers
     /// \param row_bytes   host bytes of one saved K/V row, summed over the attention layers (K and V)
     hybrid_engine_state(size_t fixed_bytes, size_t row_bytes) : fixed_bytes_(fixed_bytes), row_bytes_(row_bytes) {}
+    /// \note virtual: an engine with more state than this (qwen3_8mtp) derives from the class and is deleted through the base pointer
+    virtual ~hybrid_engine_state() = default;
 
     /// \brief set by the engine once it has filled the buffers below
     bool filled = false;

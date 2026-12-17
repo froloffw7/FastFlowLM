@@ -8,6 +8,14 @@
 #include "tq4_aie.h"
 #endif
 
+// The TQ4/plane4 score and V paths fold the key rms into the attention
+// probabilities/V result, but the Chess branch of attn_fv below does not apply
+// that rms. Refuse the unsupported combination at compile time instead of
+// silently producing unscaled output.
+#if defined(__chess__) && (defined(TQ4_KV) || defined(PLANE4_KV))
+#error "TQ4_KV/PLANE4_KV are not supported with ENABLE_CHESSCC=1: the Chess attn_fv branch does not apply the V rms"
+#endif
+
 typedef float y_acc_dtype;
 void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
@@ -70,7 +78,7 @@ extern "C"{
 
 #if defined(PLANE4_KV)
 ///@brief softmax(s) . v for one kv head, one 16-key chunk per iteration, with
-///       the 4-bit plane's codes + 32-B rms instead of 16-bit slots.
+///       the 4-bit plane's codes + 64-B rms instead of 16-bit slots.
 void attn_kv(
     bf16 *__restrict s_ping,
     bf16 *__restrict s_pong,

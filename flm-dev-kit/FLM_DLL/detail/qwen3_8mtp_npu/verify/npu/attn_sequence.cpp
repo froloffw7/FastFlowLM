@@ -217,9 +217,10 @@ void _receive_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offs
     // rows then split into `n1 = 16 - within` rows in the current group and
     // `n2 = 8 - n1` in the next.  Two code descriptors and four rms runs (two
     // heads x two parts) per plane cover it, in *stream order*: the RoPE tile
-    // emits the column's 2048 code bytes then its 32 rms bytes
-    // ([head0 8 keys][head1 8 keys]), so the BDs consume code p1, code p2,
-    // then head0 p1, head0 p2, head1 p1, head1 p2 -- each a contiguous run.
+    // emits the column's 2048 code bytes then its 64 rms bytes
+    // ([head0 8 keys][head1 8 keys], 32 B per head), so the BDs consume code
+    // p1, code p2, then head0 p1, head0 p2, head1 p1, head1 p2 -- each a
+    // contiguous run.
     //
     // BD ids: the append and the replay share these shims' 16 ids, and a
     // straddling append holds twelve of them for as long as its transfers are
@@ -498,11 +499,11 @@ void _replay_kv_cache(npu_sequence* seq, const attn_layout& t, int context_offse
     // **Plane4 (Fix A): one descriptor per chunk per plane.**
     //
     // A column's chunk is contiguous by construction -- 4096 B of codes then
-    // 64 B of rms inside the 16-key group -- so the replay is a single stream
-    // of 4160-B chunks with an 8320-B group stride. The inner run is written
-    // as 65 x 64 B so no dimension is anywhere near its 10-bit count limit.
-    // The memtile splits each 4160-B chunk into its code and rms buffers with
-    // two BDs on the same channel; nothing has to be paired across streams.
+    // 128 B of rms inside the 16-key group -- so the replay is one descriptor
+    // per chunk per plane: 4224-B chunks with an 8448-B group stride, sent as
+    // two 2112-B runs (see below). The memtile splits each 4224-B chunk into
+    // its code and rms buffers with two BDs on the same channel; nothing has
+    // to be paired across streams.
     if (t.plane4) {
         uint32_t bd_cap = (uint32_t)(attn_cache::CHUNKS_LIMIT - 1);
         // Diagnostic only: force the split at a smaller context so a short

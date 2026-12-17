@@ -21,9 +21,10 @@ export L_TOKENS
 
 # -DPLANE4_KV selects the packed-plane kernels (kernels/attn_qk.cc's and
 # attn_kv.cc's PLANE4_KV branch) and, through bitstream.mk, the 43008/20768
-# RTP gate. -DTQ4_KV is what the slot build passes and is kept here because
-# this design shares the same LUT setup and the shipped plane4 xclbin was
-# built with both defines; under PLANE4_KV it is inert.
+# RTP gate. -DTQ4_KV is the slot build's define; it is inert under PLANE4_KV
+# (the PLANE4_KV branches are self-contained, and rope.cc rotates q for both
+# builds), but is kept here so the kernel command line matches the shipped
+# plane4 xclbin, which was built with both defines.
 KERNEL_ARGS := -DMODEL_TYPE=$(MODEL_TYPE) -DL_TOKENS=$(L_TOKENS) -DAB_SKIP_ACTIVATION=0 -DPLANE4_KV -DTQ4_KV
 IRON_ARGS := $(MODEL_TYPE)
 

@@ -150,9 +150,11 @@ void pseduo_rope_kv(
     #endif
     const int DH_2 = ROPE_DIM / 2;
 #if defined(PLANE4_KV)
-    // The pass buffer: [0, 2048) bf16 rotated rows, then the codes of both
-    // columns (2048 + col*2048, token t at +t*256, head h%2 at +128), then the
-    // 64-B rms block (6144 + col*32 + (h%2)*16 + t*2). See tq4_plane4.hpp.
+    // The pass buffer: [0, 2048) bf16 rotated rows (the packing source), then
+    // one 2112-B block per column: [2048 B codes][64 B rms]. Codes are 8 keys x
+    // 2 heads x 128 B (key t at +t*256, head h%2 at +128); the column's rms
+    // block is two 32-B head slots, each 8 keys x 4-byte slot (t at +t*4), with
+    // the u16 in the slot's low half. See tq4_plane4.hpp.
     constexpr int P4_BF16_BYTES = NUM_KV_HEADS * DH * 2;        // 2048
     // Plane4 pass buffer, one col block per column so the shim can read
     // codes+rms with a SINGLE transfer (the plane's chunk order):
@@ -195,7 +197,7 @@ void pseduo_rope_kv(
 #if defined(PLANE4_KV)
     // The 4-bit plane: codes into the column's 2 KiB block, rms into its 64-B
     // block.  Both planes use the same layout; the shim reads one column's
-    // 2048-B code run and its 32-B rms run per pass.
+    // 2048-B code run and its 64-B rms run per pass.
     uint8_t* kb = reinterpret_cast<uint8_t*>(k);
     uint8_t* vb = reinterpret_cast<uint8_t*>(v);
     for (int h = 0; h < NUM_KV_HEADS; h++) {
@@ -244,7 +246,7 @@ void pseduo_rope_q(
             qk_norm(it_qkv, q_norm_weight);
             #endif
             apply_rope(it_q, it_qkv, cos_val, sin_val);
-#if defined(TQ4_KV)
+#if defined(TQ4_KV) || defined(PLANE4_KV)
             tq4aie::rotate_row_f32(it_q);
 #endif
             it_q += DH;
@@ -332,9 +334,10 @@ void rope(
 
     _lock_acquire(rope_cons_lock);
 #if defined(PLANE4_KV)
-    // The pass writes one 4160-B block per plane, so the buffer is held for
-    // the whole token loop and released as four DMA credits per plane: codes
-    // for each column and rms for each column (iron/RoPE.py).
+    // The pass writes one 4224-B payload per plane (two 2112-B column blocks),
+    // so the buffer is held for the whole token loop and released as four DMA
+    // credits per plane: codes for each column and rms for each column
+    // (iron/RoPE.py).
     _lock_acquire(k_prod_lock, 1);
     _lock_acquire(v_prod_lock, 1);
 #endif

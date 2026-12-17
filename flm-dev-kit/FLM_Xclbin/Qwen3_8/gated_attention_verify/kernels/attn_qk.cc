@@ -33,7 +33,7 @@ extern "C"{
 ///@brief q . k^T for one kv head, one query row per invocation (4-bit plane).
 ///
 /// Same arithmetic as the slot build, but the chunk arrives as 2 KiB of codes
-/// plus a 32-B rms vector and is expanded into the bf16 scratch the mmul
+/// plus a 64-B rms vector and is expanded into the bf16 scratch the mmul
 /// consumes. The DMA credits are the codes pair (2/3) and the rms pair (8/9);
 /// s/l are the production handshake with the kv tile to the north.
 void attn_qk(
@@ -81,7 +81,7 @@ void attn_qk(
     for (AIE_LOCK_LOOP_CTR j = 0; j < n_chunks; j++)
     chess_loop_range(1, ) {
         _lock_acquire(2);          // codes_ready: one 2 KiB code transfer
-        _lock_acquire(8);          // rms_ready: this chunk's 32-B vector
+        _lock_acquire(8);          // rms_ready: this chunk's 64-B vector
         _lock_acquire(s_prod_lock);
         is_ksc_ping = !is_ksc_ping;
         int8_t *codes = is_ksc_ping ? code_ping : code_pong;

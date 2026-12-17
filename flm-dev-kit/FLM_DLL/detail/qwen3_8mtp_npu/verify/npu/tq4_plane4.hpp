@@ -3,7 +3,8 @@
 
 /// \file verify/npu/tq4_plane4.hpp
 /// \brief The true 4-bit KV plane (M2/M3): 128 B of Lloyd-Max codes plus a
-///        16-bit RMS per head and key, 1040 B per key for the whole cache.
+///        16-bit RMS in a 4-byte slot per head and key, 1056 B per key for the
+///        whole cache.
 ///
 /// This is the host side of `TQ4_4BIT_PLAN.md` §2.1, with one geometry change
 /// the M3 engine integration forced (Fix A, see M3_PLANE4_ENGINE_REPORT.md §5):
@@ -19,7 +20,7 @@
 ///     group g = t / 16,  r = t % 16
 ///     [g] col 0: 16 keys x 2 heads x 128 B codes (4096 B) | 2 heads x 16 keys x u32 (128 B)
 ///     [g] col 1: same
-///     group = 2 * 4160 = 8320 B
+///     group = 2 * 4224 = 8448 B
 ///
 ///     K plane: (MAX_L/16) * 8448 B = MAX_L * 528 B
 ///     V plane: MAX_L * 528 B
@@ -27,7 +28,7 @@
 ///
 /// Addressing, with `col = h / 2` (heads 2c and 2c+1 belong to column c):
 ///
-///     k_chunk_at(t0, col)  = (t0/16)*8320 + col*4160           (t0 chunk-aligned)
+///     k_chunk_at(t0, col)  = (t0/16)*8448 + col*4224           (t0 chunk-aligned)
 ///     k_rms_chunk_at(t0,col)= k_chunk_at(t0, col) + 4096
 ///     k_code_at(t, h)      = (t/16)*8448 + (h/2)*4224 + (t%16)*256 + (h%2)*128
 ///     k_rms_at(t, h)       = (t/16)*8448 + (h/2)*4224 + 4096
@@ -46,7 +47,7 @@
 ///
 /// **MAX_L must be a multiple of 16** (RMS_BLOCK_KEYS): a partial last group
 /// would make the plane's last block short and every group-size assumption in
-/// the replay (8320 B) false. `attn_layout::build` already guarantees a
+/// the replay (8448 B) false. `attn_layout::build` already guarantees a
 /// multiple of PREFILL_CHUNK == 128; `plane4_layout::build` rejects any other
 /// height with `std::invalid_argument`.
 ///
@@ -80,7 +81,7 @@ inline constexpr size_t PLANE4_CHUNK_KEYS = 16;                       ///< [t/16
 /// 32-bit words (`npu_dma_memcpy_nd` shifts by 2), so a ragged append starting
 /// at an odd key cannot address a 2-byte slot: the offset would be truncated
 /// and the run shortened.  A 4-byte slot makes every per-key offset and every
-/// 8-row run word-aligned.  Cost: 1056 B/key instead of 1040 (4.125 bit).
+/// 8-row run word-aligned.  Cost: 1056 B/key (4.125 bit/element).
 inline constexpr size_t PLANE4_RMS_KEY_STRIDE = 4;                    ///< bytes per key/head
 inline constexpr size_t PLANE4_RMS_HEAD_BYTES =
     PLANE4_CHUNK_KEYS * PLANE4_RMS_KEY_STRIDE;                        ///< 64 (one head, 16 keys)
@@ -91,18 +92,15 @@ inline constexpr size_t PLANE4_RMS_BLOCK_BYTES = PLANE4_RMS_KEY_BYTES;
 /// One column's 16-key chunk: 16 keys x 2 heads x 128 B of codes.
 inline constexpr size_t PLANE4_CHUNK_CODE_BYTES =
     PLANE4_CHUNK_KEYS * PLANE4_HEADS_PER_COL * PLANE4_CODE_BYTES;     ///< 4096
-/// One column's 16-key chunk rms: 2 heads x 16 keys x u16.
+/// One column's 16-key chunk rms: 2 heads x 16 keys x 4-byte slot.
 inline constexpr size_t PLANE4_CHUNK_RMS_BYTES =
     PLANE4_HEADS_PER_COL * PLANE4_CHUNK_KEYS * PLANE4_RMS_KEY_STRIDE;  ///< 128
-/// Stride from one head's rms row to the next inside a chunk (16 keys x u16).
-inline constexpr size_t PLANE4_RMS_HEAD_STRIDE =
-    PLANE4_CHUNK_KEYS * sizeof(uint16_t);                             ///< 32
 /// One column's whole chunk, the unit the shim reads and the memtile splits.
 inline constexpr size_t PLANE4_CHUNK_BYTES =
     PLANE4_CHUNK_CODE_BYTES + PLANE4_CHUNK_RMS_BYTES;                 ///< 4224
 /// Both columns' chunks, i.e. one 16-key group of the plane.
 inline constexpr size_t PLANE4_GROUP_BYTES = 2 * PLANE4_CHUNK_BYTES;  ///< 8448
-/// Bytes per key of the whole plane: 8320 / 16 = 520.
+/// Bytes per key of the whole plane: 8448 / 16 = 528.
 inline constexpr size_t PLANE4_KEY_BYTES =
     PLANE4_GROUP_BYTES / PLANE4_CHUNK_KEYS;                           ///< 528
 static_assert(PLANE4_KEY_BYTES == 528, "4-bit plane must be 528 B/key/plane");
@@ -114,9 +112,9 @@ inline constexpr float PLANE4_RMS_STEP = 16.0f / 65535.0f;
 /// written, exactly like `attn_layout::k_code_at` on the engine side.
 struct plane4_layout {
     size_t max_l = 0;    ///< plane height in keys (multiple of 16)
-    size_t k_plane = 0;  ///< K plane, MAX_L * 520 B
-    size_t v_plane = 0;  ///< V plane, MAX_L * 520 B
-    size_t total = 0;    ///< MAX_L * 1040 B
+    size_t k_plane = 0;  ///< K plane, MAX_L * 528 B
+    size_t v_plane = 0;  ///< V plane, MAX_L * 528 B
+    size_t total = 0;    ///< MAX_L * 1056 B
 
     static constexpr int HEADS = PLANE4_HEADS;
     static constexpr int DH = PLANE4_DH;
@@ -130,7 +128,7 @@ struct plane4_layout {
 
     static plane4_layout build(size_t max_l) {
         // Hard error, not an assert: under NDEBUG a partial last group would
-        // silently shorten the plane and every 8320-B stride would be wrong.
+        // silently shorten the plane and every 8448-B stride would be wrong.
         if (max_l % PLANE4_CHUNK_KEYS != 0)
             throw std::invalid_argument(
                 "plane4_layout: MAX_L must be a multiple of 16");
@@ -142,14 +140,14 @@ struct plane4_layout {
         return l;
     }
 
-    /// MAX_L * 1040.
+    /// MAX_L * 1056.
     size_t bytes() const { return total; }
-    /// Bytes per key of one plane (520).
+    /// Bytes per key of one plane (528).
     static constexpr size_t key_bytes() { return PLANE4_KEY_BYTES; }
     /// Head stride inside a column chunk (128 B).
     static constexpr size_t head_code_bytes() { return PLANE4_CODE_BYTES; }
 
-    /// Where 16-key group `g` begins (8320 B).
+    /// Where 16-key group `g` begins (8448 B).
     size_t group_at(int t) const {
         return ((size_t)t / PLANE4_CHUNK_KEYS) * PLANE4_GROUP_BYTES;
     }
@@ -170,7 +168,7 @@ struct plane4_layout {
     }
 
     /// Where key `t`'s 128-B code row for head `h` begins:
-    /// `(t/16)*8320 + (h/2)*4160 + (t%16)*256 + (h%2)*128`.
+    /// `(t/16)*8448 + (h/2)*4224 + (t%16)*256 + (h%2)*128`.
     size_t k_code_at(int t, int h) const {
         return k_plane + group_at(t) +
                ((size_t)h / PLANE4_HEADS_PER_COL) * PLANE4_CHUNK_BYTES +

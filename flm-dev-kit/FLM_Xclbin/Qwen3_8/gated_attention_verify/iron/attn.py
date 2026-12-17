@@ -28,7 +28,7 @@ from constants import L_TOKENS
 # is baked into the kernel and this constant only names it.
 L_CHUNK = 16
 
-# The 4-bit plane build (-DPLANE4_KV): codes and rms arrive inside one 4160-B
+# The 4-bit plane build (-DPLANE4_KV): codes and rms arrive inside one 4224-B
 # chunk per column (see verify/npu/tq4_plane4.hpp), the CT expands codes into an
 # 8 KiB bf16 scratch and the kernels take the rms as a contiguous u16 vector.
 PLANE4 = os.environ.get("PLANE4_KV") == "1"
@@ -95,8 +95,8 @@ class qk_tile(AIE_CT_IP):
         self.PLANE4 = PLANE4
         self.lut_ty = np.ndarray[(32,), np.dtype[np.int16]]
         if PLANE4:
-            # Plane4: the row is 2 KiB of 4-bit codes + a 32-B rms vector, and
-            # the expanded bf16 tile lives in a per-core scratch (the kernel
+            # Plane4: one CU's row is 2 KiB of 4-bit codes + a 64-B rms vector,
+            # and the expanded bf16 tile lives in a per-core scratch (the kernel
             # expands chunk by chunk, so one 8 KiB buffer is enough).
             self.code_ty = np.ndarray[(P4_CU_CODE_BYTES,), np.dtype[np.int8]]
             self.rms_ty = np.ndarray[(P4_CU_RMS_BYTES,), np.dtype[np.int8]]
@@ -223,7 +223,7 @@ class qk_tile(AIE_CT_IP):
             if self.PLANE4:
                 # Three BDs per two chunks: code0, rms, code1.  The rms of
                 # chunk j belongs to code buffer j, so the order is fixed and
-                # the single 32-B rms buffer is refilled only after the kernel
+                # the single 64-B rms buffer is refilled only after the kernel
                 # released it for the chunk it just consumed.
                 with block[3]:
                     s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[7])
@@ -603,8 +603,9 @@ class attn_memtile(AIE_MT_IP):
         self.o_buffer   = aie.buffer(self.mt, self.o_ty,        name = f"o_buffer_{self.mt_row}_{self.mt_col}")
 
         if PLANE4:
-            # A 4160-B chunk per column: 4096 B of codes + 64 B of rms. The
-            # shim sends it as one stream; the two BDs below split it.
+            # A 4224-B chunk per column: 4096 B of codes + 128 B of rms (64 B
+            # per head). The shim sends it as one stream; the two BDs below
+            # split it.
             self.p4_code_ty = np.ndarray[(P4_CHUNK_CODE_BYTES,), np.dtype[np.int8]]
             self.p4_rms_ty = np.ndarray[(P4_CHUNK_RMS_BYTES,), np.dtype[np.int8]]
             self.k_code_0 = aie.buffer(self.mt, self.p4_code_ty, name = f"k_code_mem_0_{self.mt_row}_{self.mt_col}")
@@ -683,8 +684,8 @@ class attn_memtile(AIE_MT_IP):
         def memtile_dma_body(block):
             if self.PLANE4:
                 # ==================================================================
-                # Plane4: each inbound stream is 4160 B per chunk -- 4096 B of
-                # codes then the column's 64 B of rms -- and two BDs split it.
+                # Plane4: each inbound stream is 4224 B per chunk -- 4096 B of
+                # codes then the column's 128 B of rms -- and two BDs split it.
                 # The outbound side alternates code/rms on the same channel so
                 # the CT sees (code_j, rms_j) in order. Credit chains:
                 #   codes k_prod -> k_cons_0 -> k_cons_1 -> k_prod

@@ -36,7 +36,7 @@ namespace qwen38::tq4 {
 constexpr int DIM = 256;
 
 /// FLM_TQ4_PLANE4=1: the KV plane is the true 4-bit one
-/// (`verify/npu/tq4_plane4.hpp`, 1040 B/key) instead of the 16-bit slot plane
+/// (`verify/npu/tq4_plane4.hpp`, 1056 B/key) instead of the 16-bit slot plane
 /// (`tq4_plane.hpp`, 4096 B/key).  The flag is independent of FLM_TQ4 so the
 /// two engines can be built and swapped without rebuilding the host: it only
 /// decides which *layout* the verify path and the sequence use.
