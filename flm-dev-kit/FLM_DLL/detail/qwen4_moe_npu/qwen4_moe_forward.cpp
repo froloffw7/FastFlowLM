@@ -462,6 +462,9 @@ struct model::state {
     std::vector<u16> p4_stage_k, p4_stage_v;
     std::vector<u16> p4_scratch_k, p4_scratch_v;
     std::vector<u16> p4_write_k, p4_write_v;  // [T][KVD] bf16 rows to pack
+    // compact sparse selection mapping, reused across layers and tokens
+    std::vector<int> p4_spos;                  // sorted union of selected positions
+    std::vector<std::vector<int>> sel_compact; // per sparse token: positions in p4_scratch rows
     std::vector<float> idx_raw[N_ATTN];        // [max_len][IDX_DH]: the indexer's raw keys
     std::vector<float> idx_pool[N_ATTN];       // [max_len / IDX_POOL][IDX_DH]: complete pools' keys, normed + rotated
     // GDN layers (index il)
@@ -503,6 +506,18 @@ struct model::state {
             std::fill(ssm[il].begin(), ssm[il].end(), 0.0f);
         }
         std::fill(ple_hist.begin(), ple_hist.end(), 0.0f);
+        std::vector<u16>().swap(p4_stage_k);
+        std::vector<u16>().swap(p4_stage_v);
+        std::vector<u16>().swap(p4_scratch_k);
+        std::vector<u16>().swap(p4_scratch_v);
+        std::vector<int>().swap(p4_spos);
+        std::vector<std::vector<int>>().swap(sel_compact);
+    }
+    /// \brief release the prefill staging buffers once they exceed `min_bytes`
+    void p4_release_stage(size_t min_bytes) {
+        const size_t min_elems = min_bytes / sizeof(u16);
+        if (p4_stage_k.capacity() > min_elems) std::vector<u16>().swap(p4_stage_k);
+        if (p4_stage_v.capacity() > min_elems) std::vector<u16>().swap(p4_stage_v);
     }
 };
 
@@ -563,6 +578,14 @@ const int* model::positions() const { return s_->pos.data(); }
 void model::set_max_length(int max_len) {
     if (max_len <= 0) throw std::runtime_error("qwen4_moe: max length must be positive");
     state& s = *s_;
+    if (max_len < s.max_len) {
+        std::vector<u16>().swap(s.p4_stage_k);
+        std::vector<u16>().swap(s.p4_stage_v);
+        std::vector<u16>().swap(s.p4_scratch_k);
+        std::vector<u16>().swap(s.p4_scratch_v);
+        std::vector<int>().swap(s.p4_spos);
+        std::vector<std::vector<int>>().swap(s.sel_compact);
+    }
     if (s.ple_hist.empty()) {
         for (int il = 0; il < NL; il++)
             if (!is_attn(il)) {
@@ -677,9 +700,12 @@ int model::load_rows(const snapshot& in) {
     state& s = *s_;
     if (!in.filled || in.length > s.max_len || in.kv_from < 0 || in.kv_from > in.length) return -1;
     const int n = in.length - in.kv_from;
-    if (s.p4) {
-        for (int a = 0; a < N_ATTN; a++)
-            if (in.kc[a].size() != (size_t)n * KVD || in.vc[a].size() != (size_t)n * KVD) return -1;
+    if (in.pos.size() != (size_t)n * 3) return -1;
+    const int pools = in.length / IDX_POOL - in.kv_from / IDX_POOL;
+    for (int a = 0; a < N_ATTN; a++) {
+        if (in.kc[a].size() != (size_t)n * KVD || in.vc[a].size() != (size_t)n * KVD) return -1;
+        if (in.idx_raw[a].size() != (size_t)n * IDX_DH) return -1;
+        if (in.idx_pool[a].size() != (size_t)pools * IDX_DH) return -1;
     }
     put_rows(s.pos, in.pos, in.kv_from, 3);
     for (int a = 0; a < N_ATTN; a++) {
@@ -1580,8 +1606,6 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     const u16* kc_sparse = kc_main;
     const u16* vc_sparse = vc_main;
     bool p4_compact = false;
-    std::vector<std::vector<int>> sel_compact;
-    std::vector<int> p4_spos;
     if (p4) {
         const q4m::tq4::plane4_layout lay = s.p4_lay;
         const u8* const bo = s.p4_kv[a].data();
@@ -1611,42 +1635,40 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
                 q4m::tq4::unpack_row_v_bf16(lay, bo, t, vd + (size_t)r * KVD);
             });
         };
-        if (T > 8) {
-            // prefill: lazy bf16 staging of the active prefix [0, P0 + T) for this layer
-            const int n = P0 + T;
-            unpack_range(0, n, s.p4_stage_k, s.p4_stage_v);
-            kc_dense = kc_sparse = s.p4_stage_k.data();
-            vc_dense = vc_sparse = s.p4_stage_v.data();
-        } else {
-            int td = 0;
-            while (td < T && sel[td].empty()) td++;
-            if (td > 0) {
-                // dense tokens attend to the active prefix [0, P0 + td)
-                unpack_range(0, P0 + td, s.p4_stage_k, s.p4_stage_v);
-                kc_dense = s.p4_stage_k.data();
-                vc_dense = s.p4_stage_v.data();
-            }
-            if (td < T) {
-                // sparse tokens: gather only selected positions into compact scratch rows
-                p4_compact = true;
+        int td = 0;
+        while (td < T && sel[td].empty()) td++;
+        if (td > 0) {
+            // dense tokens attend to the active prefix [0, P0 + td); prefill does this only for its dense tokens
+            unpack_range(0, P0 + td, s.p4_stage_k, s.p4_stage_v);
+            kc_dense = s.p4_stage_k.data();
+            vc_dense = s.p4_stage_v.data();
+        }
+        if (td < T) {
+            // sparse tokens: gather only the union of selected positions into compact scratch rows
+            p4_compact = true;
+            if (T == 1) {
+                // sel[0] is already sorted and contains no duplicates: gather its rows directly
+                gather_pos(sel[0], s.p4_scratch_k, s.p4_scratch_v);
+            } else {
                 size_t total = 0;
                 for (int t = td; t < T; ++t) total += sel[t].size();
-                p4_spos.reserve(total);
+                s.p4_spos.clear();
+                if (s.p4_spos.capacity() < total) s.p4_spos.reserve(total);
                 for (int t = td; t < T; ++t)
-                    p4_spos.insert(p4_spos.end(), sel[t].begin(), sel[t].end());
-                std::sort(p4_spos.begin(), p4_spos.end());
-                p4_spos.erase(std::unique(p4_spos.begin(), p4_spos.end()), p4_spos.end());
-                gather_pos(p4_spos, s.p4_scratch_k, s.p4_scratch_v);
-                kc_sparse = s.p4_scratch_k.data();
-                vc_sparse = s.p4_scratch_v.data();
-                sel_compact.assign(T, {});
+                    s.p4_spos.insert(s.p4_spos.end(), sel[t].begin(), sel[t].end());
+                std::sort(s.p4_spos.begin(), s.p4_spos.end());
+                s.p4_spos.erase(std::unique(s.p4_spos.begin(), s.p4_spos.end()), s.p4_spos.end());
+                gather_pos(s.p4_spos, s.p4_scratch_k, s.p4_scratch_v);
+                s.sel_compact.resize(T);
                 for (int t = td; t < T; ++t) {
-                    auto& dst = sel_compact[t];
+                    auto& dst = s.sel_compact[t];
                     dst.resize(sel[t].size());
                     for (size_t j = 0; j < sel[t].size(); ++j)
-                        dst[j] = (int)(std::lower_bound(p4_spos.begin(), p4_spos.end(), sel[t][j]) - p4_spos.begin());
+                        dst[j] = (int)(std::lower_bound(s.p4_spos.begin(), s.p4_spos.end(), sel[t][j]) - s.p4_spos.begin());
                 }
             }
+            kc_sparse = s.p4_scratch_k.data();
+            vc_sparse = s.p4_scratch_v.data();
         }
     }
 
@@ -1664,7 +1686,8 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         const u16* const vbase = dense ? vc_dense : vc_sparse;
         auto pos_of = [&](int j) {
             if (dense) return j;
-            return p4_compact ? sel_compact[t][j] : sel[t][j];
+            if (!p4_compact) return sel[t][j];
+            return T == 1 ? j : s.sel_compact[t][j];
         };
         sc.resize(n);
         float mx = -1e30f;
@@ -1730,7 +1753,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
                 // renumber absolute selection positions into the compact scratch rows
                 for (sparse_keys& k : keys)
                     for (int& p : k.pos)
-                        p = (int)(std::lower_bound(p4_spos.begin(), p4_spos.end(), p) - p4_spos.begin());
+                        p = (int)(std::lower_bound(s.p4_spos.begin(), s.p4_spos.end(), p) - s.p4_spos.begin());
             }
             // the sparse blocks first (similar cost each), then the dense ones, the latest first
             const int64_t sblocks = (int64_t)ns * NKV;
@@ -1763,6 +1786,8 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
                   {{L.o, o, 0}}, out, D, T);
     else qmm1(L.o, o, T, out);
     sp.lap("at_out");
+    // a prefill pass may have grown the staging buffers well beyond the next decode's needs: release them
+    if (p4 && T > 8) s.p4_release_stage((size_t)4096 * KVD * sizeof(u16));
 }
 
 /// \brief gated delta net

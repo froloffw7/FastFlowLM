@@ -1399,3 +1399,54 @@ and `TQ4_COMMON.md`).
     −17.6% на sparse >3.5k; prefill в пределах шума/без просадки.
   Логи: `/tmp/opencode/qwen4_{p4,base}_speed_server.log` и
   `qwen4_{p4,base}_speed_qwen4_speed_{short,long}.out.json`.
+
+### Session 18 follow-up (2026-12-17): исправления по Read-Only аудиту `2383114e`
+
+Исправлены 3 находки аудита в `qwen4_moe_forward.cpp`:
+
+- **Освобождение/сжатие staging-буферов.** `state::clear()` и уменьшение
+  `max_len` в `set_max_length()` освобождают `p4_stage_k/v`, `p4_scratch_k/v`,
+  `p4_spos`, `sel_compact` через `swap` с пустым вектором. В prefill-ветке
+  `attn_block` (`T > 8`) dense-токены пасса стейджат только активный префикс
+  `[0, P0 + td)`; если в пассе есть sparse-токены (`td < T`), их позиции
+  собираются объединением `sel` в компактный `p4_scratch_k/v` (с тем же
+  механизмом `p4_spos`/`sel_compact`) вместо распаковки всего `[0, P0 + T)`.
+  После prefill-пасса `p4_stage_k/v` освобождаются, если capacity превышает
+  `4096 * KVD` элементов (4 MiB на вектор). При длинном sparse prefill
+  staging теперь ограничен dense-префиксом (~2051 строка, ~2 MiB на вектор).
+- **Переиспользование буферов selections.** `p4_spos` и `sel_compact` перенесены
+  в `model::state` и переиспользуют capacity между слоями/токенами. Для `T == 1`
+  sparse-позиции `sel[0]` уже отсортированы и без дубликатов: `gather_pos(sel[0])`
+  напрямую, без `sort`/`unique`/`lower_bound` и без `sel_compact`.
+- **Проверки snapshot в `load_rows()`.** До `put_rows` проверяются размеры
+  `in.pos` (`(length - kv_from) * 3`), `in.kc/vc` (`* KVD`), `in.idx_raw`
+  (`* IDX_DH`) и `in.idx_pool` (`(length / IDX_POOL - kv_from / IDX_POOL) * IDX_DH`);
+  повреждённый snapshot возвращает `-1` до копирования.
+
+Гейты:
+
+- Engine: `FLM_USE_HRX=1 make -j8 CXX=g++-15` — ok, `libqwen4_moe_npu.so`
+  2,912,344 B, md5 `ce0e74943c35260748d7497453ab625e`; `src/build` `ninja -j8`
+  — up to date; `devkit_check.py` — `ok`.
+- Host-тест `/tmp/opencode/test_q4m_fix`: PASS — валидный snapshot грузится,
+  короткие `pos`/`kc`/`idx_raw`, длинный `idx_pool` и `kv_from > length`
+  отклоняются `-1`, после grow/shrink/reset snapshot снова грузится.
+- NPU, plane4 (`FLM_TQ4=1 FLM_TQ4_PLANE4=1`), сервер default ctx:
+  - 17*23 → `391` (md5 `5a4b25aa…`), BANANA → `2 + 2 = 4.` /
+    `The word is **BANANA**.` (md5 `bd7c7ce2…`);
+  - длинный 3665 → `KIWI-7391` (md5 `724f7802…`); после него 17*23 → `391`;
+  - `decoding_speed_tps`: short 15.19 tps (prefill 0.711 s, 59.05 tps) против
+    14.94 tps в Session 18 (+1.7%); sparse 3573 → 12.44 tps (prefill 12.174 s,
+    293.50 tps) против 11.93 tps (+4.3%). Логи:
+    `/tmp/opencode/qwen4_fix_p4_*`, `/tmp/opencode/qwen4_fix_measure.log`.
+- Память `-c 131072`, `--prefix-slots 0` (чистое состояние движка):
+  - plane4 startup: `VmSize 67841632 kB`, `VmRSS 22357316 kB`,
+    `RssAnon 1749664 kB` (совпадает с Session 18);
+  - после prefill 3665 + 8 decode: `VmSize 71061332 kB`,
+    `VmRSS 23693288 kB`, `RssAnon 2521652 kB`;
+  - рост `RssAnon` +771,988 kB (~754 MiB) — общий runtime/NPU-рост: base в том же
+    прогоне даёт +739,284 kB (3695292 → 4434576 kB); разница plane4/base ~32 MiB,
+    256 MiB staging не удерживаются. Логи:
+    `/tmp/opencode/qwen4_fix_p4_mem131k_*`, `/tmp/opencode/qwen4_fix_mem_base_compare.log`.
+- `flm run -c 512` → `/set ctx-len 12288` → `/set ctx-len 2048` → `/clear`:
+  каждый ответ `391`, ошибок нет (`/tmp/opencode/qwen4_fix_grow_clear.log`).
