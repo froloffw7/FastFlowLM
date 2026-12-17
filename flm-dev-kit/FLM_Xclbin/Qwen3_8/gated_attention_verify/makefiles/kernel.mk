@@ -11,7 +11,11 @@
 KERNEL_O_DIR := build/$(MODEL_TYPE)/kernels
 KERNEL_SRCS := $(wildcard ${HOME_DIR}/kernels/*.cc)
 KERNEL_OBJS := $(patsubst ${HOME_DIR}/kernels/%.cc, ${KERNEL_O_DIR}/%.o, $(KERNEL_SRCS))
-KERNEL_HEADERS := $(wildcard ${HOME_DIR}/kernels/*.h)
+# Shared kernel headers (FLM_Xclbin/common/kernel): the geometry-parameterised
+# TQ4 primitives the model's tq4_aie.h adapter includes.
+KERNEL_COMMON_DIR := $(realpath ${HOME_DIR}/../../common/kernel)
+KERNEL_INCLUDES := -I ${KERNEL_COMMON_DIR}
+KERNEL_HEADERS := $(wildcard ${HOME_DIR}/kernels/*.h) $(wildcard ${KERNEL_COMMON_DIR}/*.h)
 
 # Build kernels
 ENABLE_CHESSCC ?= 0
@@ -19,7 +23,7 @@ ENABLE_CHESSCC ?= 0
 ${KERNEL_O_DIR}/%.o: ${HOME_DIR}/kernels/%.cc ${KERNEL_HEADERS}
 	mkdir -p ${@D}
 ifeq ($(ENABLE_CHESSCC),1)
-	cd ${@D} && xchesscc_wrapper ${CHESSCCWRAP2P_FLAGS} -DNPU2 ${KERNEL_ARGS} -c $< -o ${@F}
+	cd ${@D} && xchesscc_wrapper ${CHESSCCWRAP2P_FLAGS} ${KERNEL_INCLUDES} -DNPU2 ${KERNEL_ARGS} -c $< -o ${@F}
 else
-	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} ${KERNEL_PEANO_EXTRA} -DNPU2 ${KERNEL_ARGS} -c $< -o ${@F}
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} ${KERNEL_PEANO_EXTRA} ${KERNEL_INCLUDES} -DNPU2 ${KERNEL_ARGS} -c $< -o ${@F}
 endif

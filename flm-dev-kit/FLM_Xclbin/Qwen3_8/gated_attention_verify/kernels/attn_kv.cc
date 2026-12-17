@@ -356,17 +356,8 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
 #if defined(TQ4_KV) || defined(PLANE4_KV)
     // V is codebook-only; the key's rms rides on its probabilities. S0 is
     // keys 0-7 and S1 keys 8-15 (filter_even/odd take contiguous 8-chunks),
-    // each repeated across the 8 query heads.
-    {
-        const aie::vector<bf16, 8> r0 = rms.template extract<8>(0);
-        const aie::vector<bf16, 8> r1 = rms.template extract<8>(8);
-        const aie::vector<bf16, MMUL::size_A> R0 =
-            aie::concat(r0, r0, r0, r0, r0, r0, r0, r0);
-        const aie::vector<bf16, MMUL::size_A> R1 =
-            aie::concat(r1, r1, r1, r1, r1, r1, r1, r1);
-        S0 = aie::mul(S0, R0).template to_vector<bf16>(0);
-        S1 = aie::mul(S1, R1).template to_vector<bf16>(0);
-    }
+    // each repeated across the 8 query heads (shared helper, see tq4_aie.h).
+    tq4aie::scale_probs_by_rms<MMUL::size_A>(S0, S1, rms);
 #endif
     // Keep the TQ4/plane4 Peano path bit-exact with the shipped V4/plane4
     // bitstreams; the upstream fused-CORRECT default applies only to the

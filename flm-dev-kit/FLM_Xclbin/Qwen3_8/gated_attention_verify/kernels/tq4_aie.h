@@ -1,17 +1,21 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-/// \file kernel/tq4_aie.h
-/// \brief 4-bit TurboQuant primitives for the prefill attention kernel.
+/// \file kernels/tq4_aie.h
+/// \brief Qwen3.8 adapter over the shared TQ4 AIE primitives.
 ///
-/// The scalar twin of `verify/npu/tq4.hpp` (gated there against `tq_sim`):
-/// dequantise a packed key with a 16-entry codebook, rotate a q row into the
-/// stored domain, and scale the score columns by the per-key RMS. No WHT runs
-/// per key; the two WHTs are per q row.
+/// The geometry-parameterised implementation lives in
+/// common/kernel/tq4_aie_common.h; this file owns the Qwen3.8 geometry
+/// (head_dim 256, 16-key chunks, 8 query rows, 4-byte rms slots, partial RoPE
+/// with ROTARY_DIM = 64), the codebook tables and the packer scratch. The
+/// wrappers keep the exact names, signatures, attributes and static storage of
+/// the original implementation so the generated kernel `.o` files stay
+/// byte-identical.
 ///
-/// Scalar first: correctness before the LUT16/vector version. `aie::lut` +
-/// `aie::parallel_lookup` (AIE2 LUT16) is the intended fast path for
-/// `unpack()`.
+/// Qwen3.8 rotates only dims [0, 64) of each 256-dim head, then the codec's
+/// full-256 WHT runs in `rotate_row_f32`/`pack_row_*`: `ROTARY_DIM` is the
+/// rotation window, `DH` the domain-transform size. See
+/// flm::tq4::rope_geometry in the common header.
 #ifndef __TQ4_AIE_H__
 #define __TQ4_AIE_H__
 
@@ -22,40 +26,33 @@
 #include "flm_rsqrt.h"
 #include <stdint.h>
 
+// The packers below call the unit's flm_rsqrt().
+#define TQ4_AIE_HAS_RSQRT 1
+#include "tq4_aie_common.h"
+
 namespace tq4aie {
 
 constexpr int DIM = 256;   ///< head_dim of the full-attention layers
 /// 1/sqrt(DIM); a constant because AIE C++ has no libm sqrtf here.
 constexpr float INV_SQRT_DIM = 0.0625f;
 
-inline uint32_t lcg(uint32_t& s) {
-    s = s * 1664525u + 1013904223u;
-    return s;
-}
+/// Qwen3.8 codec geometry: DH=256, KEYS=16, DB=8, L_TOKENS=8, 4-B rms slot.
+/// ROTARY_DIM defaults to DH here; rope.cc specialises rope_geometry with the
+/// model_spec ROPE_DIM (64) for the partial rotation.
+using geom = flm::tq4::geometry<DIM, 16, 8, 8, 4>;
+static_assert(geom::INV_SQRT == INV_SQRT_DIM, "INV_SQRT_DIM must match the geometry");
 
-inline void wht(float* a, int n) {
-    for (int len = 1; len < n; len <<= 1) {
-        for (int i = 0; i < n; i += len << 1) {
-            for (int j = 0; j < len; ++j) {
-                const float u = a[i + j], v = a[i + j + len];
-                a[i + j] = u + v;
-                a[i + j + len] = u - v;
-            }
-        }
-    }
-}
+inline uint32_t lcg(uint32_t& s) { return flm::tq4::lcg(s); }
+
+inline void wht(float* a, int n) { flm::tq4::wht(a, n); }
 
 inline void apply_signs(float* a, int n, uint32_t seed) {
-    uint32_t s = seed;
-    for (int i = 0; i < n; ++i)
-        if (lcg(s) & 0x80000000u) a[i] = -a[i];
+    flm::tq4::apply_signs(a, n, seed);
 }
 
 /// g = (signs, WHT, 1/sqrt(n)), the domain the centroids are stored in.
 inline void to_domain(float* a, int n, uint32_t seed) {
-    apply_signs(a, n, seed);
-    wht(a, n);
-    for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
+    flm::tq4::to_domain(a, n, seed, INV_SQRT_DIM);
 }
 
 /// Lloyd-Max 4-bit codebook, N(0,1); constant per model.
@@ -88,32 +85,24 @@ constexpr uint16_t CB4_BITS[16] = {
     0x3E03, 0x3EC7, 0x3F28, 0x3F71, 0x3FA1, 0x3FCF, 0x4004, 0x402F,
 };
 
+constexpr bool cb4_bits_match_common() {
+    for (int i = 0; i < 16; i++)
+        if (CB4_BITS[i] != flm::tq4::CB4_BITS[i]) return false;
+    return true;
+}
+static_assert(cb4_bits_match_common(),
+              "the Qwen3.8 codebook must match the shared flm::tq4 codebook");
+
 /// Fill the 16-entry table pair used by both planes: [v0..v15][v0..v15].
 inline void init_lut(uint16_t* ab, uint16_t* cd) {
-    for (int i = 0; i < 16; i++) {
-        ab[i] = ab[i + 16] = CB4_BITS[i];
-        cd[i] = cd[i + 16] = CB4_BITS[i];
-    }
+    flm::tq4::init_lut(ab, cd, CB4_BITS);
 }
 
 /// 4-bit K dequant via the 16-entry LUT (same mapping as the prefill core).
 __attribute__((noinline)) void dequant_slots_lut(bf16* buf, int n,
                                                  const uint16_t* ab,
                                                  const uint16_t* cd) {
-    constexpr int V = 32;
-    using lut_t = aie::lut<4, bf16>;
-    const lut_t lut(16, (const bf16*)ab, (const bf16*)cd);
-    aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
-        lookup(lut, /*step_bits=*/0);
-    const uint16_t* slots = (const uint16_t*)buf;
-    for (int i = 0; i < n; i += V) {
-        const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
-        const aie::vector<uint16_t, V> code =
-            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
-        // Codebook only: the qk core applies the key's rms to its scores,
-        // one multiply per key instead of one per dimension.
-        aie::store_v(buf + i, lookup.fetch(code));
-    }
+    FLM_TQ4_DEQUANT_SLOTS_LUT(buf, n, ab, cd);
 }
 
 /// The 16 key RMS values of a packed tile.
@@ -123,211 +112,95 @@ __attribute__((noinline)) void dequant_slots_lut(bf16* buf, int n,
 /// 8-dim group is enough.  Returns the scale for that key's scores (K) or
 /// probabilities (V); RMS_MIN is 0 for both formats.
 inline aie::vector<bf16, 16> slot_rms16(const bf16* buf, int shift, float step) {
-    const uint16_t* slots = (const uint16_t*)buf;
-    float f[16];
-    for (int j = 0; j < 16; j++)
-        f[j] = (float)(slots[j * 8] >> shift) * step;
-    aie::accum<accfloat, 16> acc;
-    acc.from_vector(aie::load_v<16>(f));
-    return acc.to_vector<bf16>();
+    return flm::tq4::slot_rms16<geom>(buf, shift, step);
 }
 
 /// V dequant via the same 16-entry LUT as K (M0: V is 4-bit now).
 __attribute__((noinline)) void dequant_slots_v(bf16* buf, int n,
                                                const uint16_t* ab,
                                                const uint16_t* cd) {
-    constexpr int V = 32;
-    using lut_t = aie::lut<4, bf16>;
-    const lut_t lut(16, (const bf16*)ab, (const bf16*)cd);
-    aie::parallel_lookup<uint16_t, lut_t, aie::lut_oor_policy::truncate>
-        lookup(lut, /*step_bits=*/0);
-    const uint16_t* slots = (const uint16_t*)buf;
-    for (int i = 0; i < n; i += V) {
-        const aie::vector<uint16_t, V> s = aie::load_v<V>(slots + i);
-        const aie::vector<uint16_t, V> code =
-            aie::bit_and(s, aie::broadcast<uint16_t, V>((uint16_t)0xF));
-        // Codebook only: the kv core applies the key's rms to its
-        // probabilities before the P*V mmul.
-        aie::store_v(buf + i, lookup.fetch(code));
-    }
+    FLM_TQ4_DEQUANT_SLOTS_V(buf, n, ab, cd);
 }
 
 /// f = g^-1 = (WHT, 1/sqrt(n), signs).
 ///
-/// Standalone reference; the kernel's row-wise inverse is from_domain_rows()
-/// below, which maps the transform through the blocked y/o layout instead of
-/// assuming contiguous 256-float rows.
+/// Spelled as the composition of the shared primitives rather than one call to
+/// flm::tq4::from_domain: this is an emitted (noinline) function, and keeping
+/// its statement order is what makes the generated code byte-identical.
 __attribute__((noinline)) void from_domain(float* a, int n, uint32_t seed) {
-    wht(a, n);
+    flm::tq4::wht(a, n);
     for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
-    apply_signs(a, n, seed);
+    flm::tq4::apply_signs(a, n, seed);
 }
 
 /// Inverse transform for one logical row of the attention `y`/`o` buffer.
-///
-/// `y` is NOT plain [row][dim]: the kernel's o path stores it as 8x8 blocks,
-/// `y[o_col*64 + r*8 + c]` being row `r`, dimension `o_col*8 + c` (that is what
-/// `scale_div_aie` consumes: eight rows of eight dimensions, with l[0..7]).
-/// A contiguous 256-float WHT would therefore mix eight different query rows,
-/// so the butterflies are mapped through the layout:
-///   - len 1/2/4 stay inside one 8-dim block (contiguous),
-///   - len 8..128 pair blocks, which are 64 floats apart.
-/// The scale and the sign pattern are still applied in natural dimension order.
+/// See flm::tq4::from_domain_rows: y is stored as 8x8 blocks and the
+/// butterflies are mapped through that layout.
 inline void from_domain_rows(float* y, int rows, int n, uint32_t seed) {
-    for (int r = 0; r < rows; ++r) {
-        float* base = y + (r >> 3) * 8 * n + (r & 7) * 8;
-
-        // len = 1, 2, 4: an 8-point WHT inside every dimension block.
-        for (int q = 0; q < n / 8; ++q) {
-            float* a = base + q * 64;
-            for (int len = 1; len < 8; len <<= 1)
-                for (int i = 0; i < 8; i += len << 1)
-                    for (int j = 0; j < len; ++j) {
-                        const float u = a[i + j], v = a[i + j + len];
-                        a[i + j] = u + v;
-                        a[i + j + len] = u - v;
-                    }
-        }
-
-        // len = 8 .. n/2: butterflies across dimension blocks (64 floats/block).
-        for (int len = 8; len < n; len <<= 1) {
-            const int blk = len >> 3;
-            for (int q = 0; q < n / 8; q += blk << 1)
-                for (int j = 0; j < blk; ++j) {
-                    float* a = base + (q + j) * 64;
-                    float* b = base + (q + j + blk) * 64;
-                    for (int c = 0; c < 8; ++c) {
-                        const float u = a[c], v = b[c];
-                        a[c] = u + v;
-                        b[c] = u - v;
-                    }
-                }
-        }
-
-        for (int d = 0; d < n; ++d)
-            base[(d >> 3) * 64 + (d & 7)] *= INV_SQRT_DIM;
-        uint32_t s = seed;
-        for (int d = 0; d < n; ++d)
-            if (lcg(s) & 0x80000000u) {
-                float* p = base + (d >> 3) * 64 + (d & 7);
-                *p = -*p;
-            }
-    }
+    FLM_TQ4_FROM_DOMAIN_ROWS(y, rows, n, seed, INV_SQRT_DIM);
 }
 
 /// Packed indices -> centroids, still in the rotated domain.
 inline void unpack(const uint8_t* packed, int n, const bf16* lut, float* out) {
-    for (int i = 0; i < n; ++i)
-        out[i] = (float)lut[(packed[i >> 1] >> (4 * (i & 1))) & 0xF];
+    flm::tq4::unpack(packed, n, lut, out);
 }
 
 /// s[i][j] *= rms[j]: the per-key RMS the score needs in the rotated domain.
 inline void scale_scores(float* s, int lq, int lk, const float* rms) {
-    for (int i = 0; i < lq; ++i)
-        for (int j = 0; j < lk; ++j)
-            s[i * lk + j] *= rms[j];
+    flm::tq4::scale_scores(s, lq, lk, rms);
 }
-
 
 /// bf16 in-place 256-point WHT (one rounding per stage, like a bf16 add).
-/// Used by the decode/verify rope kernel, which has a 1 KB stack: a float
-/// scratch would not fit, and the 4-bit quantization noise dominates the
-/// ~1% rotation rounding anyway.
-inline void wht_bf16(bf16* a, int n) {
-    for (int len = 1; len < n; len <<= 1)
-        for (int i = 0; i < n; i += len << 1)
-            for (int j = 0; j < len; ++j) {
-                const float u = (float)a[i + j], v = (float)a[i + j + len];
-                a[i + j] = (bf16)(u + v);
-                a[i + j + len] = (bf16)(u - v);
-            }
-}
+inline void wht_bf16(bf16* a, int n) { flm::tq4::wht_bf16(a, n); }
 
 /// to_domain in bf16: signs, WHT, 1/sqrt(n).
 inline void rotate_row_bf16(bf16* a) {
-    uint32_t s = 0x1234u;
-    for (int i = 0; i < DIM; ++i)
-        if (lcg(s) & 0x80000000u) a[i] = (bf16)(-(float)a[i]);
-    wht_bf16(a, DIM);
-    for (int i = 0; i < DIM; ++i)
-        a[i] = (bf16)((float)a[i] * INV_SQRT_DIM);
+    flm::tq4::rotate_row_bf16<geom>(a, 0x1234u, INV_SQRT_DIM);
 }
 
-inline uint16_t rms_to_q(float rms) {
-    int q = (int)(rms / RMS_STEP + 0.5f);
-    q = q < 0 ? 0 : (q > 4095 ? 4095 : q);
-    return (uint16_t)q;
-}
+inline uint16_t rms_to_q(float rms) { return flm::tq4::rms_to_q(rms, RMS_STEP); }
 
 /// Index of the centroid nearest to `x`, matching the host `tq4::nearest`.
-///
-/// The binary search alone finds the first centroid above `x` (lower_bound),
-/// which rounds every value up to the next code; when `x` lies just under a
-/// centroid boundary that is not the nearest one. One comparison against the
-/// previous centroid fixes it (and keeps the tie rule: a tie with `lo - 1`
-/// stays at `lo`, like the host's strict `<`).
-inline int nearest_code(float x) {
-    int lo = 0, hi = 15;
-    while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (x > CB4[mid]) lo = mid + 1; else hi = mid;
-    }
-    if (lo > 0 && fabsf(x - CB4[lo - 1]) < fabsf(x - CB4[lo])) lo--;
-    return lo;
-}
+inline int nearest_code(float x) { return flm::tq4::nearest_code(x, CB4); }
 
 /// Pack one 256-dim bf16 row in place: rms header + 4-bit codes in the rotated
 /// domain, exactly the layout `dequant_slots_lut` reads back.
 inline void pack_row_bf16(bf16* row) {
-    float ss = 0.0f;
-    for (int c = 0; c < DIM; ++c) {
-        const float v = (float)row[c];
-        ss += v * v;
-    }
-    const float rms = ss > 0.0f ? 1.0f / flm_rsqrt(ss * (1.0f / (float)DIM)) : 0.0f;
-    rotate_row_bf16(row);
-    const uint16_t rq = rms_to_q(rms);
-    uint16_t* slots = reinterpret_cast<uint16_t*>(row);
-    for (int c = 0; c < DIM; ++c)
-        slots[c] = (uint16_t)((rq << 4) | (uint16_t)nearest_code((float)row[c]));
+    flm::tq4::pack_row_bf16<geom>(row, 0x1234u, INV_SQRT_DIM, RMS_STEP, CB4);
 }
 
 /// Float scratch (one 256-vector) for the decode rope kernel: the .bss has
 /// room, and a 1 KB stack local would not fit the 1 KB core stack.
 inline void rotate_row_f32(bf16* row) {
     static float w[DIM];
-    for (int c = 0; c < DIM; ++c) w[c] = (float)row[c];
-    to_domain(w, DIM, 0x1234u);
-    for (int c = 0; c < DIM; ++c) row[c] = (bf16)w[c];
+    flm::tq4::rotate_row_f32<geom>(row, w, 0x1234u, INV_SQRT_DIM);
 }
 
 /// Pack one V row exactly like a K row: 4-bit codes and a 12-bit rms.
 inline void pack_row_f32_v(bf16* row) {
     static float w[DIM];
-    float ss = 0.0f;
-    for (int c = 0; c < DIM; ++c) { w[c] = (float)row[c]; ss += w[c] * w[c]; }
-    const float rms = ss > 0.0f ? 1.0f / flm_rsqrt(ss * (1.0f / (float)DIM)) : 0.0f;
-    const float inv = rms > 0.0f ? 1.0f / rms : 0.0f;
-    for (int c = 0; c < DIM; ++c) w[c] *= inv;
-    to_domain(w, DIM, 0x1234u);
-    const uint16_t rq = rms_to_q(rms);
-    uint16_t* slots = reinterpret_cast<uint16_t*>(row);
-    for (int c = 0; c < DIM; ++c)
-        slots[c] = (uint16_t)((rq << 4) | (uint16_t)nearest_code(w[c]));
+    FLM_TQ4_PACK_ROW_F32(geom, row, w, 0x1234u, INV_SQRT_DIM, RMS_STEP, CB4);
 }
 
 inline void pack_row_f32(bf16* row) {
     static float w[DIM];
-    float ss = 0.0f;
-    for (int c = 0; c < DIM; ++c) { w[c] = (float)row[c]; ss += w[c] * w[c]; }
-    const float rms = ss > 0.0f ? 1.0f / flm_rsqrt(ss * (1.0f / (float)DIM)) : 0.0f;
-    const float inv = rms > 0.0f ? 1.0f / rms : 0.0f;
-    for (int c = 0; c < DIM; ++c) w[c] *= inv;
-    to_domain(w, DIM, 0x1234u);
-    const uint16_t rq = rms_to_q(rms);
-    uint16_t* slots = reinterpret_cast<uint16_t*>(row);
-    for (int c = 0; c < DIM; ++c)
-        slots[c] = (uint16_t)((rq << 4) | (uint16_t)nearest_code(w[c]));
+    FLM_TQ4_PACK_ROW_F32(geom, row, w, 0x1234u, INV_SQRT_DIM, RMS_STEP, CB4);
+}
+
+/// Fold the key rms into one head's 16 K scores before the softmax (the K tile
+/// is codebook-only). One bf16 multiply per score.
+inline aie::vector<bf16, 16> scale_scores_by_rms(aie::vector<bf16, 16> s,
+                                                const aie::vector<bf16, 16>& rms) {
+    return flm::tq4::scale_scores_by_rms<geom>(s, rms);
+}
+
+/// Fold the key rms into the probability operands before the P*V mmul (the V
+/// tile is codebook-only).
+template <int A>
+inline void scale_probs_by_rms(aie::vector<bf16, A>& S0,
+                               aie::vector<bf16, A>& S1,
+                               const aie::vector<bf16, 16>& rms) {
+    flm::tq4::scale_probs_by_rms<geom, A>(S0, S1, rms);
 }
 
 #if defined(PLANE4_KV)
@@ -337,136 +210,44 @@ inline void pack_row_f32(bf16* row) {
 // The CT receives one CU's head slice as 2 KiB of codes (16 keys x 128 B for
 // that head, sliced out of the column's 4096-B chunk where key stride is
 // 256 B and head offset 128) plus a 64-B rms vector for the core's head. The
-// memtile has already transposed the head's codes to
-// [db16][key][8 B], so `expand_codes` walks 16 x 16 groups of 16 codes and
-// writes the [db8=32][key=16][dim8] bf16 tile the mmuls consume.
+// memtile has already transposed the head's codes to [db16][key][8 B], so
+// `expand_codes` walks 16 x 16 groups of 16 codes and writes the
+// [db8=32][key=16][dim8] bf16 tile the mmuls consume.
 // ==========================================================================
 
-constexpr float RMS_STEP16 = 16.0f / 65535.0f;   ///< plane4 u16 rms step
+/// plane4 u16 rms step (same format constant as the common header).
+constexpr float RMS_STEP16 = flm::tq4::RMS_STEP16;
 
 /// `round(rms / (16/65535))`, clamped to [0, 65535] -- the host `rms_to_q16`.
-inline uint16_t rms_to_q16(float rms) {
-    int q = (int)(rms * (65535.0f / 16.0f) + 0.5f);
-    q = q < 0 ? 0 : (q > 65535 ? 65535 : q);
-    return (uint16_t)q;
-}
+inline uint16_t rms_to_q16(float rms) { return flm::tq4::rms_to_q16(rms); }
 
 /// The 16 key rms values of one chunk, as the score/probability scale.
 /// Slots are 32-bit words (u16 in the low half) so every append offset and run
 /// stays word-aligned; `q` is the u16 at the start of a 64-B head block.
 inline aie::vector<bf16, 16> rms16_plane4(const uint16_t* q) {
-    float f[16];
-    for (int j = 0; j < 16; j++) f[j] = (float)q[2 * j] * RMS_STEP16;
-    aie::accum<accfloat, 16> acc;
-    acc.from_vector(aie::load_v<16>(f));
-    return acc.to_vector<bf16>();
+    return flm::tq4::rms16_plane4<geom>(q, RMS_STEP16);
 }
 
 /// One source byte (two 4-bit codes: low nibble = even dim) as the two bf16
-/// centroids it expands to, packed low half first.  The destination pair is
-/// always *adjacent* (dims 2b, 2b+1 of the same 8-dim block), so a byte becomes
-/// one 32-bit store and a 16-B destination run becomes one 4-word vector store.
-constexpr uint32_t cb_pair(uint8_t v) {
-    return (uint32_t)CB4_BITS[v & 0xF] | ((uint32_t)CB4_BITS[v >> 4] << 16);
-}
+/// centroids it expands to, packed low half first.
+constexpr uint32_t cb_pair(uint8_t v) { return flm::tq4::cb_pair(v, CB4_BITS); }
 
 /// The 1 KiB byte -> centroid-pair table, built at compile time so it lands in
 /// .rodata: no init code and no reliance on a zeroed .bss (Peano's CDO loader
 /// does not zero it, see the ping/pong selectors in the kernels).
-struct cb_pair_table {
-    uint32_t v[256];
-    constexpr cb_pair_table() : v() {
-        for (int i = 0; i < 256; i++) v[i] = cb_pair((uint8_t)i);
-    }
-};
-inline constexpr cb_pair_table CB4_PAIRS{};
+inline constexpr flm::tq4::cb_pair_table CB4_PAIRS{};
 
-/// 2 KiB of packed codes -> 8 KiB bf16 `[db8][key][dim8]`.
-///
-/// Byte `b` of key `t`'s 8-B group holds dims `16g+2b` (low nibble) and
-/// `16g+2b+1` (high nibble); `db8 = 2g + b/4`. This is the mapping
-/// `/tmp/opencode/m3`'s expand_probe proved byte-exact against the production
-/// `dequant_slots_*`, and it is what makes the LUT path and the codebook
-/// expansion agree.
-///
-/// **Vectorised 2026-12-14.** The first version wrote two 16-bit centroids per
-/// source byte (4096 scalar stores per chunk). The expand is on the critical
-/// path -- the 4-bit plane moves 4x less DDR than the 16-bit slots, so the CT
-/// is compute-bound, and doubling the expand measurably added 257 ms/row at
-/// 8.4k -- while the bytes of a key's half (b = h*4..h*4+4) land in one
-/// contiguous, 16-B-aligned run of the destination. So one uint32 load, four
-/// table lookups and one 16-bit-times-eight vector store replace eight 16-bit
-/// stores; two keys are merged into one native 256-bit store, so a chunk is 256
-/// stores instead of 4096. Measured: 336.9 -> 225.2 ms/row at 8.4k (16-bit
-/// path 193.8), exact-512 still byte-identical.
+/// 2 KiB of packed codes -> 8 KiB bf16 `[db8][key][dim8]` (the K tile).
 __attribute__((noinline)) void expand_codes(const uint8_t* __restrict codes,
                                             bf16* __restrict out) {
-    constexpr int DB16 = DIM / 16;             // 16 groups of 16 dims
-    constexpr int DB8 = DIM / 8;               // 32 groups of 8 dims
-    uint32_t* out32 = (uint32_t*)out;
-    for (int g = 0; g < DB16; g++) {
-        for (int t = 0; t < 16; t += 2) {
-            const uint8_t* key = codes + g * (16 * 8) + t * 8;
-            for (int h = 0; h < 2; h++) {
-                const uint32_t s0 = *(const uint32_t*)(key + h * 4);
-                const uint32_t s1 = *(const uint32_t*)(key + 8 + h * 4);
-                // Two keys' 8 dims are contiguous in the destination, so this
-                // is one 256-bit (8-word) store -- the native vector width.
-                const aie::vector<uint32_t, 8> w(
-                    CB4_PAIRS.v[s0 & 0xFF], CB4_PAIRS.v[(s0 >> 8) & 0xFF],
-                    CB4_PAIRS.v[(s0 >> 16) & 0xFF], CB4_PAIRS.v[s0 >> 24],
-                    CB4_PAIRS.v[s1 & 0xFF], CB4_PAIRS.v[(s1 >> 8) & 0xFF],
-                    CB4_PAIRS.v[(s1 >> 16) & 0xFF], CB4_PAIRS.v[s1 >> 24]);
-                aie::store_v(out32 + (2 * g + h) * (int)(16 * 8 / 2) + t * 4, w);
-            }
-        }
-    }
+    FLM_TQ4_EXPAND_CODES(geom, codes, out, CB4_PAIRS.v);
 }
 
-/// 2 KiB of packed codes -> 8 KiB bf16 in the **V tile layout**.
-///
-/// `expand_codes` above writes the K tile, `[db8=32][key=16][8 dims]`, which is
-/// what `_attn_qk` walks: it transposes keys 0..7 and 8..15 of one dim block.
-/// `attn_fv` does not -- it walks v in half-chunk planes,
-/// `[half=2][db8=32][key=8][8 dims]`, with the key half at `+size_B*colQ`, and
-/// `attn_kv` accumulated into the same y as the 16-bit path.  That is the
-/// layout the V4 memtile's `v_order` produces and the one the one-CT scoring
-/// probe's `expand_v_tile_` writes; feeding it `expand_codes`' K order instead
-/// pairs each output dim block with the wrong source block *and* the wrong key
-/// half, which reads as an attenuated, directionless attention output (layer 3
-/// h2 rms 0.2409 against V4's 0.3398, cosine 0.9933).
-///
-/// Byte `b` of key `t`'s 8-B group holds dims `16g+2b` (low nibble) and
-/// `16g+2b+1` (high nibble); head 0's keys 0..7 fill the first half, keys 8..15
-/// the second.
+/// 2 KiB of packed codes -> 8 KiB bf16 in the **V tile layout**
+/// `[half][db8][key8][8]` -- see flm::tq4::expand_codes_v.
 __attribute__((noinline)) void expand_codes_v(const uint8_t* __restrict codes,
                                               bf16* __restrict out) {
-    constexpr int DB16 = DIM / 16;             // 16 groups of 16 dims
-    constexpr int HALF32 = (DIM / 8) * 32;     // 1024 words: keys 0..7 of a half
-    uint32_t* out32 = (uint32_t*)out;
-    for (int g = 0; g < DB16; g++) {
-        for (int t = 0; t < 16; t += 2) {
-            const uint8_t* key = codes + g * (16 * 8) + t * 8;
-            const int half = t >> 3;
-            const int k8 = t & 7;
-            for (int h = 0; h < 2; h++) {
-                const uint32_t s0 = *(const uint32_t*)(key + h * 4);
-                const uint32_t s1 = *(const uint32_t*)(key + 8 + h * 4);
-                // Same 256-bit store as the K form; keys t and t+1 always land
-                // in one half here because the loop steps two at a time.
-                const aie::vector<uint32_t, 8> w(
-                    CB4_PAIRS.v[s0 & 0xFF], CB4_PAIRS.v[(s0 >> 8) & 0xFF],
-                    CB4_PAIRS.v[(s0 >> 16) & 0xFF], CB4_PAIRS.v[s0 >> 24],
-                    CB4_PAIRS.v[s1 & 0xFF], CB4_PAIRS.v[(s1 >> 8) & 0xFF],
-                    CB4_PAIRS.v[(s1 >> 16) & 0xFF], CB4_PAIRS.v[s1 >> 24]);
-                // 8 dims each at bf16 index half*2048 + (2g+h)*64 + k8*8, i.e.
-                // the word index half*1024 + (2g+h)*32 + k8*4.
-                aie::store_v(out32 + half * HALF32 + (2 * g + h) * (8 * 8 / 2) +
-                                 k8 * 4,
-                             w);
-            }
-        }
-    }
+    FLM_TQ4_EXPAND_CODES_V(geom, codes, out, CB4_PAIRS.v);
 }
 
 /// Pack one 256-dim bf16 row into 128 B of codes + its u16 rms.
@@ -475,19 +256,8 @@ __attribute__((noinline)) void expand_codes_v(const uint8_t* __restrict codes,
 inline void pack_row_plane4(const bf16* row, uint8_t* codes128,
                             uint16_t* rms_slot) {
     static float w[DIM];
-    float ss = 0.0f;
-    for (int c = 0; c < DIM; ++c) {
-        w[c] = (float)row[c];
-        ss += w[c] * w[c];
-    }
-    const float rms = ss > 0.0f ? 1.0f / flm_rsqrt(ss * (1.0f / (float)DIM)) : 0.0f;
-    const float inv = rms > 0.0f ? 1.0f / rms : 0.0f;
-    for (int c = 0; c < DIM; ++c) w[c] *= inv;
-    to_domain(w, DIM, 0x1234u);
-    *rms_slot = rms_to_q16(rms);
-    for (int c = 0; c < DIM / 2; ++c)
-        codes128[c] = (uint8_t)(nearest_code(w[2 * c]) |
-                                (nearest_code(w[2 * c + 1]) << 4));
+    FLM_TQ4_PACK_ROW_PLANE4(geom, row, codes128, rms_slot, w, 0x1234u,
+                           INV_SQRT_DIM, CB4);
 }
 
 #endif  // PLANE4_KV

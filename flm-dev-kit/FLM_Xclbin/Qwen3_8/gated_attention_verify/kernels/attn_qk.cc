@@ -362,9 +362,8 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
         for (int h = 0; h < Q_HEADS_PER_CU; h++) {
 #if defined(TQ4_KV) || defined(PLANE4_KV)
             // Scores come out of a codebook-only K tile; fold the key rms in
-            // before the softmax. One bf16 multiply per score, and the same
-            // rounding the old per-dimension dequant already had.
-            out[h] = aie::mul(out[h], rms).template to_vector<bf16>(0);
+            // before the softmax (shared helper, see tq4_aie.h).
+            out[h] = tq4aie::scale_scores_by_rms(out[h], rms);
 #endif
             aie::vector<bf16, 16> vec = update(m + h, c + h, out[h], mask, is_first);
             aie::store_v(pY1, vec);

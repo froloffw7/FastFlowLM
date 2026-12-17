@@ -8,6 +8,10 @@
 #if defined(TQ4_KV) || defined(PLANE4_KV)
 #include "tq4_aie.h"
 #endif
+// Shared geometry (rope_geometry) for every build. In a TQ4/plane4 build the
+// adapter above already included it; in the plain bf16 build this is the only
+// include and no packer is instantiated.
+#include "tq4_aie_common.h"
 
 #ifdef HAS_QK_NORM
 ///@brief pseduo rms norm: y = x * w
@@ -88,9 +92,13 @@ void apply_rope(
     bf16 *restrict sin_val
 ) {
     constexpr int vector_size = 16;
-    const int DH_2 = ROPE_DIM / 2;
-    constexpr int F = DH_2 / vector_size;
-    constexpr int remaining_F = (ROPE_BY_PASS) / vector_size;
+    // Partial RoPE: the rotation spans [0, ROPE_DIM), the tail is copied. The
+    // codec domain transform (rotate_row_f32/pack_row_*) is a separate,
+    // full-DH WHT applied afterwards -- see tq4_aie_common.h.
+    using rope_geom = flm::tq4::rope_geometry<DH, ROPE_DIM, vector_size>;
+    const int DH_2 = rope_geom::ROTARY_HALF;
+    constexpr int F = rope_geom::ROTARY_VECS;
+    constexpr int remaining_F = rope_geom::BYPASS_VECS;
     bf16 *it_y_p1 = y;
     bf16 *it_y_p2 = y + DH_2;
     bf16 *it_x_p1 = x;
@@ -148,23 +156,25 @@ void pseduo_rope_kv(
     bf16 *q_norm_weight = rope_w + L_TOKENS * ROPE_DIM;
     bf16 *k_norm_weight = rope_w + L_TOKENS * ROPE_DIM + DH;
     #endif
-    const int DH_2 = ROPE_DIM / 2;
+    const int DH_2 = flm::tq4::rope_geometry<DH, ROPE_DIM>::ROTARY_HALF;
 #if defined(PLANE4_KV)
     // The pass buffer: [0, 2048) bf16 rotated rows (the packing source), then
     // one 2112-B block per column: [2048 B codes][64 B rms]. Codes are 8 keys x
     // 2 heads x 128 B (key t at +t*256, head h%2 at +128); the column's rms
     // block is two 32-B head slots, each 8 keys x 4-byte slot (t at +t*4), with
     // the u16 in the slot's low half. See tq4_plane4.hpp.
-    constexpr int P4_BF16_BYTES = NUM_KV_HEADS * DH * 2;        // 2048
+    using geom = tq4aie::geom;
+    constexpr int P4_BF16_BYTES = NUM_KV_HEADS * geom::DH * 2;        // 2048
     // Plane4 pass buffer, one col block per column so the shim can read
     // codes+rms with a SINGLE transfer (the plane's chunk order):
     //   [0, 2048)                 bf16 rotated rows (packing source)
     //   [2048 + c*2112, +2048)    col c codes (8 keys x 2 heads x 128 B)
     //   [2048 + c*2112 + 2048, +64) col c rms, 4-B slots [head][8 keys]
     constexpr int P4_CODES_OFF = P4_BF16_BYTES;                 // 2048
-    constexpr int P4_COL_BYTES = L_TOKENS * DH + 2 * L_TOKENS * 4;   // 2112
-    constexpr int P4_COL_CODE_BYTES = L_TOKENS * DH;           // 2048
-    constexpr int P4_RMS_HEAD_BYTES = L_TOKENS * 4;            // 32
+    constexpr int P4_COL_BYTES = geom::L_ROWS * geom::DH +
+                                 2 * geom::L_ROWS * geom::RMS_SLOT_BYTES;  // 2112
+    constexpr int P4_COL_CODE_BYTES = geom::L_ROWS * geom::DH;  // 2048
+    constexpr int P4_RMS_HEAD_BYTES = geom::L_ROWS * geom::RMS_SLOT_BYTES;  // 32
 #endif
 
     bf16* cos_val = it_rope;
@@ -205,13 +215,15 @@ void pseduo_rope_kv(
         const int hi = h % 2;
         const int base = P4_CODES_OFF + col * P4_COL_BYTES;
         tq4aie::pack_row_plane4(
-            k + h * DH, kb + base + t * 256 + hi * 128,
+            k + h * DH, kb + base + t * geom::DH + hi * (geom::DH / 2),
             reinterpret_cast<uint16_t*>(kb + base + P4_COL_CODE_BYTES +
-                                        hi * P4_RMS_HEAD_BYTES + t * 4));
+                                        hi * P4_RMS_HEAD_BYTES +
+                                        t * geom::RMS_SLOT_BYTES));
         tq4aie::pack_row_plane4(
-            v + h * DH, vb + base + t * 256 + hi * 128,
+            v + h * DH, vb + base + t * geom::DH + hi * (geom::DH / 2),
             reinterpret_cast<uint16_t*>(vb + base + P4_COL_CODE_BYTES +
-                                        hi * P4_RMS_HEAD_BYTES + t * 4));
+                                        hi * P4_RMS_HEAD_BYTES +
+                                        t * geom::RMS_SLOT_BYTES));
     }
 #endif
 }
@@ -235,7 +247,7 @@ void pseduo_rope_q(
     bf16 *q_norm_weight = rope_w + L_TOKENS * ROPE_DIM;
     bf16 *k_norm_weight = rope_w + L_TOKENS * ROPE_DIM + DH;
     #endif
-    const int DH_2 = ROPE_DIM / 2;
+    const int DH_2 = flm::tq4::rope_geometry<DH, ROPE_DIM>::ROTARY_HALF;
 
     bf16* cos_val = it_rope;
     bf16* sin_val = it_rope + ROPE_DIM / 2;

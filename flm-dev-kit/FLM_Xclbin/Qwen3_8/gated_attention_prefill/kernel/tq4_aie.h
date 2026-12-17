@@ -2,16 +2,14 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file kernel/tq4_aie.h
-/// \brief 4-bit TurboQuant primitives for the prefill attention kernel.
+/// \brief Qwen3.8 prefill adapter over the shared TQ4 AIE primitives.
 ///
-/// The scalar twin of `verify/npu/tq4.hpp` (gated there against `tq_sim`):
-/// dequantise a packed key with a 16-entry codebook, rotate a q row into the
-/// stored domain, and scale the score columns by the per-key RMS. No WHT runs
-/// per key; the two WHTs are per q row.
-///
-/// Scalar first: correctness before the LUT16/vector version. `aie::lut` +
-/// `aie::parallel_lookup` (AIE2 LUT16) is the intended fast path for
-/// `unpack()`.
+/// The geometry-independent primitives (domain transform, LUT init, inverse
+/// transform, unpack/scale) come from common/kernel/tq4_aie_common.h. The
+/// prefill-only slot dequantisers stay here: the prefill streams 16-bit slots
+/// whose K rms is 12-bit and whose V carries a 5-bit code + 11-bit rms folded
+/// into the value, while the verify kernels use the packed plane / 4-bit slot
+/// layout. See the common header for the geometry and partial-RoPE contract.
 #ifndef __TQ4_AIE_H__
 #define __TQ4_AIE_H__
 
@@ -22,40 +20,29 @@
 #include "common.h"
 #include <stdint.h>
 
+#include "tq4_aie_common.h"
+
 namespace tq4aie {
 
 constexpr int DIM = 256;   ///< head_dim of the full-attention layers
 /// 1/sqrt(DIM); a constant because AIE C++ has no libm sqrtf here.
 constexpr float INV_SQRT_DIM = 0.0625f;
 
-inline uint32_t lcg(uint32_t& s) {
-    s = s * 1664525u + 1013904223u;
-    return s;
-}
+/// Qwen3.8 codec geometry: DH=256, KEYS=16, DB=8, L_TOKENS=8, 4-B rms slot.
+using geom = flm::tq4::geometry<DIM, 16, 8, 8, 4>;
+static_assert(geom::INV_SQRT == INV_SQRT_DIM, "INV_SQRT_DIM must match the geometry");
 
-inline void wht(float* a, int n) {
-    for (int len = 1; len < n; len <<= 1) {
-        for (int i = 0; i < n; i += len << 1) {
-            for (int j = 0; j < len; ++j) {
-                const float u = a[i + j], v = a[i + j + len];
-                a[i + j] = u + v;
-                a[i + j + len] = u - v;
-            }
-        }
-    }
-}
+inline uint32_t lcg(uint32_t& s) { return flm::tq4::lcg(s); }
+
+inline void wht(float* a, int n) { flm::tq4::wht(a, n); }
 
 inline void apply_signs(float* a, int n, uint32_t seed) {
-    uint32_t s = seed;
-    for (int i = 0; i < n; ++i)
-        if (lcg(s) & 0x80000000u) a[i] = -a[i];
+    flm::tq4::apply_signs(a, n, seed);
 }
 
 /// g = (signs, WHT, 1/sqrt(n)), the domain the centroids are stored in.
 inline void to_domain(float* a, int n, uint32_t seed) {
-    apply_signs(a, n, seed);
-    wht(a, n);
-    for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
+    flm::tq4::to_domain(a, n, seed, INV_SQRT_DIM);
 }
 
 /// Lloyd-Max 4-bit codebook, N(0,1); constant per model.  Stored as bf16 bit
@@ -89,10 +76,7 @@ constexpr float RMS_STEP_V = 16.0f / 2047.0f;
 /// the other half of the four-way gather.  The two tables must sit in
 /// different banks; the IRON side places them there (`mem_bank` 0 and 3).
 inline void init_lut(uint16_t* ab, uint16_t* cd) {
-    for (int i = 0; i < 16; i++) {
-        ab[i] = ab[i + 16] = CB4_BITS[i];
-        cd[i] = cd[i + 16] = CB4_BITS[i];
-    }
+    flm::tq4::init_lut(ab, cd, CB4_BITS);
 }
 
 /// Element-wise in-place dequant of `n` slots (n a multiple of 32).
@@ -187,79 +171,27 @@ __attribute__((noinline)) void dequant_slots_v(bf16* buf, int n,
 }
 
 /// f = g^-1 = (WHT, 1/sqrt(n), signs).
-///
-/// Standalone reference; the kernel's row-wise inverse is from_domain_rows()
-/// below, which maps the transform through the blocked y/o layout instead of
-/// assuming contiguous 256-float rows.
 __attribute__((noinline)) void from_domain(float* a, int n, uint32_t seed) {
-    wht(a, n);
+    flm::tq4::wht(a, n);
     for (int i = 0; i < n; ++i) a[i] *= INV_SQRT_DIM;
-    apply_signs(a, n, seed);
+    flm::tq4::apply_signs(a, n, seed);
 }
 
 /// Inverse transform for one logical row of the attention `y`/`o` buffer.
-///
-/// `y` is NOT plain [row][dim]: the kernel's o path stores it as 8x8 blocks,
-/// `y[o_col*64 + r*8 + c]` being row `r`, dimension `o_col*8 + c` (that is what
-/// `scale_div_aie` consumes: eight rows of eight dimensions, with l[0..7]).
-/// A contiguous 256-float WHT would therefore mix eight different query rows,
-/// so the butterflies are mapped through the layout:
-///   - len 1/2/4 stay inside one 8-dim block (contiguous),
-///   - len 8..128 pair blocks, which are 64 floats apart.
-/// The scale and the sign pattern are still applied in natural dimension order.
+/// See FLM_TQ4_FROM_DOMAIN_ROWS in the common header: y is stored as 8x8
+/// blocks and the butterflies are mapped through that layout.
 inline void from_domain_rows(float* y, int rows, int n, uint32_t seed) {
-    for (int r = 0; r < rows; ++r) {
-        float* base = y + (r >> 3) * 8 * n + (r & 7) * 8;
-
-        // len = 1, 2, 4: an 8-point WHT inside every dimension block.
-        for (int q = 0; q < n / 8; ++q) {
-            float* a = base + q * 64;
-            for (int len = 1; len < 8; len <<= 1)
-                for (int i = 0; i < 8; i += len << 1)
-                    for (int j = 0; j < len; ++j) {
-                        const float u = a[i + j], v = a[i + j + len];
-                        a[i + j] = u + v;
-                        a[i + j + len] = u - v;
-                    }
-        }
-
-        // len = 8 .. n/2: butterflies across dimension blocks (64 floats/block).
-        for (int len = 8; len < n; len <<= 1) {
-            const int blk = len >> 3;
-            for (int q = 0; q < n / 8; q += blk << 1)
-                for (int j = 0; j < blk; ++j) {
-                    float* a = base + (q + j) * 64;
-                    float* b = base + (q + j + blk) * 64;
-                    for (int c = 0; c < 8; ++c) {
-                        const float u = a[c], v = b[c];
-                        a[c] = u + v;
-                        b[c] = u - v;
-                    }
-                }
-        }
-
-        for (int d = 0; d < n; ++d)
-            base[(d >> 3) * 64 + (d & 7)] *= INV_SQRT_DIM;
-        uint32_t s = seed;
-        for (int d = 0; d < n; ++d)
-            if (lcg(s) & 0x80000000u) {
-                float* p = base + (d >> 3) * 64 + (d & 7);
-                *p = -*p;
-            }
-    }
+    FLM_TQ4_FROM_DOMAIN_ROWS(y, rows, n, seed, INV_SQRT_DIM);
 }
 
 /// Packed indices -> centroids, still in the rotated domain.
 inline void unpack(const uint8_t* packed, int n, const bf16* lut, float* out) {
-    for (int i = 0; i < n; ++i)
-        out[i] = (float)lut[(packed[i >> 1] >> (4 * (i & 1))) & 0xF];
+    flm::tq4::unpack(packed, n, lut, out);
 }
 
 /// s[i][j] *= rms[j]: the per-key RMS the score needs in the rotated domain.
 inline void scale_scores(float* s, int lq, int lk, const float* rms) {
-    for (int i = 0; i < lq; ++i)
-        for (int j = 0; j < lk; ++j)
-            s[i * lk + j] *= rms[j];
+    flm::tq4::scale_scores(s, lq, lk, rms);
 }
 
 } // namespace tq4aie
