@@ -627,6 +627,7 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `attention_layer.xclbin` | `xclbins-Qwen3_8_gated_attention_verify` | Peano |
 | `attention_layer_plane4.xclbin` | `xclbins-Qwen3_8_gated_attention_verify_plane4` | Peano |
 | `attention_prefill.xclbin` | `xclbins-Qwen3_8_gated_attention_prefill` | Peano |
+| `attention_prefill_headpar.xclbin` | `xclbins-Qwen3_8_gated_attention_prefill_headpar` | Peano |
 | `attention_prefill_lq8.xclbin` | `xclbins-Qwen3_8_gated_attention_prefill_lq8` | Peano |
 | `conv.xclbin` | `xclbins-Qwen3_8_conv1d_prefill` | Peano |
 | `GateDeltaNet_prefill.xclbin` | `xclbins-Qwen3_8_gate_delta_net_prefill` | Peano |
