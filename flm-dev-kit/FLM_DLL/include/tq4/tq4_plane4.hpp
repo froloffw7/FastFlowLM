@@ -57,6 +57,8 @@ struct plane4_layout {
     static constexpr int HEADS_PER_COL_I = HEADS_PER_COL_;
     static constexpr int NUM_COLS = KV_HEADS_ / HEADS_PER_COL_;
 
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH_ > 0 && (DH_ % 2) == 0,
                   "plane4: head_dim must be a positive even number");
     static_assert(KV_HEADS_ > 0 &&
@@ -195,6 +197,8 @@ using plane4_format =
 template <int DH>
 inline float pack_row4_scalar(const float* v, uint32_t seed, const float* cb,
                               uint8_t* codes, uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     const float rms = pack(v, DH, 4, seed, cb, codes);
     *rms_slot = rms_to_q16(rms);
     return rms;
@@ -206,6 +210,8 @@ template <int DH>
 inline float pack_row4_bf16_scalar(const uint16_t* v, uint32_t seed,
                                    const float* cb, uint8_t* codes,
                                    uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     float tmp[DH];
     for (int d = 0; d < DH; ++d) tmp[d] = bf16_bits_to_float(v[d]);
     return pack_row4_scalar<DH>(tmp, seed, cb, codes, rms_slot);
@@ -217,6 +223,8 @@ template <int DH>
 inline void unpack_row4_scalar(const uint8_t* codes, uint16_t rms,
                                const float* cb, float* out,
                                float* rms_out = nullptr) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     for (int d = 0; d < DH; ++d)
         out[d] = cb[(codes[d >> 1] >> (4 * (d & 1))) & 0xF];
     from_domain(out, DH, SEED);
@@ -232,6 +240,8 @@ template <int DH>
 inline void unpack_row4_bf16_scalar(const uint8_t* codes, uint16_t rms,
                                     const float* cb, uint16_t* out,
                                     float* rms_out = nullptr) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     float tmp[DH];
     unpack_row4_scalar<DH>(codes, rms, cb, tmp, rms_out);
     for (int d = 0; d < DH; ++d)
@@ -446,6 +456,8 @@ template <int N, bool FROM_BF16>
 inline float pack_row4_impl(const void* v, uint32_t seed, const float* cb,
                             uint8_t* codes, uint16_t* rms_slot) {
     constexpr int DH = N * 16;
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH == 128 || DH == 256,
                   "AVX-512 row codec expects DH 128 or 256");
     __m512 x[N];
@@ -527,6 +539,8 @@ template <int N>
 inline float unpack_regs(const uint8_t* codes, uint16_t rms, const float* cb,
                          __m512 (&x)[N]) {
     constexpr int DH = N * 16;
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH == 128 || DH == 256,
                   "AVX-512 row codec expects DH 128 or 256");
     const __m512 lut = _mm512_loadu_ps(cb);
@@ -563,6 +577,8 @@ inline float unpack_regs(const uint8_t* codes, uint16_t rms, const float* cb,
 template <int DH>
 inline float pack_row4_avx512(const float* v, uint32_t seed, const float* cb,
                               uint8_t* codes, uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH == 128 || DH == 256,
                   "AVX-512 row codec expects DH 128 or 256");
     return avx512_detail::pack_row4_impl<DH / 16, false>(
@@ -574,6 +590,8 @@ template <int DH>
 inline float pack_row4_bf16_avx512(const uint16_t* v, uint32_t seed,
                                    const float* cb, uint8_t* codes,
                                    uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH == 128 || DH == 256,
                   "AVX-512 row codec expects DH 128 or 256");
     return avx512_detail::pack_row4_impl<DH / 16, true>(
@@ -585,6 +603,8 @@ template <int DH>
 inline void unpack_row4_avx512(const uint8_t* codes, uint16_t rms,
                                const float* cb, float* out,
                                float* rms_out = nullptr) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH == 128 || DH == 256,
                   "AVX-512 row codec expects DH 128 or 256");
     __m512 x[DH / 16];
@@ -602,6 +622,8 @@ template <int DH>
 inline void unpack_row4_bf16_avx512(const uint8_t* codes, uint16_t rms,
                                     const float* cb, uint16_t* out,
                                     float* rms_out = nullptr) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     static_assert(DH == 128 || DH == 256,
                   "AVX-512 row codec expects DH 128 or 256");
     __m512 x[DH / 16];
@@ -621,6 +643,8 @@ inline void unpack_row4_bf16_avx512(const uint8_t* codes, uint16_t rms,
 template <int DH>
 inline float pack_row_k4(const float* v, uint32_t seed, const float* cb,
                          uint8_t* codes, uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     if constexpr (DH == 128 || DH == 256)
         return pack_row4_avx512<DH>(v, seed, cb, codes, rms_slot);
@@ -632,6 +656,8 @@ inline float pack_row_k4(const float* v, uint32_t seed, const float* cb,
 template <int DH>
 inline float pack_row_v4(const float* v, uint32_t seed, const float* cb,
                          uint8_t* codes, uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     return pack_row_k4<DH>(v, seed, cb, codes, rms_slot);
 }
 
@@ -640,6 +666,8 @@ template <int DH>
 inline float pack_row_k4_bf16(const uint16_t* v, uint32_t seed,
                               const float* cb, uint8_t* codes,
                               uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     if constexpr (DH == 128 || DH == 256)
         return pack_row4_bf16_avx512<DH>(v, seed, cb, codes, rms_slot);
@@ -652,6 +680,8 @@ template <int DH>
 inline float pack_row_v4_bf16(const uint16_t* v, uint32_t seed,
                               const float* cb, uint8_t* codes,
                               uint16_t* rms_slot) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
     return pack_row_k4_bf16<DH>(v, seed, cb, codes, rms_slot);
 }
 
@@ -660,6 +690,8 @@ inline float pack_row_v4_bf16(const uint16_t* v, uint32_t seed,
 template <int DH>
 inline void unpack_row4(const uint8_t* codes, uint16_t rms, const float* cb,
                         float* out, float* rms_out = nullptr) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     if constexpr (DH == 128 || DH == 256) {
         unpack_row4_avx512<DH>(codes, rms, cb, out, rms_out);
@@ -674,6 +706,8 @@ template <int DH>
 inline void unpack_row4_bf16(const uint8_t* codes, uint16_t rms,
                              const float* cb, uint16_t* out,
                              float* rms_out = nullptr) {
+    static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+                  "plane4 requires power-of-two DH <= MAX_DIM");
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     if constexpr (DH == 128 || DH == 256) {
         unpack_row4_bf16_avx512<DH>(codes, rms, cb, out, rms_out);

@@ -142,6 +142,7 @@ inline uint16_t rms_to_q16(float rms) {
     // production value unless the same env is built into the kernel.
     if (const char* e = std::getenv("FLM_PLANE4_HOST_RMS_SCALE"))
         rms *= std::strtof(e, nullptr);
+    if (!std::isfinite(rms) || rms <= 0.0f) return 0;
     long q = std::lround(rms / RMS_STEP);
     if (q < 0) q = 0;
     if (q > 65535) q = 65535;

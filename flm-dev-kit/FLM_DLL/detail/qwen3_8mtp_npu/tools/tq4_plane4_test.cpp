@@ -1828,6 +1828,88 @@ void test_geometry_avx512_cross(const char* label) {
 #endif
 }
 
+template <int DH>
+void test_scalar_fallback_small_dh(const char* label) {
+    static_assert(DH == 32 || DH == 64,
+                  "small-DH scalar fallback test expects DH 32 or 64");
+    const float* cb = flm::tq4::CB;
+    const uint32_t seed = flm::tq4::SEED;
+    int cases = 0, pack_bad = 0, unpack_bad = 0, bf16_bad = 0;
+
+    auto check_case = [&](const float* v) {
+        ++cases;
+        uint8_t cs[DH / 2], ck[DH / 2], cv[DH / 2];
+        uint16_t qs = 0, qk = 0, qv = 0;
+        const float rs =
+            flm::tq4::pack_row4_scalar<DH>(v, seed, cb, cs, &qs);
+        const float rk = flm::tq4::pack_row_k4<DH>(v, seed, cb, ck, &qk);
+        const float rv = flm::tq4::pack_row_v4<DH>(v, seed, cb, cv, &qv);
+        if (std::memcmp(cs, ck, sizeof(cs)) != 0 || qs != qk || rs != rk ||
+            std::memcmp(cs, cv, sizeof(cs)) != 0 || qs != qv || rs != rv)
+            ++pack_bad;
+
+        float os[DH], op[DH];
+        float ros = -1.0f, rop = -2.0f;
+        flm::tq4::unpack_row4_scalar<DH>(cs, qs, cb, os, &ros);
+        flm::tq4::unpack_row4<DH>(cs, qs, cb, op, &rop);
+        if (std::memcmp(os, op, sizeof(os)) != 0 || ros != rop)
+            ++unpack_bad;
+
+        uint16_t bits[DH], osb[DH], opb[DH];
+        for (int d = 0; d < DH; ++d)
+            bits[d] = flm::tq4::float_to_bf16_bits(v[d]);
+        uint8_t cbs[DH / 2], cbk[DH / 2], cbv[DH / 2];
+        uint16_t qbs = 0, qbk = 0, qbv = 0;
+        (void)flm::tq4::pack_row4_bf16_scalar<DH>(bits, seed, cb, cbs, &qbs);
+        (void)flm::tq4::pack_row_k4_bf16<DH>(bits, seed, cb, cbk, &qbk);
+        (void)flm::tq4::pack_row_v4_bf16<DH>(bits, seed, cb, cbv, &qbv);
+        if (std::memcmp(cbs, cbk, sizeof(cbs)) != 0 || qbs != qbk ||
+            std::memcmp(cbs, cbv, sizeof(cbs)) != 0 || qbs != qbv)
+            ++bf16_bad;
+        float rosb = -3.0f, ropb = -4.0f;
+        flm::tq4::unpack_row4_bf16_scalar<DH>(cs, qs, cb, osb, &rosb);
+        flm::tq4::unpack_row4_bf16<DH>(cs, qs, cb, opb, &ropb);
+        if (std::memcmp(osb, opb, sizeof(osb)) != 0 || rosb != ropb)
+            ++bf16_bad;
+    };
+
+    float v[DH];
+    std::fill(v, v + DH, 0.0f);
+    check_case(v);
+    std::fill(v, v + DH, 1e-9f);
+    check_case(v);
+    std::fill(v, v + DH, -1.5f);
+    check_case(v);
+    for (int d = 0; d < DH; ++d) v[d] = (d & 1) ? -2.0f : 2.0f;
+    check_case(v);
+    std::mt19937 rng(4242 + DH);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int it = 0; it < 32; ++it) {
+        const float scale = (it % 3 == 0)   ? 0.05f
+                            : (it % 3 == 1) ? 1.0f
+                                            : 8.0f;
+        for (int d = 0; d < DH; ++d) v[d] = nd(rng) * scale;
+        if (it & 1)
+            for (int d = 0; d < DH; ++d) v[d] = (float)(bf16)v[d];
+        check_case(v);
+    }
+
+    check(pack_bad == 0,
+          "%s: scalar fallback pack_row_k4/v4 differs from scalar in %d/%d "
+          "cases",
+          label, pack_bad, cases);
+    check(unpack_bad == 0,
+          "%s: scalar fallback unpack_row4 differs from scalar in %d/%d "
+          "cases",
+          label, unpack_bad, cases);
+    check(bf16_bad == 0,
+          "%s: scalar fallback bf16 codec differs from scalar in %d cases",
+          label, bf16_bad);
+    std::printf("  %s: %d cases scalar fallback byte-exact (f32 + bf16 "
+                "pack/unpack)\n",
+                label, cases);
+}
+
 template <int DH, int KVH>
 void bench_geometry_avx512(const char* label) {
     (void)KVH;
@@ -1963,6 +2045,10 @@ int main() {
     run_geometry<256, 2>("Qwen4 256x2", 264, 1);
     run_geometry<128, 2>("synthetic 128x2", 136, 1);
     run_geometry<128, 4>("synthetic 128x4", 272, 2);
+
+    section("Scalar fallback for DH = 32 and DH = 64");
+    test_scalar_fallback_small_dh<32>("DH=32");
+    test_scalar_fallback_small_dh<64>("DH=64");
 
     section("AVX-512 row-codec micro-benchmark (ns/row)");
     bench_geometry_avx512<256, 4>("Qwen3.8 256x4");

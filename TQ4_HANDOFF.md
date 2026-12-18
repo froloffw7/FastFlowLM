@@ -1592,3 +1592,48 @@ fallback; формат, RTP, xclbin и флаги не менялись. Оди�
 `2 + 2 is 4.` + `BANANA` (md5 `ed1944cda868c1cca98395f85c42c85e`),
 `paris` → `Paris` (md5 `e20d37a5d7fcc4c35be6fc18a8e71bfa`); после прогона
 процессов `flm-real`/`flm serve` нет.
+
+## Session 20 (2026-12-18): AVX-512 audit polish + permanent `~/flm-tq4`
+
+Commit `TQ4 common: validate plane4 DH and handle non-finite RMS` (code,
+test, handoff, results). Format, RTP and kernel artifacts unchanged; no
+existing xclbin/RTP was modified.
+
+- **`tq4/tq4_plane4.hpp`.** Added
+  `static_assert(DH > 0 && (DH & (DH - 1)) == 0 && DH <= MAX_DIM,
+  "plane4 requires power-of-two DH <= MAX_DIM")` to `plane4_layout` and all
+  templated `pack_row4*` / `unpack_row4*` codecs (scalar, AVX-512, bf16,
+  generic dispatch; 17 sites). `plane4_layout<48, 4>` now fails at compile
+  time with the expected message instead of indexing past `wht()`.
+- **`tq4/tq4.hpp`.** `rms_to_q16` returns 0 for non-finite (`NaN`/`Inf`) or
+  non-positive RMS before `std::lround`; checked NaN, +/-Inf, negative, 0.
+- **`tq4_plane4_test.cpp`.** Added scalar fallback test for `DH=32` and
+  `DH=64` (36 cases each, f32 + bf16 pack/unpack byte-exact vs explicit
+  scalar; `M2 GATE: PASS` both with AVX-512 flags and without).
+- **Builds/gates.** Clean `FLM_USE_HRX=1 make -j8 CXX=g++-15`:
+  `libqwen3_8mtp_npu.so` md5 `e66d0981855857fa8233be65233df1a6`,
+  `libqwen4_moe_npu.so` md5 `b0cb86a833beac222652ba4bd402718d`;
+  `devkit_check.py` → `ok`.
+- **Cleanup.** Removed `/tmp/opencode/flm_*` sandboxes, three untracked
+  `gated_attention_verify/iron/probe_*_aie.py` scripts and `strace.sh`;
+  preserved `src/xclbins/Qwen3.8-27B-NPU2/attention_prefill_lq8.xclbin`.
+- **Kernel.** With `MLIR_AIE_DIR`/`PEANO_INSTALL_DIR` and
+  `/tmp/opencode/xrt/root/usr/bin/xclbinutil`, rebuilt
+  `Qwen3_8/gated_attention_prefill_headpar` (`MODEL_TYPE=headpar bitstream`)
+  and copied `attn.xclbin` (md5 `dc9acf4fac05c378362f45ccd77c6bd8`, 192,042 B)
+  to `src/xclbins/Qwen3.8-27B-NPU2/attention_prefill_headpar.xclbin`.
+- **Permanent package `~/flm-tq4`.** `bin/flm` = fresh `src/build/flm`
+  (md5 `21cc5a68f35d3956dd1c15771ca897d9`) + `bin/flm-wrapper.sh`; `lib/` =
+  fresh `libqwen3_8mtp_npu.so` and `libqwen4_moe_npu.so`;
+  `xclbins -> .../src/xclbins`; executable `run-tq4.sh` defaults
+  `FLM_TQ4`, `FLM_TQ4_VERIFY`, `FLM_TQ4_PREFILL_BF16`, `FLM_TQ4_PLANE4`
+  to 1 and overrides the prebuilt engine libs through `LD_LIBRARY_PATH`.
+- **Smoke (`$HOME/flm-tq4/run-tq4.sh`, logs `/tmp/opencode/s20_smoke.log`).**
+  - `qwen3.8-mtp:27b` (installed tag for the requested `qwen3.8:27b`):
+    load line `attention verify: attention_layer_plane4.xclbin, RTP qk
+    43008, kv 20768`; `17*23` → `391` (prompt 27, completion 4).
+  - `qwen4:35b-a3b` (installed base for the not-downloaded
+    `qwen4-dflash2:35b-a3b`, same fresh `libqwen4_moe_npu.so`): `17*23` →
+    `391` (prompt 38, completion 4).
+  - No `flm-real`/`flm serve`/`run.exe` processes left. Details:
+    `AVX_512_SIMD_AUDIT_ISSUES_FIX_RESULTS.md`.
