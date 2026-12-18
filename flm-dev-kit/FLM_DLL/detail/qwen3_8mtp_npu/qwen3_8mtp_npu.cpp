@@ -1071,11 +1071,31 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
     // right buffer.
     spec_logits_prefill = false;
 
-    // The TQ4 verify core reads packed slots; under FLM_TQ4_PREFILL_BF16 the
-    // prefill left the cache in bf16, so this is where the single lazy pack
-    // happens (to_packed() is O(1) on every later cycle).
-    if (qwen38::tq4::enabled() && qwen38::tq4::verify_tq4())
-        stack.to_packed_attn_caches();
+    // The hybrid attention path needs the bf16 prefill cache; the fused verify
+    // core otherwise reads packed slots. Under FLM_TQ4_PREFILL_BF16 the
+    // prefill left the cache in bf16, so the single lazy pack happens here
+    // (to_packed() is O(1) on every later cycle).
+    const int attn_ctx = stack.attention_cache_len();
+    const bool hybrid = qwen38::uses_hybrid_attn(attn_ctx);
+    if (hybrid &&
+        attn_ctx + (int)q38npu::attn_cache::PREFILL_CHUNK > (int)MAX_L)
+        throw std::runtime_error(
+            "prefill_verify at " + std::to_string(attn_ctx) +
+            " plus a 128-row prefill window would exceed MAX_L (" +
+            std::to_string(MAX_L) + ")");
+    if (qwen38::tq4::enabled()) {
+        if (hybrid) {
+            if (!qwen38::tq4::plane4() && !qwen38::tq4::prefill_bf16())
+                throw std::runtime_error(
+                    "hybrid attention above the decode window requires "
+                    "FLM_TQ4_PREFILL_BF16=1");
+            stack.to_bf16_attn_caches();
+        } else if (qwen38::tq4::verify_tq4()) {
+            stack.to_packed_attn_caches();
+        } else {
+            stack.to_bf16_attn_caches();
+        }
+    }
 
     // Before the batch: once the 48 delta-net layers have folded these tokens
     // there is no way back, because the fold is destructive.
@@ -1841,11 +1861,19 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
     // the slots directly, so the cache stays packed. Under
     // FLM_TQ4_PREFILL_BF16 this is also the single, lazy pack of a cache the
     // prefill left in bf16: to_packed() is O(1) once `packed_` is set.
+    const bool hybrid = qwen38::uses_hybrid_attn(stack.attention_cache_len());
     if (qwen38::tq4::enabled()) {
-        if (qwen38::tq4::verify_tq4())
-            stack.to_packed_attn_caches();
-        else
+        if (hybrid) {
+            if (!qwen38::tq4::plane4() && !qwen38::tq4::prefill_bf16())
+                throw std::runtime_error(
+                    "hybrid attention above the decode window requires "
+                    "FLM_TQ4_PREFILL_BF16=1");
             stack.to_bf16_attn_caches();
+        } else if (qwen38::tq4::verify_tq4()) {
+            stack.to_packed_attn_caches();
+        } else {
+            stack.to_bf16_attn_caches();
+        }
     }
     DPROF_RESET();
     DPROF_B(vpass);

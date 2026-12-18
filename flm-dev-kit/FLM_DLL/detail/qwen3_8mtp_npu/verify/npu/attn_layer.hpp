@@ -862,6 +862,7 @@ public:
                 "npu_attn_layer::append_rows: " + std::to_string(n) +
                 " rows at cursor " + std::to_string(seen_) + " passes MAX_L " +
                 std::to_string(t.MAX_L));
+        const int base_row = seen_;
         // The prefill path calls this once per layer per window with n = L, so
         // it is 16 x L x 2048 conversions and wants the vectorised loop; the
         // verify path's n is 1..4 and takes the same code harmlessly.
@@ -882,16 +883,16 @@ public:
                 for (int h = 0; h < H; h++) {
                     const float rk = qwen38::tq4::pack_row(
                         k + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed, tq4_cb,
-                        (uint8_t*)(cache_.data() + t.k_at(seen_ + r) +
+                        (uint8_t*)(cache_.data() + t.k_at(base_row + r) +
                                    (size_t)h * t.DH));
                     const float rv = qwen38::tq4::pack_row_v(
                         v + (size_t)r * DKV + (size_t)h * t.DH, tq4_seed,
                         tq4_cb,
-                        (uint8_t*)(cache_.data() + t.v_at(seen_ + r) +
+                        (uint8_t*)(cache_.data() + t.v_at(base_row + r) +
                                    (size_t)h * t.DH));
                     static const bool log_rms =
                         std::getenv("FLM_TQ4_LOG") != nullptr;
-                    if (log_rms && seen_ == 0 && r == 0 && h == 0)
+                    if (log_rms && base_row == 0 && r == 0 && h == 0)
                         std::cout << "[tq4] layer " << layer_ << " rms k=" << rk
                                   << " v=" << rv << "\n";
                 }
@@ -904,17 +905,23 @@ public:
             if (packed_) to_bf16();
             if (t.plane4) _ensure_staging();
             for (int r = 0; r < n; r++) {
-                q38simd::f32_to_bf16(cache_.data() + t.k_at(seen_ + r),
+                q38simd::f32_to_bf16(cache_.data() + t.k_at(base_row + r),
                                      k + (size_t)r * DKV, DKV);
-                q38simd::f32_to_bf16(cache_.data() + t.v_at(seen_ + r),
+                q38simd::f32_to_bf16(cache_.data() + t.v_at(base_row + r),
                                      v + (size_t)r * DKV, DKV);
             }
             packed_ = false;
         }
-        cache_.sync_to_device();
+        if (n > 0) {
+            const size_t row_bytes = (size_t)DKV * sizeof(bf16);
+            cache_.sync_range_to_device_exact((size_t)t.k_at(base_row) * sizeof(bf16),
+                                              (size_t)n * row_bytes);
+            cache_.sync_range_to_device_exact((size_t)t.v_at(base_row) * sizeof(bf16),
+                                              (size_t)n * row_bytes);
+        }
         // Publish the packed state only after the BO upload succeeds.
         if (set_packed) packed_ = true;
-        seen_ += n;
+        seen_ = base_row + n;
     }
 
     /// TQ4 phase switches. The prefill core reads slots, the verify/decode

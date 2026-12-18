@@ -28,6 +28,17 @@
 
 namespace qwen38 {
 
+inline bool uses_hybrid_attn(int attn_ctx) {
+    static const bool force_hybrid = [] {
+        const char* e = std::getenv("FLM_Q38_FORCE_HYBRID_ATTN");
+        return e && e[0] && e[0] != '0';
+    }();
+    return force_hybrid ||
+           (attn_ctx >= 0 &&
+            attn_ctx + (int)q38npu::npu_lm_head_8::ROWS >
+                (int)q38npu::attn_cache::decode_window());
+}
+
 /// The 16 full-attention layers -- the seam for the fused attention xclbin.
 struct verify_attn_block {
     window_buffers* bufs;
@@ -141,16 +152,7 @@ public:
         // Diagnostic only: run the hybrid below its measured crossover so a
         // 17k prompt can profile the prefill-core stages at L=8 without a
         // 100k cold prefill. No effect unless the env var is set.
-        static const bool force_hybrid = [] {
-            const char* e = std::getenv("FLM_Q38_FORCE_HYBRID_ATTN");
-            return e && e[0] && e[0] != '0';
-        }();
-        const int attn_ctx = stack_->attention_cache_len();
-        const bool hybrid =
-            force_hybrid ||
-            (attn_ctx >= 0 &&
-             attn_ctx + (int)q38npu::npu_lm_head_8::ROWS >
-                 (int)q38npu::attn_cache::decode_window());
+        const bool hybrid = uses_hybrid_attn(stack_->attention_cache_len());
 
         float* x = bufs_.x.data();
         float* y = bufs_.y.data();

@@ -1637,3 +1637,100 @@ existing xclbin/RTP was modified.
     `391` (prompt 38, completion 4).
   - No `flm-real`/`flm serve`/`run.exe` processes left. Details:
     `AVX_512_SIMD_AUDIT_ISSUES_FIX_RESULTS.md`.
+
+## Session 21 (2026-12-18): Phase 1A/1B для длинного контекста `qwen3_8mtp_npu`
+
+Commit: `TQ4 qwen3_8mtp: Phase 1A/1B hybrid predicate and ranged KV flush`
+(код, `TQ4_HANDOFF.md`, отчёт). Без изменений `.xclbin`, RTP-адресов и
+формата `plane4`; `attention_layer_plane4.xclbin` по-прежнему md5
+`47dfc31f2f0078a3a0416b282fc0d3ca`, RTP `43008/20768`.
+
+### Изменения
+
+- **Phase 1A, единый предикат.** В `verify/verify_cpu.hpp` вынесена
+  `qwen38::uses_hybrid_attn(int attn_ctx)` (env `FLM_Q38_FORCE_HYBRID_ATTN`
+  + порог `attn_ctx + ROWS > decode_window()`); `verify_cpu::run()` теперь
+  вызывает её вместо локальной копии.
+- **Phase 1A, выбор формата кэша.** В `qwen3_8mtp_npu.cpp` в
+  `prefill_verify()` и `_verify_window()` вычисляется
+  `hybrid = qwen38::uses_hybrid_attn(stack.attention_cache_len())`.
+  При `FLM_TQ4=1`: `hybrid` → `to_bf16_attn_caches()` (с понятным
+  `std::runtime_error`, если `!plane4() && !prefill_bf16()`, т.к.
+  гибридный prefill >32k требует `FLM_TQ4_PREFILL_BF16=1`); иначе прежняя
+  логика `verify_tq4() ? to_packed : to_bf16`. В `prefill_verify()` при
+  `hybrid` добавлен guard headroom
+  `attn_ctx + PREFILL_CHUNK > MAX_L` (аналог `_verify_window()`), чтобы на
+  верхней границе `130 816` не выйти за BO.
+- **Phase 1B, точечный flush.** В `verify/npu/attn_layer.hpp::append_rows()`
+  сохранён `base_row = seen_` до публикации курсора; запись идёт по
+  `base_row + r`; вместо полного `cache_.sync_to_device()` для новых `n`
+  строк K/V вызываются два `sync_range_to_device_exact()` на
+  `(k_at/v_at(base_row))*sizeof(bf16)` длиной `n * DKV * sizeof(bf16)`.
+  Полный `cache_.sync_to_device()` при переходе `packed_ → bf16` в
+  `to_bf16()` сохранён в обеих ветках (plane4 и non-plane4) — старый
+  контекст гарантированно заливается перед точечными доливками.
+
+### Сборка и статические гейты
+
+- `FLM_USE_HRX=1 make clean && FLM_USE_HRX=1 make -j8 CXX=g++-15` — ok;
+  `libqwen3_8mtp_npu.so` 1 888 016 B, md5
+  `9219dccfbfa2af7db1dc130a04ef6f41` (лог
+  `/tmp/opencode/s21_phase1_final_build.log`); новых предупреждений в
+  изменённых файлах нет.
+- `tq4_plane4_test` (AVX-512 сборка): `M2 GATE: PASS (all checks)` (лог
+  `/tmp/opencode/s21_phase1_tq4_plane4_test.log`).
+- `devkit_check.py`: `ok` (`/tmp/opencode/s21_phase1_final_devkit_check.log`);
+  `test_devkit_*.py`: `628 tests OK` (`/tmp/opencode/s21_phase1_test_devkit.log`);
+  `git diff --check` чист.
+- Обновлены `~/0.17-tq4/lib/libqwen3_8mtp_npu.so` и зеркало
+  `~/flm-tq4/lib/libqwen3_8mtp_npu.so` — md5
+  `9219dccfbfa2af7db1dc130a04ef6f41`.
+
+### Живой NPU (`qwen3.8-mtp:27b`, plane4, один инстанс)
+
+Все прогоны: пакет `/tmp/opencode/flm_s21_phase1` (lib md5 `9219dccf…`),
+`FLM_TQ4=1 FLM_TQ4_VERIFY=1 FLM_TQ4_PREFILL_BF16=1 FLM_TQ4_PLANE4=1`,
+load line `attention verify: attention_layer_plane4.xclbin, RTP qk 43008,
+kv 20768`; после каждого сервера `flm-real`/`flm serve` не остаются.
+
+- **Регрессия ≤32k** (`/tmp/opencode/s21_short_gate.log`): `17*23` → `391`
+  (md5 `5a4b25aa…`); `BANANA` → `2 + 2 is 4.` + `BANANA`
+  (md5 `ed1944cd…`); `Paris` (md5 `e20d37a5…`); exact-512 →
+  md5 `0e6395ad974bd16c37d99d242a35ca8d`, prefill `78.58 s / 107.23 tps`,
+  decode `3.880 tps`.
+- **Принудительный гибрид 17k** (`FLM_Q38_FORCE_HYBRID_ATTN=1`,
+  `/tmp/opencode/s21_phase_forced17_short.log`): на точном needle-промпте
+  17 000 токенов normal и forced дали идентичный ответ `KIWI-7391`
+  (md5 `724f7802ddd2866e3c9a75292d278467`, `completion 8`). На длинной
+  генерации (45/49 токенов) оба режима выдали точный секрет и связный
+  текст; VmRSS во время decode стабилен (Δ ~11–34 КБ), повторных
+  pack/unpack нет.
+- **Переход 32 760 → 32 761 и L = 33 000** (`-c 36864`, `--prefix-slots 0`,
+  `/tmp/opencode/s21_phase_transition33.log`):
+  - prompt `32760`: `completion 50`, ответ начинается с `KIWI-7391` и
+    связен (md5 `8a57135f8b5234ac35dd661dd13aa3b0`), prefill
+    `369.60 s / 88.64 tps`, decode `89.03 s / 0.562 tps`, verify
+    `228.6 ms/row`; первый verify на 32760 идёт non-hybrid и один раз
+    пакует кэш, после перехода через 32761 — один раз `to_bf16`, дальше
+    гибрид без пинг-понга.
+  - prompt `33000`: тот же точный ответ (md5 совпал), prefill
+    `372.29 s / 88.64 tps`, decode `88.92 s / 0.562 tps`, verify
+    `234.0 ms/row`, kv `33049/36864`.
+  - Память: decode VmRSS Δ `25.8 КБ` (32760) и `2.3 КБ` (33000); VmSize
+    после короткого прогрева (~20 с, HRX retains mappings) выходит на
+    плато `49.03 ГБ` / `50.79 ГБ` и далее не растёт — BO churn/утечек нет.
+- **L = 65 000 при `-c 65536`** (`/tmp/opencode/s21_phase_long65.log`):
+  `completion 47`, точный связный ответ `KIWI-7391 + 2 предложения`
+  (md5 `4cac012e2776431a46180c5a33ff1e09`), prefill
+  `818.64 s / 79.40 tps`, decode `98.65 s / 0.476 tps`, verify
+  `290.7 ms/row`, kv `65046/65536`; VmRSS decode Δ `21.1 МБ`, VmSize
+  после прогрева на плато ~`51.6 ГБ`; OOM/NaN нет.
+- **L = 98 000 при `-c 100000`** (`/tmp/opencode/s21_phase_long100.log`):
+  `completion 47`, тот же точный связный ответ (md5
+  `4cac012e2776431a46180c5a33ff1e09`), prefill
+  `1406.97 s / 69.65 tps` (~23.5 мин), decode `118.32 s / 0.397 tps`,
+  verify `329.0 ms/row`, kv `98046/100000`; VmRSS во время decode
+  стабилен (старт `17.22 ГБ` → финиш `16.96 ГБ`, колебания в пределах
+  ±0.3 ГБ), VmSize после прогрева ~`53.4 ГБ`; OOM/NaN/ошибок нет.
+- Детали и полные логи: `QWEN38_PHASE_1A_PHASE_1B_REPORT.md`,
+  `/tmp/opencode/s21_phase_*.log`, `/tmp/opencode/s21_p1_*.mem.json`.
