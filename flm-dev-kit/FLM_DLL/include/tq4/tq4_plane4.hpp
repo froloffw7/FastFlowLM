@@ -32,11 +32,11 @@
 #define __FLM_TQ4_TQ4_PLANE4_HPP__
 
 #include <cassert>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 #include <immintrin.h>
@@ -884,6 +884,14 @@ inline void unpack_plane_v_bf16(const Layout& lay, const uint8_t* bo, int n,
                 row + (size_t)h * Layout::DH);
         }
     }
+}
+
+/// \brief Row-codec dispatch label for the plane4 geometry.
+inline std::string plane4_simd_name(const int DH) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (DH == 128 || DH == 256) return "AVX-512<" + std::to_string(DH) + ">";
+#endif
+    return "scalar<" + std::to_string(DH) + ">";
 }
 
 } // namespace flm::tq4

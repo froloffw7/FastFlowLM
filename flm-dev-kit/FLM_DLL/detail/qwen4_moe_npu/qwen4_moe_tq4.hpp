@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 
 #include "qwen4_moe_host.hpp"
 #include "tq4/tq4.hpp"
