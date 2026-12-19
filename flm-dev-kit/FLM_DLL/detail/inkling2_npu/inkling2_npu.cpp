@@ -5,6 +5,7 @@
 /// \brief inkling2_npu: the causal_lm interface over inkling2_host::model
 #include "inkling2_npu_detail.hpp"
 #include "inkling2_vision_npu.hpp"
+#include "inkling2_caps.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -48,6 +49,15 @@ void check_config(const LM_Config& config) {
     expect("unpadded_vocab_size", VOCAB);
 }
 
+int plane4_context_limit(int requested, bool warn) {
+    constexpr int p4_cap = std::min(PLANE4_MAX_CONTEXT, PLANE4_PREFILL_MAX_CONTEXT);   // 130944 (1023 * 128)
+    if (requested > p4_cap && warn)
+        header_print_r("FLM", "inkling2: FLM_TQ4_PLANE4=1 context clamped to " + std::to_string(p4_cap) +
+                                 " tokens (prefill attention 10-bit descriptor limit = 1023 * 128; plane4 decode/verify "
+                                 "supports up to " + std::to_string(PLANE4_MAX_CONTEXT) + ")");
+    return std::clamp(requested, 1, p4_cap);
+}
+
 }  // namespace
 
 // =============================================================================
@@ -58,7 +68,17 @@ inkling2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, int MAX_L)
     check_config(this->config);
     const nlohmann::json& t = this->config.sub("text_config");
     const int model_max = cfg_get<int>(t, "model_max_length", 1 << 20);
-    this->MAX_L = std::clamp(MAX_L, 1, model_max);
+    if (inkling2_tq4::plane4()) {
+        if (inkling2_tq4::plane4_requested() && !inkling2_tq4::enabled())
+            header_print_r("WARNING", "inkling2: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
+        // The plane4 decode/verify state supports up to 393216 tokens (gl BO ~1.86 GiB <= BO_MAX 2040 MiB), but
+        // the prefill attention descriptor has a 10-bit block dimension (1023 * 128 = 130944 keys).
+        this->MAX_L = plane4_context_limit(MAX_L, true);
+    } else {
+        if (inkling2_tq4::plane4_requested() && !inkling2_tq4::enabled())
+            header_print_r("WARNING", "inkling2: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
+        this->MAX_L = std::clamp(MAX_L, 1, model_max);
+    }
 }
 
 buffer<bf16>& inkling2_npu::Impl::publish_logits() {
@@ -93,19 +113,23 @@ void inkling2_npu::Impl::make_fused() {
         const auto l = this->prefill->device_layer(il);
         src.push_back({l.w, l.o, l.gate_up, l.down});
     }
+    const bool p4 = inkling2_tq4::plane4();
+    const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
+    const std::string xb = utils::path_join(dir, p4 ? "decode_plane4.xclbin" : "decode.xclbin");
+    const std::string sw = utils::path_join(dir, p4 ? "inkling2_decode_plane4.switches" : "inkling2_decode.switches");
+    if (p4 && (!std::filesystem::exists(xb) || !std::filesystem::exists(sw)))
+        throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 requires " + xb + " and " + sw);
     try {
-        this->fused = std::make_unique<inkling2_fused>(
-            this->npu, utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "decode.xclbin"),
-            this->model.w(), src, this->MAX_L);
+        this->fused = std::make_unique<inkling2_fused>(this->npu, xb, this->model.w(), src, this->MAX_L);
         this->fused->sync_all = false;
     } catch (const std::exception& e) {
+        if (p4) throw std::runtime_error(std::string("inkling2: plane4 decode failed to load ") + xb + ": " + e.what());
         header_print_r("FLM", std::string("inkling2: decode on the host (") + e.what() + ")");
         return;
     }
     // the lm_head on the NPU, in the decode's hardware context (control-packet switches built with this decode.xclbin);
     // INKLING2_NPU_LMH=0: on the host
     const char* lmh = std::getenv("INKLING2_NPU_LMH");
-    const std::string sw = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "inkling2_decode.switches");
     if (!(lmh && std::strcmp(lmh, "0") == 0) && std::filesystem::exists(sw)) {
         if (this->fused->enable_lm_head(this->npu, sw)) header_print("inkling2", "lm_head on the NPU (" << sw << ")");
         else header_print_r("FLM", "inkling2: lm_head on the host (the decode switches did not load)");
@@ -206,8 +230,19 @@ void inkling2_npu::Impl::make_v8() {
     this->v8_tried = true;
     const char* on = std::getenv("INKLING2_NPU_VERIFY");
     if (!this->fused || (on && std::strcmp(on, "0") == 0)) return;
+    const bool p4 = inkling2_tq4::plane4();
     const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
-    const std::string xb = utils::path_join(dir, "verify.xclbin"), sw = utils::path_join(dir, "inkling2_verify.switches");
+    const std::string xb = utils::path_join(dir, p4 ? "verify_plane4.xclbin" : "verify.xclbin");
+    const std::string sw = utils::path_join(dir, p4 ? "inkling2_verify_plane4.switches" : "inkling2_verify.switches");
+    if (p4) {
+        if (!std::filesystem::exists(xb) || !std::filesystem::exists(sw))
+            throw std::runtime_error("inkling2: FLM_TQ4_PLANE4=1 requires " + xb + " and " + sw);
+        const char* why = "";
+        const uint32_t caps = inkling2_caps::from_file(xb, &why);
+        if (!inkling2_caps::has_plane4(caps))
+            throw std::runtime_error("inkling2: " + xb + " lacks the PLANE4 capability bit (caps=" +
+                                     std::to_string(caps) + ", " + why + "); refusing a mixed plane4/bf16 cache");
+    }
     if (!std::filesystem::exists(xb) || !std::filesystem::exists(sw)) return;
     try {
         this->v8 = std::make_unique<inkling2_verify8>(this->npu, xb, *this->fused);
@@ -226,9 +261,10 @@ void inkling2_npu::Impl::make_v8() {
         header_print("inkling2", "verify of " << VERIFY_ROWS << " tokens on the NPU (" << xb << "), host expert share c "
                                  << this->v8->host_c << " r " << this->v8->host_r);
     } catch (const std::exception& e) {
-        header_print_r("FLM", std::string("inkling2: verify on the host (") + e.what() + ")");
         this->lmh8.reset();
         this->v8.reset();
+        if (p4) throw std::runtime_error(std::string("inkling2: plane4 verify failed to load ") + xb + ": " + e.what());
+        header_print_r("FLM", std::string("inkling2: verify on the host (") + e.what() + ")");
     }
 }
 
@@ -491,12 +527,21 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
     std::thread([d, &err] {
         try {
             if (const char* kv_env = std::getenv("INKLING2_KV_FMT"); kv_env && kv_env[0]) {
+                if (inkling2_tq4::plane4() && std::strcmp(kv_env, "bf16") != 0)
+                    throw std::runtime_error(std::string("inkling2: FLM_TQ4_PLANE4=1 is incompatible with INKLING2_KV_FMT=") +
+                                             kv_env + " (plane4 uses the packed KV cache)");
                 if (std::strcmp(kv_env, "int8") == 0) d->model.set_kv_fmt(kv_fmt::int8);
                 else if (std::strcmp(kv_env, "q84") == 0 || std::strcmp(kv_env, "q8k_q4v") == 0) d->model.set_kv_fmt(kv_fmt::q8k_q4v);
                 else if (std::strcmp(kv_env, "bf16_paged") == 0) d->model.set_kv_fmt(kv_fmt::bf16, true);
             }
             d->model.load(utils::path_join(d->config.model_path, "model.q4nx"));
             d->model.set_max_length(d->MAX_L);
+            if (inkling2_tq4::plane4()) {
+                const size_t b = d->model.plane4_kv_bytes();
+                header_print("FLM", "TQ4 plane4 KV cache active (8 global + 40 SWA layers, "
+                                        << inkling2_tq4::plane4_layout::LAYER_KEY_BYTES << " B/tok, "
+                                        << (b / (1024 * 1024)) << " MiB, " << inkling2_tq4::plane4_simd_name() << ")");
+            }
             // the image tower: vision_weight.q4nx beside model.q4nx (INKLING2_VISION=0 leaves it out)
             const char* vis = std::getenv("INKLING2_VISION");
             const std::string vq = utils::path_join(d->config.model_path, "vision_weight.q4nx");
@@ -601,6 +646,11 @@ void inkling2_npu::Impl::load_drafter() {
     if (dir.empty()) return;
     if (const char* off = std::getenv("FLM_DFLASH"); off && std::strcmp(off, "0") == 0) {
         header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
+        return;
+    }
+    if (inkling2_tq4::plane4()) {
+        header_print_r("WARNING", "inkling2: DFlash2 is not available with FLM_TQ4_PLANE4=1 (dflash2.xclbin is not built "
+                                  "for plane4 yet); decoding one token at a time");
         return;
     }
     auto warn = [](const std::string& why) {
@@ -1013,7 +1063,12 @@ void inkling2_npu::update_max_length(uint32_t MAX_L) {
     const nlohmann::json& t = this->_impl->config.sub("text_config");
     const int model_max = cfg_get<int>(t, "model_max_length", 1 << 20);
     this->_impl->sync_host();
-    this->_impl->MAX_L = std::clamp((int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), 1, model_max);
+    if (inkling2_tq4::plane4()) {
+        const int req = (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max());
+        this->_impl->MAX_L = plane4_context_limit(req, true);
+    } else {
+        this->_impl->MAX_L = std::clamp((int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), 1, model_max);
+    }
     this->_impl->model.set_max_length(this->_impl->MAX_L);
     // the device caches are sized for the context length
     this->_impl->make_fused();

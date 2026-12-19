@@ -786,6 +786,20 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
                                  const float* rel_bias, const u16* Kc, const u16* Vc, int ring, int window,
                                  const float* K, const float* V, const float* G, const bf16_rows* Gb, float* O,
                                  const std::function<void()>& packed) {
+    return this->attention_impl(il, p0, T, Q, R, sinks, rel_bias, Kc, Vc, nullptr, -1, ring, window, K, V, G, Gb, O, packed);
+}
+
+bool inkling2_prefill::attention_plane4(int il, int slot, int p0, int T, const float* Q, const float* R, const float* sinks,
+                                        const float* rel_bias, const kv_access& kv, int ring, int window, const float* K,
+                                        const float* V, const float* G, const bf16_rows* Gb, float* O,
+                                        const std::function<void()>& packed) {
+    return this->attention_impl(il, p0, T, Q, R, sinks, rel_bias, nullptr, nullptr, &kv, slot, ring, window, K, V, G, Gb, O, packed);
+}
+
+bool inkling2_prefill::attention_impl(int il, int p0, int T, const float* Q, const float* R, const float* sinks,
+                                      const float* rel_bias, const u16* Kc, const u16* Vc, const kv_access* kv_src, int slot,
+                                      int ring, int window, const float* K, const float* V, const float* G,
+                                      const bf16_rows* Gb, float* O, const std::function<void()>& packed) {
     namespace at = inkling2_attn;
     if (!this->att_mgr || T < this->min_T) return false;
     clk::time_point t0 = clk::now();
@@ -812,9 +826,14 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
             float* vr = v + i * DH;
             if (r < q0) {
                 const int p = F + r;
-                const size_t row = (size_t)(ring ? p % ring : p) * KVD + h * DH;
-                from_bf16(kr, Kc + row, DH);
-                from_bf16(vr, Vc + row, DH);
+                if (kv_src && kv_src->plane4()) {
+                    kv_src->read_head_f32(slot, p, false, h, kr);
+                    kv_src->read_head_f32(slot, p, true, h, vr);
+                } else {
+                    const size_t row = (size_t)(ring ? p % ring : p) * KVD + h * DH;
+                    from_bf16(kr, Kc + row, DH);
+                    from_bf16(vr, Vc + row, DH);
+                }
             } else if (r < q0 + T) {
                 memcpy(kr, K + (size_t)(r - q0) * KVD + h * DH, DH * sizeof(float));
                 memcpy(vr, V + (size_t)(r - q0) * KVD + h * DH, DH * sizeof(float));

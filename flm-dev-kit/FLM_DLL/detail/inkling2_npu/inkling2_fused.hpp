@@ -92,11 +92,13 @@ public:
     /// \brief the token's applications ran: the next position
     void end_token() { this->pos++; }
     int position() const { return this->pos; }
+    bool plane4() const { return this->p4; }
 
     // ---- the io layout (byte offsets) and its host copy after the last run, for tests
     size_t H1 = 0, H3 = 0, PY = 0, AH = 0, OH = 0, OY = 0, ST = 0, R_HDR = 0, E_HDR = 0, RY = 0, TY = 0, EY = 0, MH = 0,
            MHX = 0, MZ = 0, FIN = 0, XC = 0, XZ = 0, XF = 0, MSG = 0, BANK = 0, BM = 0;
     size_t BP[inkling2_host::NPASS - 1] = {};
+    size_t P4_SINK = 0;   // scratch for discarded plane4 DMA bytes (8 x 512 B)
     std::vector<size_t> BA, BF;
     static constexpr size_t CB = (size_t)24 * 8 * 96 * 4, RES = (size_t)inkling2_host::D * 4;
     // a loop pass's mix output per query (out mode 3): fp32 x, then bf16 x / rms(x)
@@ -178,6 +180,7 @@ private:
     const inkling2_host::weights& w;
     std::vector<layer_src> src;
     int max_len;
+    bool p4 = false;      // FLM_TQ4=1 FLM_TQ4_PLANE4=1: packed plane4 KV regions
     int pos = 0;
     int pos0 = 0;   // the position of load_state / store_state: the host model has the state up to here
     npu_app_manager* mgr;

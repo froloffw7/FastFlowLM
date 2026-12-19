@@ -34,6 +34,7 @@
 
 #include "inkling2_paged_kv.hpp"
 #include "inkling2_pool.hpp"
+#include "inkling2_tq4.hpp"
 
 namespace inkling2_host {
 
@@ -77,6 +78,10 @@ constexpr int CONV_CH = 2 * KVD + 2 * D;   // 6656
 constexpr int CHUNK = 4096;
 constexpr int SUB = 1024;
 constexpr int SWA_RING = SWA + SUB;
+// plane4 (FLM_TQ4=1 FLM_TQ4_PLANE4=1): max context supported by the packed decode/verify state and by the
+// prefill attention descriptors (1023 blocks of 128 keys: the shim BD 10-bit block count).
+constexpr int PLANE4_MAX_CONTEXT = 393216;        // 384k tokens (decode/verify theoretical cap)
+constexpr int PLANE4_PREFILL_MAX_CONTEXT = 1023 * 128;   // 130 944 tokens
 
 inline bool is_global(int layer) { return layer % BLOCK == BLOCK - 1; }
 /// \brief the weight layer of cache slot s
@@ -281,6 +286,15 @@ inline __m512 situ16(__m512 g, __m512 u) {
 }
 
 
+/// \brief read-only row access to a sequence state (the packed plane4 attention source of prefill)
+class kv_access {
+public:
+    virtual ~kv_access() = default;
+    virtual bool plane4() const { return false; }
+    /// \brief decode head h's 128 keys (K or V) at absolute position pos into dst[DH] (bf16-rounded floats)
+    virtual void read_head_f32(int slot, int pos, bool v, int h, float* dst) const = 0;
+};
+
 /// \brief the matmuls of a prompt step another device takes over (inkling2_npu); a call that returns
 ///        false leaves the work to the host. il is the weight layer.
 class mm_offload {
@@ -310,6 +324,15 @@ public:
     virtual bool attention(int il, int p0, int T, const float* Q, const float* R, const float* sinks, const float* rel_bias,
                            const u16* Kc, const u16* Vc, int ring, int window, const float* K, const float* V,
                            const float* G, const bf16_rows* Gb, float* O, const std::function<void()>& packed) {
+        return false;
+    }
+    /// \brief plane4 variant: old rows come from the packed host model state (slot) instead of a bf16 cache.
+    ///        packed (when set) runs after the old rows have been read, before the device runs; the caller may
+    ///        then write the current step's rows into the host state.
+    virtual bool attention_plane4(int il, int slot, int p0, int T, const float* Q, const float* R, const float* sinks,
+                                  const float* rel_bias, const kv_access& kv, int ring, int window, const float* K,
+                                  const float* V, const float* G, const bf16_rows* Gb, float* O,
+                                  const std::function<void()>& packed) {
         return false;
     }
 };
@@ -410,6 +433,16 @@ public:
     kv_fmt get_kv_fmt() const;
     /// \brief bytes currently allocated by global KV cache slots
     size_t global_kv_bytes() const;
+    /// \brief FLM_TQ4=1 FLM_TQ4_PLANE4=1: the state is stored as packed plane4 planes
+    bool plane4() const;
+    /// \brief bytes allocated by the packed plane4 KV buffers (S+A layer slots)
+    size_t plane4_kv_bytes() const;
+    /// \brief packed plane4 row accessors (slot, absolute position, K or V, KV head)
+    void read_head_f32(int slot, int pos, bool v, int h, float* dst) const;
+    void read_packed_row(int slot, int pos, bool v, int h, uint8_t* codes, uint8_t* rms4) const;
+    void write_packed_row(int slot, int pos, bool v, int h, const uint8_t* codes, const uint8_t* rms4);
+    /// \brief pack a full [KVD] fp32 row (all KV heads) into the packed plane4 state; matches the kernel's bf16->pack
+    void write_row_f32(int slot, int pos, bool v, const float* src);
     /// \brief forget the sequence
     void reset();
     /// \brief tokens so far

@@ -193,8 +193,12 @@ void inkling2_verify8::plan(int nx, std::vector<pchan>& P, std::vector<dchan>& D
 }
 
 inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& xclbin, inkling2_fused& fused) : F(fused) {
+    this->p4 = this->F.plane4();
     const char* why = "";
     this->caps = inkling2_caps::from_file(xclbin, &why);
+    if (this->p4 && !inkling2_caps::has_plane4(this->caps))
+        throw std::runtime_error("inkling2 verify8: " + xclbin + " lacks the plane4 verify capability bit (caps=" +
+                                 std::to_string(this->caps) + ", " + why + "); refusing a mixed plane4/bf16 cache");
     header_print("inkling2", "verify kernel caps " << this->caps << " (" << why << ")" << ((this->caps & inkling2_caps::MIX_NU) ? "" : ": full expert-y gathers"));
     this->mgr = npu->register_xclbin(xclbin);
     this->app = this->mgr->create_app();
@@ -247,6 +251,8 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
         this->BSA[inkling2_fused::NAPP] = up(mix_bb8({3, 1 | 2 | 4 | 16, (NL - 1) / BLOCK + 1, 1, 1, 1}));
         this->BA[inkling2_fused::NAPP] = at; at = up(at + 9 * this->BSA[inkling2_fused::NAPP]);
     }
+    this->P4_SINKV = at;
+    at = up(at + (size_t)8 * 4736);
     this->XB = at;
     this->io = npu->create_bo_buffer<uint8_t>(at);
     uint8_t* io_ = this->io.data();
@@ -554,6 +560,7 @@ void inkling2_verify8::add_proj(int j) {
 }
 
 void inkling2_verify8::add_attn(int j) {
+    if (this->p4) return this->add_attn_p4(j);
     const auto I = inkling2_fused::info(j);
     npu_sequence* s = this->seq;
     int arg;
@@ -601,6 +608,131 @@ void inkling2_verify8::add_attn(int j) {
                 for (int i = 0; i < nb[g]; i++) s->npu_dma_wait(IT[g], S2MM, it_channel_0);
         }
     }
+}
+
+void inkling2_verify8::add_attn_p4(int j) {
+    const auto I = inkling2_fused::info(j);
+    npu_sequence* s = this->seq;
+    int arg;
+    size_t W0, rs;
+    this->F.region(I.slot, arg, W0, rs);
+    constexpr int NR = 4, CHUNK = 11;
+    const size_t car = inkling2_tq4::P4_CARRIER_BYTES;
+    struct bd {
+        int arg;
+        uint32_t offw;
+        uint32_t sz[4];
+        uint32_t st[4];
+    };
+    auto linear = [](int a, size_t byte_off, size_t nbytes) -> bd {
+        bd d{};
+        d.arg = a;
+        d.offw = (uint32_t)(byte_off / 4);
+        d.sz[0] = d.sz[1] = d.sz[2] = 1;
+        d.sz[3] = (uint32_t)(nbytes / 4);
+        d.st[0] = d.st[1] = d.st[2] = 0;
+        d.st[3] = 1;
+        return d;
+    };
+    struct seg {
+        size_t src, len, dst;
+        int arg;
+    };
+    // one 4-row attention task at a time: the second reads the first's cache rows
+    for (int t0 = 0; t0 < NB; t0 += NR) {
+        const int P = this->p + t0;
+        const int nk = I.glob ? P : std::min(P, SWA);
+        const int ncar = (nk + 15) / 16;
+        const size_t PYt0 = this->PYV + (size_t)t0 * PYS, Q0 = PYt0 + (size_t)QS * YU * 4;
+        std::vector<std::vector<bd>> outs(NKV);
+        for (int g = 0; g < NKV; g++) {
+            const int col = g / 2, hi = g & 1;
+            const size_t colbase = W0 + (size_t)col * rs;
+            const size_t meta = colbase + (size_t)hi * REC0;
+            const size_t carriers = colbase + 2 * REC0;
+            const size_t o_at = this->OXR + (size_t)(g / 4) * OXS + ((size_t)(g % 4) * 6 * 256 + (size_t)t0 * 32) * 4;
+            std::vector<bd>& out = outs[g];
+            // MM2S inputs are issued in stage 0 below; S2MM outputs are in exact y-stream order:
+            // ring 1056 f (1024 + 32 pad), K chunk 576 f (chunk 544 + 32 pad), V chunk 576 f, O 768 f.
+            const size_t sbase = this->P4_SINKV + (size_t)g * 4736;
+            out.push_back(linear(arg, meta + RING, 4096));          // ring row (1024 floats)
+            out.push_back(linear(0, sbase, 128));   // ring y-padding
+            for (int plane = 0; plane < 2; plane++) {
+                const size_t pbase = plane ? inkling2_tq4::P4_CHUNK_BYTES : 0;
+                std::vector<seg> segs;
+                for (int u = 0; u < NR; u++) {
+                    const int pos = P + u;
+                    const int ridx = I.glob ? pos : pos % SWA;
+                    const int group = ridx / 16, slot = ridx % 16;
+                    const size_t cb = carriers + (size_t)group * car;
+                    const size_t code_dst = cb + pbase + (size_t)slot * 128 + (size_t)hi * 64;
+                    const size_t rms_dst = cb + pbase + 2048 + (size_t)hi * 64 + (size_t)slot * 4;
+                    // source chunk layout: output rows are written at fixed slots 0..3
+                    segs.push_back({(size_t)u * 128 + (size_t)hi * 64, 64, code_dst, arg});
+                    segs.push_back({2048 + (size_t)hi * 64 + (size_t)u * 4, 4, rms_dst, arg});
+                }
+                std::sort(segs.begin(), segs.end(), [](const seg& a, const seg& b) { return a.src < b.src; });
+                // merge contiguous source/destination segments
+                std::vector<seg> merged;
+                for (const auto& sg : segs) {
+                    if (!merged.empty() && merged.back().src + merged.back().len == sg.src &&
+                        merged.back().dst + merged.back().len == sg.dst && merged.back().arg == sg.arg)
+                        merged.back().len += sg.len;
+                    else
+                        merged.push_back(sg);
+                }
+                const size_t chunk_sink = sbase + 128 + (size_t)plane * 2304;
+                auto sink = [&](size_t src_at, size_t len) {
+                    if (len) out.push_back(linear(0, chunk_sink + src_at, len));
+                };
+                size_t at = 0;
+                for (const auto& sg : merged) {
+                    if (sg.src > at) sink(at, sg.src - at);
+                    out.push_back(linear(sg.arg, sg.dst, sg.len));
+                    at = sg.src + sg.len;
+                }
+                if (at < 2304) sink(at, 2304 - at);   // chunk payload 2176 B + 128 B y padding
+            }
+            bd o{};
+            o.arg = 0;
+            o.offw = (uint32_t)(o_at / 4);
+            o.sz[0] = 1; o.sz[1] = NR; o.sz[2] = 6; o.sz[3] = 32;
+            o.st[0] = 0; o.st[1] = 32; o.st[2] = 256; o.st[3] = 1;
+            out.push_back(o);
+        }
+        const int stages = (int)((std::max_element(outs.begin(), outs.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); })->size() + CHUNK - 1) / CHUNK);
+        for (int st = 0; st < stages; st++) {
+            int cnt[NKV] = {};
+            for (int g = 0; g < NKV; g++) {
+                const auto& out = outs[g];
+                const int lo = st * CHUNK, hi = std::min((int)out.size(), lo + CHUNK);
+                if (st == 0) {
+                    // stream inputs: header, Q rows, A blocks, head metadata, shared column carriers
+                    const int col = g / 2, hi_b = g & 1;
+                    const size_t colbase = W0 + (size_t)col * rs;
+                    const size_t meta = colbase + (size_t)hi_b * REC0, carriers = colbase + 2 * REC0;
+                    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(0), it_channel_0, {0, 0, 0, (uint32_t)ahv(j, t0, g)}, {1, 1, 1, 128}, {0, 0, 0, 1});
+                    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(1), it_channel_0, {0, 0, 0, (uint32_t)(Q0 + g * 1536)}, {1, NR, 2, 1536}, {0, (uint32_t)PYS, QD * 4, 1});
+                    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)PYt0}, {NR, 1, 3, 4096}, {(uint32_t)PYS, 0, 4096, 1});
+                    s->npu_dma_memcpy_nd(1, arg, MM2S, IT[g], npu_bd_id(3), it_channel_0, {0, 0, 0, (uint32_t)meta}, {1, 1, 1, (uint32_t)REC0}, {0, 0, 0, 1});
+                    if (ncar > 0)
+                        s->npu_dma_memcpy_nd(1, arg, MM2S, IT[g], npu_bd_id(4), it_channel_0, {0, 0, 0, (uint32_t)carriers},
+                                             {1, 1, 1, (uint32_t)((size_t)ncar * car)}, {0, 0, 0, 1});
+                }
+                for (int i = lo; i < hi; i++) {
+                    const bd& d = out[i];
+                    const npu_bd_id id = npu_bd_id(5 + (i - lo));
+                    s->npu_dma_memcpy_nd(4, d.arg, S2MM, IT[g], id, it_channel_0, {0, 0, 0, d.offw},
+                                         {d.sz[0], d.sz[1], d.sz[2], d.sz[3]}, {d.st[0], d.st[1], d.st[2], d.st[3]});
+                }
+                cnt[g] = hi - lo;
+            }
+            for (int g = 0; g < NKV; g++)
+                for (int i = 0; i < cnt[g]; i++) s->npu_dma_wait(IT[g], S2MM, it_channel_0);
+        }
+        this->bacc += (size_t)NKV * (128 + NR * (3072 + 12288) + REC0 + (size_t)ncar * car);
+    }
+    (void)rs;
 }
 
 void inkling2_verify8::add_oproj(int j) {
@@ -1135,7 +1267,7 @@ void inkling2_verify8::check_ring(double& dk, double& dv, double& rel) {
         this->F.region(I.slot, arg, off, rs);
         buffer<uint8_t>& bo = arg == 1 ? this->F.wt : this->F.gl[arg - 2];
         for (int g = 0; g < NKV; g++) {
-            const size_t Rg = off + (size_t)g * rs;
+            const size_t Rg = this->p4 ? off + (size_t)(g / 2) * rs + (size_t)(g & 1) * REC0 : off + (size_t)g * rs;
             bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4096, Rg + RING);
             for (int q = p0 + 4; q < p0 + NB; q++) {
                 const float* sl = (const float*)(bo.data() + Rg + RING + (size_t)(q & 3) * 1024);
@@ -1167,6 +1299,28 @@ void inkling2_verify8::snapshot() {
         size_t off, rs;
         this->F.region(I.slot, arg, off, rs);
         buffer<uint8_t>& bo = arg == 1 ? this->F.wt : this->F.gl[arg - 2];
+        if (this->p4) {
+            const size_t car = inkling2_tq4::P4_CARRIER_BYTES;
+            for (int g = 0; g < NKV; g++) {
+                const size_t Rg = off + (size_t)(g / 2) * rs + (size_t)(g & 1) * REC0;
+                bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4096, Rg + RING);
+                memcpy(&this->ring_snap[((size_t)j * NKV + g) * 4096], bo.data() + Rg + RING, 4096);
+            }
+            if (I.glob || p0 + NB <= SWA) continue;
+            for (int col = 0; col < 4; col++)
+                for (int i = 0; i < NB; i++) {
+                    if (p0 + i < SWA) continue;
+                    const int u = ((p0 + i) % SWA) / 16;
+                    const uint64_t key = ((uint64_t)j << 40) | ((uint64_t)col << 32) | (uint32_t)u;
+                    bool have = false;
+                    for (const auto& e : this->swa_snap) have |= e.first == key;
+                    if (have) continue;
+                    const size_t at = off + (size_t)col * rs + 2 * REC0 + (size_t)u * car;
+                    bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, car, at);
+                    this->swa_snap.push_back({key, std::vector<uint8_t>(bo.data() + at, bo.data() + at + car)});
+                }
+            continue;
+        }
         for (int g = 0; g < NKV; g++) {
             const size_t Rg = off + (size_t)g * rs;
             bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4096, Rg + RING);
@@ -1215,6 +1369,62 @@ void inkling2_verify8::commit(int keep) {
             size_t off, rs;
             this->F.region(I.slot, arg, off, rs);
             buffer<uint8_t>& bo = arg == 1 ? this->F.wt : this->F.gl[arg - 2];
+            if (this->p4) {
+                const size_t car = inkling2_tq4::P4_CARRIER_BYTES;
+                // raw conv ring slots overwritten by rejected rows
+                for (int g = 0; g < NKV; g++) {
+                    const size_t Rg = off + (size_t)(g / 2) * rs + (size_t)(g & 1) * REC0;
+                    for (int q = p0 + keep - 3; q < p0 + keep; q++) {
+                        if (q + 4 > p0 + NB - 1 || q < p0 - 4) continue;
+                        float slot[256];
+                        if (q >= p0) {
+                            const float* r = &this->kvraw[((size_t)j * NB + (q - p0)) * KVRAW];
+                            memcpy(slot, r + (size_t)g * DH, DH * 4);
+                            memcpy(slot + DH, r + VOFF + (size_t)g * DH, DH * 4);
+                        } else {
+                            memcpy(slot, &this->ring_snap[((size_t)j * NKV + g) * 4096 + (size_t)(q & 3) * 1024], 1024);
+                        }
+                        memcpy(bo.data() + Rg + RING + (size_t)(q & 3) * 1024, slot, 1024);
+                        bo.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, 1024, Rg + RING + (size_t)(q & 3) * 1024);
+                    }
+                }
+                // plane4 SWA carrier rows: restore only rejected rows, keeping accepted rows intact
+                if (I.glob || p0 + NB <= SWA) continue;
+                for (int col = 0; col < 4; col++) {
+                    bool done[SWA / 16] = {};
+                    for (int i = keep; i < NB; i++) {
+                        if (p0 + i < SWA) continue;
+                        const int r = (p0 + i) % SWA, u = r / 16, slot = r % 16;
+                        if (done[u]) continue;
+                        done[u] = true;
+                        const uint64_t key = ((uint64_t)j << 40) | ((uint64_t)col << 32) | (uint32_t)u;
+                        const std::vector<uint8_t>* old = nullptr;
+                        for (const auto& e : this->swa_snap) if (e.first == key) old = &e.second;
+                        if (!old) continue;
+                        const size_t at = off + (size_t)col * rs + 2 * REC0 + (size_t)u * car;
+                        bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, car, at);
+                        uint8_t* d = bo.data() + at;
+                        for (int row = 0; row < NB; row++) {
+                            const int p = p0 + row;
+                            if (p < SWA || row < keep) continue;
+                            if (((p % SWA) / 16) != u) continue;
+                            const int sl = (p % SWA) % 16;
+                            // K and V code rows (both heads), then both heads' rms words
+                            memcpy(d + (size_t)sl * 128, old->data() + (size_t)sl * 128, 128);
+                            memcpy(d + inkling2_tq4::P4_CHUNK_BYTES + (size_t)sl * 128,
+                                   old->data() + inkling2_tq4::P4_CHUNK_BYTES + (size_t)sl * 128, 128);
+                            for (int hi = 0; hi < 2; hi++) {
+                                memcpy(d + 2048 + (size_t)hi * 64 + (size_t)sl * 4,
+                                       old->data() + 2048 + (size_t)hi * 64 + (size_t)sl * 4, 4);
+                                memcpy(d + inkling2_tq4::P4_CHUNK_BYTES + 2048 + (size_t)hi * 64 + (size_t)sl * 4,
+                                       old->data() + inkling2_tq4::P4_CHUNK_BYTES + 2048 + (size_t)hi * 64 + (size_t)sl * 4, 4);
+                            }
+                        }
+                        bo.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, car, at);
+                    }
+                }
+                continue;
+            }
             for (int g = 0; g < NKV; g++) {
                 const size_t Rg = off + (size_t)g * rs;
                 // ring slots of the positions the next token reads that a rejected row overwrote

@@ -45,6 +45,12 @@ public:
                    const u16* Kc, const u16* Vc, int ring, int window, const float* K, const float* V, const float* G,
                    const inkling2_host::bf16_rows* Gb, float* O, const std::function<void()>& packed) override;
 
+    /// \brief plane4 variant: old rows are read from the packed host state instead of a bf16 Kc/Vc cache
+    bool attention_plane4(int il, int slot, int p0, int T, const float* Q, const float* R, const float* sinks,
+                          const float* rel_bias, const inkling2_host::kv_access& kv, int ring, int window,
+                          const float* K, const float* V, const float* G, const inkling2_host::bf16_rows* Gb,
+                          float* O, const std::function<void()>& packed) override;
+
     /// \brief the attention xclbin (prefill_attn.xclbin); without it attention stays on the host. With the
     ///        control-packet switches (switches: inkling2.switches, see inkling2_launch.hpp) attention runs in the
     ///        matmuls' hardware context instead of its own.
@@ -87,6 +93,10 @@ private:
     long npu_sn[7] = {};
     long calls = 0, runs = 0;
     void report() const;
+    bool attention_impl(int il, int p0, int T, const float* Q, const float* R, const float* sinks, const float* rel_bias,
+                        const u16* Kc, const u16* Vc, const inkling2_host::kv_access* kv, int slot, int ring, int window,
+                        const float* K, const float* V, const float* G, const inkling2_host::bf16_rows* Gb, float* O,
+                        const std::function<void()>& packed);
     npu_xclbin_manager* npu;
     npu_app_manager* mgr;
     std::vector<layer_buf> layers;
