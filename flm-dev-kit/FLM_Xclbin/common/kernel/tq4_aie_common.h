@@ -25,7 +25,9 @@
 /// rope, then the full-DH WHT). `ROTARY_DIM` is therefore metadata for the
 /// rope kernel and the host contract; every codec function here still
 /// transforms `DH` dims. Qwen3.8 is `DH = 256`, `ROTARY_DIM = 64`; a full-RoPE
-/// model sets `ROTARY_DIM = DH`.
+/// model sets `ROTARY_DIM = DH`; a model without RoPE (e.g. Inkling2) sets
+/// `ROTARY_DIM = 0`, which skips only the rotation -- the full-DH WHT codec
+/// domain transform is never conditional on it.
 ///
 /// LUT banks: the two 16-entry bf16 LUT tables (`ab`, `cd`) must live in
 /// different memory banks -- IRON places them in bank 0 and bank 3. That is a
@@ -74,7 +76,7 @@ constexpr int log2_int(int n) {
 ///   L_ROWS          query rows per pass (L_TOKENS; not named that because the
 ///                   build passes -DL_TOKENS, a macro that would substitute it)
 ///   RMS_SLOT_BYTES  bytes per rms slot (a u16 in a 4-byte word)
-///   ROTARY_DIM      rotated prefix of a head (partial RoPE), <= DH
+///   ROTARY_DIM      rotated prefix of a head (partial RoPE), <= DH; 0 = no RoPE
 template <int DH_, int KEYS_ = 16, int DB_ = 8, int L_ROWS_ = 8,
           int RMS_SLOT_BYTES_ = 4, int ROTARY_DIM_ = DH_>
 struct geometry {
@@ -98,8 +100,8 @@ struct geometry {
     static_assert(KEYS % 2 == 0, "KEYS must be even (the expanders step two at a time)");
     static_assert(DB % 2 == 0, "DB must be even (two codes per source byte)");
     static_assert(RMS_SLOT_BYTES % 2 == 0, "the rms slot holds a u16");
-    static_assert(ROTARY_DIM > 0 && ROTARY_DIM <= DH && ROTARY_DIM % 2 == 0,
-                  "ROTARY_DIM is an even prefix of DH");
+    static_assert(ROTARY_DIM >= 0 && ROTARY_DIM <= DH && ROTARY_DIM % 2 == 0,
+                  "ROTARY_DIM is an even prefix of DH (0 disables RoPE)");
 };
 
 // ---------------------------------------------------------------------------
@@ -632,9 +634,13 @@ __attribute__((always_inline)) inline void scale_probs_by_rms(
 // ---------------------------------------------------------------------------
 
 /// RoPE view of one head. The rotation covers [0, ROTARY_DIM) in NeoX/rotate-
-/// half pairs `(i, i + ROTARY_HALF)`; [ROTARY_DIM, DH) is copied through. The
-/// codec domain transform is a separate, full-DH WHT (`rotate_row_f32`)
-/// applied after the rotation -- see the file comment.
+/// half pairs `(i, i + ROTARY_HALF)`; [ROTARY_DIM, DH) is copied through.
+/// `ROTARY_DIM == 0` disables RoPE: ROTARY_HALF and ROTARY_VECS are zero and
+/// the whole head is the bypass tail. A rope kernel guards its rotation with
+/// `if constexpr (G::ROTARY_DIM > 0)` so the zero-width case compiles without
+/// touching the codec transform. The codec domain transform is a separate,
+/// full-DH WHT (`rotate_row_f32`) applied after the rotation -- see the file
+/// comment.
 template <int DH_, int ROTARY_DIM_, int VEC = 16>
 struct rope_geometry {
     static constexpr int DH = DH_;
@@ -643,8 +649,10 @@ struct rope_geometry {
     static constexpr int BYPASS = DH - ROTARY_DIM;
     static constexpr int ROTARY_VECS = ROTARY_HALF / VEC;
     static constexpr int BYPASS_VECS = BYPASS / VEC;
+    static constexpr bool HAS_ROPE = ROTARY_DIM > 0;
 
-    static_assert(ROTARY_DIM > 0 && ROTARY_DIM <= DH, "ROTARY_DIM must be a prefix of DH");
+    static_assert(ROTARY_DIM >= 0 && ROTARY_DIM <= DH,
+                  "ROTARY_DIM must be an even prefix of DH (0 disables RoPE)");
     static_assert(ROTARY_DIM % 2 == 0, "RoPE rotates pairs");
     static_assert(ROTARY_HALF % VEC == 0, "the rotated half must be a whole number of vectors");
     static_assert(BYPASS % VEC == 0, "the bypass tail must be a whole number of vectors");

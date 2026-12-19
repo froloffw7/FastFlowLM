@@ -186,6 +186,10 @@ class TQGeometry:
     RoPE tile keeps in front of the packed columns (``kv_heads`` by default,
     i.e. ``DK * 2`` bytes). A model that reuses a wider staging area can pass
     a larger value without changing the packed layout.
+
+    ``rotary_dim`` is the rotated prefix of a head: ``None`` (default) keeps
+    the historical staging layout, and ``0`` means no RoPE: the pass buffer
+    starts directly with the packed column blocks (``rope_code_off == 0``).
     """
     head_dim: int
     kv_heads: int
@@ -194,6 +198,7 @@ class TQGeometry:
     rms_slot_bytes: int = 4
     l_tokens: int = 8
     pack_src_heads: Optional[int] = None
+    rotary_dim: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.head_dim <= 0 or self.head_dim % 2:
@@ -217,6 +222,12 @@ class TQGeometry:
             raise ValueError(f"l_tokens must be positive, got {self.l_tokens}")
         if self.pack_src_heads is not None and self.pack_src_heads <= 0:
             raise ValueError(f"pack_src_heads must be positive, got {self.pack_src_heads}")
+        if self.rotary_dim is not None:
+            if self.rotary_dim < 0 or self.rotary_dim > self.head_dim:
+                raise ValueError(
+                    f"rotary_dim must be in [0, head_dim={self.head_dim}], got {self.rotary_dim}")
+            if self.rotary_dim % 2:
+                raise ValueError(f"rotary_dim must be even, got {self.rotary_dim}")
 
     # ---- packed format ---------------------------------------------------
     @property
@@ -295,7 +306,11 @@ class TQGeometry:
 
         2048 for Qwen3.8 (4 heads x 256 x 2), 1024 for a 2-head model. The
         packed tail starts here, exactly as ``rope.cc``'s ``P4_CODES_OFF``.
+        With ``rotary_dim == 0`` there is no RoPE staging prefix and the
+        packed columns start at offset 0.
         """
+        if self.rotary_dim == 0:
+            return 0
         return self.src_heads * self.head_dim * 2
 
     @property
@@ -403,6 +418,7 @@ class TQGeometry:
             "cu_rms_bytes": self.cu_rms_bytes,
             "cu_bytes": self.cu_bytes,
             "scratch_bytes": self.scratch_bytes,
+            "rotary_dim": self.rotary_dim if self.rotary_dim is not None else self.head_dim,
             "rope_code_off": self.rope_code_off,
             "rope_col_bytes": self.rope_col_bytes,
             "rope_tail_bytes": self.rope_tail_bytes,
@@ -418,7 +434,8 @@ def self_check() -> Dict[str, Dict[str, int]]:
     """Instantiate the production geometries and assert the format math.
 
     Covers the real Qwen3.8 geometry (256x4 -> 2 columns, 1056 B/key K+V) and
-    the Qwen4-shaped one (256x2 -> 1 column, 528 B/key), plus 128-dim
+    the Qwen4-shaped one (256x2 -> 1 column, 528 B/key), the Inkling2
+    geometry (128x8 -> 4 columns, no RoPE, 1088 B/key K+V), plus 128-dim
     synthetics. Returns each summary for logging; raises AssertionError on
     drift, so a formula change cannot silently disagree with the host codec.
     """
@@ -427,6 +444,7 @@ def self_check() -> Dict[str, Dict[str, int]]:
         "256x2": TQGeometry(head_dim=256, kv_heads=2),
         "128x4": TQGeometry(head_dim=128, kv_heads=4),
         "128x2": TQGeometry(head_dim=128, kv_heads=2),
+        "128x8": TQGeometry(head_dim=128, kv_heads=8, rotary_dim=0),
     }
     for name, g in cases.items():
         assert g.chunk_bytes == g.chunk_code_bytes + g.chunk_rms_bytes, name
@@ -462,6 +480,18 @@ def self_check() -> Dict[str, Dict[str, int]]:
     assert cases["256x2"].group_bytes == 4224
     assert cases["256x2"].layer_key_bytes == 528
     assert cases["256x2"].rope_pass_bytes == 3136
+    # Inkling2: head_dim=128, 8 KV heads (24 query heads, GQA 3:1), no RoPE.
+    ink = cases["128x8"]
+    assert ink.num_cols == 4
+    assert ink.chunk_code_bytes == 2048 and ink.chunk_rms_bytes == 128
+    assert ink.chunk_bytes == 2176
+    assert ink.group_bytes == 8704
+    assert ink.key_bytes == 544 and ink.layer_key_bytes == 1088
+    assert ink.cu_code_bytes == 1024 and ink.cu_rms_bytes == 64
+    assert ink.cu_bytes == 1088
+    assert ink.scratch_elems == 2048 and ink.scratch_bytes == 4096
+    assert ink.rope_col_bytes == 1088 and ink.rope_tail_bytes == 4352
+    assert ink.rope_code_off == 0 and ink.rope_pass_bytes == 4352
     return {name: g.summary() for name, g in cases.items()}
 
 
