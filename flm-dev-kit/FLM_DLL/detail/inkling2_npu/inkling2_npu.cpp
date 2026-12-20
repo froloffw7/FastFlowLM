@@ -50,12 +50,24 @@ void check_config(const LM_Config& config) {
 }
 
 int plane4_context_limit(int requested, bool warn) {
-    constexpr int p4_cap = std::min(PLANE4_MAX_CONTEXT, PLANE4_PREFILL_MAX_CONTEXT);   // 130944 (1023 * 128)
+    constexpr int p4_cap = PLANE4_MAX_CONTEXT;   // 393216 (3072 prefill blocks via the 2-BD reshape)
     if (requested > p4_cap && warn)
         header_print_r("FLM", "inkling2: FLM_TQ4_PLANE4=1 context clamped to " + std::to_string(p4_cap) +
-                                 " tokens (prefill attention 10-bit descriptor limit = 1023 * 128; plane4 decode/verify "
-                                 "supports up to " + std::to_string(PLANE4_MAX_CONTEXT) + ")");
+                                 " tokens (plane4 maximum context)");
     return std::clamp(requested, 1, p4_cap);
+}
+
+int bf16_context_limit(int requested, int model_max, bool warn) {
+    int cap = std::min(model_max, BF16_PREFILL_MAX_CONTEXT);
+#if !defined(FLM_USE_HRX)
+    cap = std::min(cap, BF16_XRT_MAX_CONTEXT);
+#endif
+    if (requested > cap && warn)
+        header_print_r("FLM", "inkling2: bf16 context clamped to " + std::to_string(cap) +
+                                 " tokens (upstream bf16 limits: prefill 10-bit descriptor = " +
+                                 std::to_string(BF16_PREFILL_MAX_CONTEXT) + ", XRT gl BO_MAX = " +
+                                 std::to_string(BF16_XRT_MAX_CONTEXT) + ")");
+    return std::clamp(requested, 1, cap);
 }
 
 }  // namespace
@@ -71,13 +83,13 @@ inkling2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, int MAX_L)
     if (inkling2_tq4::plane4()) {
         if (inkling2_tq4::plane4_requested() && !inkling2_tq4::enabled())
             header_print_r("WARNING", "inkling2: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
-        // The plane4 decode/verify state supports up to 393216 tokens (gl BO ~1.86 GiB <= BO_MAX 2040 MiB), but
-        // the prefill attention descriptor has a 10-bit block dimension (1023 * 128 = 130944 keys).
+        // The plane4 decode/verify state and the 2-BD KV prefill descriptors both support 393216 tokens
+        // (gl BO ~1.86 GiB <= BO_MAX 2040 MiB; 3072 prefill blocks at 128 keys each).
         this->MAX_L = plane4_context_limit(MAX_L, true);
     } else {
         if (inkling2_tq4::plane4_requested() && !inkling2_tq4::enabled())
             header_print_r("WARNING", "inkling2: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
-        this->MAX_L = std::clamp(MAX_L, 1, model_max);
+        this->MAX_L = bf16_context_limit(MAX_L, model_max, true);
     }
 }
 
@@ -1067,7 +1079,8 @@ void inkling2_npu::update_max_length(uint32_t MAX_L) {
         const int req = (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max());
         this->_impl->MAX_L = plane4_context_limit(req, true);
     } else {
-        this->_impl->MAX_L = std::clamp((int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), 1, model_max);
+        this->_impl->MAX_L = bf16_context_limit(
+            (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), model_max, true);
     }
     this->_impl->model.set_max_length(this->_impl->MAX_L);
     // the device caches are sized for the context length

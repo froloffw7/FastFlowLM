@@ -39,6 +39,11 @@ constexpr size_t PBA = (size_t)193 * YU * 4, PBF = (size_t)2 * D * 4;
 constexpr size_t LW = (size_t)353 * UNIT, L_RW = (size_t)96 * UNIT, L_TH = (size_t)352 * UNIT;
 constexpr int ENDS[5] = {11, 22, 54, 86, 90}, XI3[5] = {1, 2, 0, 0, 0};
 constexpr size_t BO_MAX = (size_t)2040 << 20;
+// bf16 global region: gl_bytes = 4 * NKV * (REC0 + ceil(max_len / KPU) * UNIT) <= BO_MAX.
+constexpr int BF16_XRT_MAX_CONTEXT_DERIVED =
+    (int)((((BO_MAX / (4 * (size_t)NKV)) - REC0) / UNIT) * KPU);
+static_assert(BF16_XRT_MAX_CONTEXT_DERIVED == BF16_XRT_MAX_CONTEXT,
+              "BF16_XRT_MAX_CONTEXT must match the 2040 MiB global decode BO limit");
 
 int slot_of(int g) { return g < 22 ? g : g < 86 ? g + 7 : g - 64; }
 size_t up(size_t x) { return (x + 4095) / 4096 * 4096; }

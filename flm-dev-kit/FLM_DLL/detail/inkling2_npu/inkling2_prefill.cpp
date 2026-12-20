@@ -156,6 +156,7 @@ void inkling2_prefill::prewarm(int T) {
         for (int i = 1; i < 3; i++) this->reserve(Ln.ax[i], bfp::bytes(cov, DIN) / 2);
         this->reserve(Ln.att_o, Le * QD);
         this->reserve(Ln.att_q, at::q_pack_size((int)(Le / at::ROUND)));
+        // 2 * Le * NKV * KV_ROW bf16 units (864 MiB at Le = 393216); Le is size_t so the product cannot overflow int
         this->reserve(Ln.att_kv, 2 * Le * NKV * at::KV_ROW);
         this->reserve(Ln.att_tab, at::TAB_SIZE);
     }
@@ -168,7 +169,11 @@ void inkling2_prefill::prewarm(int T) {
 
 void inkling2_prefill::reserve(buffer<bf16>& b, size_t n) {
     if (b.size() >= n) return;
+    // HRX buffer allocation/release is stream-ordered on the shared runtime stream; serialize it with the NPU
+    // runs (the split halves pack and resize their lane buffers while the other half runs attention).
+    std::lock_guard<std::mutex> npu_lock(this->npu_mu);
     std::lock_guard<std::mutex> lock(this->alloc_mu);
+    if (b.size() >= n) return;
     b = this->npu->create_bo_buffer<bf16>(n);
 }
 
@@ -809,10 +814,11 @@ bool inkling2_prefill::attention_impl(int il, int p0, int T, const float* Q, con
     const int Lb = q0 / at::ROUND * at::ROUND, Le = (q0 + T + at::ROUND - 1) / at::ROUND * at::ROUND;
     const int rounds = (Le - Lb) / at::ROUND;
     const size_t half = (size_t)Le * NKV * at::KV_ROW;   // u16 units of the K (or V) tiles
+    const size_t kv_elems = 2 * half;                    // ~864 MiB at Le = 393216, below BO_MAX 2040 MiB
     lane_buf& Ln = this->lane();
     this->reserve(Ln.att_o, (size_t)(Le - Lb) * QD);
     this->reserve(Ln.att_q, at::q_pack_size(rounds));
-    this->reserve(Ln.att_kv, 2 * half);
+    this->reserve(Ln.att_kv, kv_elems);
     this->reserve(Ln.att_tab, at::TAB_SIZE);
     uint8_t* kv = (uint8_t*)raw(Ln.att_kv);
     // head-major bfp16 tiles of 16 keys, so the shim reads each kv window as one contiguous run
@@ -856,7 +862,7 @@ bool inkling2_prefill::attention_impl(int il, int p0, int T, const float* Q, con
                    in ? R + ((size_t)t * NH + h) * NREL : zero, in ? sinks[(size_t)t * NH + h] : 0.0f);
     }
     at::pack_table(Ln.att_tab.data(), rel_bias);
-    Ln.att_kv.sync_range_to_device_exact(0, 2 * half * sizeof(u16));
+    Ln.att_kv.sync_range_to_device_exact(0, kv_elems * sizeof(u16));
     Ln.att_q.sync_range_to_device_exact(0, at::q_pack_size(rounds) * sizeof(u16));
     Ln.att_tab.sync_range_to_device_exact(0, at::TAB_SIZE * sizeof(u16));
     if (packed) packed();   // the cache is free: the next half's attention packs while this one runs

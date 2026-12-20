@@ -78,10 +78,13 @@ constexpr int CONV_CH = 2 * KVD + 2 * D;   // 6656
 constexpr int CHUNK = 4096;
 constexpr int SUB = 1024;
 constexpr int SWA_RING = SWA + SUB;
-// plane4 (FLM_TQ4=1 FLM_TQ4_PLANE4=1): max context supported by the packed decode/verify state and by the
-// prefill attention descriptors (1023 blocks of 128 keys: the shim BD 10-bit block count).
-constexpr int PLANE4_MAX_CONTEXT = 393216;        // 384k tokens (decode/verify theoretical cap)
-constexpr int PLANE4_PREFILL_MAX_CONTEXT = 1023 * 128;   // 130 944 tokens
+// plane4 (FLM_TQ4=1 FLM_TQ4_PLANE4=1): max context supported by the packed decode/verify state and by
+// prefill_attn.xclbin with the 2-BD KV reshape in gen_seq (3072 blocks of 128 keys = 393216 tokens).
+constexpr int PLANE4_MAX_CONTEXT = 393216;             // 384k tokens (plane4 prefill and decode/verify cap)
+// Baselines keep the upstream limits: one prefill BD carries at most 1023 blocks of 128 keys (130944 keys),
+// and the XRT fused bf16 global BO_MAX (2040 MiB) covers up to 112832 tokens.
+constexpr int BF16_PREFILL_MAX_CONTEXT = 1023 * 128;   // 130 944 tokens
+constexpr int BF16_XRT_MAX_CONTEXT = 112832;           // 2040 MiB gl BO in the bf16 inkling2_fused layout
 
 inline bool is_global(int layer) { return layer % BLOCK == BLOCK - 1; }
 /// \brief the weight layer of cache slot s
