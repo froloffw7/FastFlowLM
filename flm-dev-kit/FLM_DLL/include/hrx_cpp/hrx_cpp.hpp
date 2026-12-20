@@ -108,6 +108,16 @@ inline Runtime& rt() {
     return r;
 }
 
+// One process-wide recursive mutex serializing every operation on the single HRX
+// stream: BO allocation/release (which are stream-ordered), executable creation,
+// and run dispatches/waits. Engines must hold it over a start()+wait() window so
+// no two dispatches are in flight at once; recursion lets low-level helpers and
+// engine windows nest without deadlocking.
+inline std::recursive_mutex& stream_mu() {
+    static auto* m = new std::recursive_mutex();
+    return *m;
+}
+
 // Report (do not swallow) an HRX error. Returns true if status was an error.
 // FLM dispatch silently ignored synchronize/dispatch failures, which turns a
 // failed ERT_CMD_CHAIN (e.g. a missing host patch table) into silent no-op
@@ -411,8 +421,9 @@ public:
     bo() = default;
     virtual ~bo() {
         if (owns_ && hbuf_) {
+            std::lock_guard<std::recursive_mutex> lk(stream_mu());
             {
-                std::lock_guard<std::mutex> lk(buf_coh_mu());
+                std::lock_guard<std::mutex> clk(buf_coh_mu());
                 buf_coh().erase(hbuf_);
             }
             hrx_buffer_release(hbuf_);
@@ -490,6 +501,7 @@ namespace ext {
 class bo : public hrx::bo {
 public:
     bo(const device& /*dev*/, size_t sz) {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         Runtime& r = rt();
         size_ = sz;
         owns_ = true;
@@ -650,6 +662,7 @@ public:
     }
 
     void record() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         if (!exe_) {
             std::fprintf(stderr, "[hrx][ERROR] run::record with null executable\n");
             return;
@@ -666,12 +679,14 @@ public:
     }
 
     void start() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         record();
         hrx_status_t s = hrx_stream_flush(rt().stream);
         hrx_report(s, "run::start hrx_stream_flush");
     }
 
     ert_cmd_state wait() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         hrx_status_t s = hrx_stream_wait(rt().stream);
         bool err = hrx_report(s, "run::wait hrx_stream_wait");
         hrx_mark_dispatched(binds_);
@@ -691,11 +706,13 @@ public:
     void reset() { runs_.clear(); }
 
     void execute() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         for (auto& r : runs_) r.record();
         hrx_status_t s = hrx_stream_flush(rt().stream);
         hrx_report(s, "runlist::execute hrx_stream_flush");
     }
     ert_cmd_state wait() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         hrx_status_t s = hrx_stream_wait(rt().stream);
         bool err = hrx_report(s, "runlist::wait hrx_stream_wait");
         for (auto& r : runs_) hrx_mark_dispatched(r.binds_);

@@ -20,6 +20,13 @@
 #include "inkling2_launch.hpp"
 #include "typedef.hpp"
 
+#if defined(FLM_USE_HRX)
+// The HRX backend has one process-wide stream: every component shares its lock.
+using inkling2_npu_mutex = std::recursive_mutex;
+#else
+using inkling2_npu_mutex = std::mutex;
+#endif
+
 class inkling2_prefill final : public inkling2_host::mm_offload {
 public:
     /// \param xclbin path of mm_rtm2_glu.xclbin
@@ -108,7 +115,11 @@ private:
         buffer<bf16> att_o, att_q, att_kv, att_tab;   // attention output, query packs, K/V frame, bias table
     } lanes[2];
     lane_buf& lane();
-    std::mutex npu_mu;     // the NPU runs, the apps and their sequences
+#if defined(FLM_USE_HRX)
+    inkling2_npu_mutex& npu_mu = hrx::stream_mu();   // shared process-wide HRX stream lock
+#else
+    inkling2_npu_mutex npu_mu;     // the NPU runs, the apps and their sequences
+#endif
     std::mutex alloc_mu;   // device buffer allocation
     buffer<bf16> ex, egu, ea, ey;
     // attention: its xclbin (or the mm context with the switches), one app per frame: a new sequence costs its

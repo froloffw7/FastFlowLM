@@ -21,7 +21,6 @@
 
 #include "inkling2_fused.hpp"
 
-#if !defined(FLM_USE_HRX)
 class inkling2_verify8 {
 public:
     static constexpr int NB = 8;
@@ -148,7 +147,7 @@ private:
     bool run_seg(int j, int stages);
     void host_attn_ctrl(int j);
     void host_ffn_ctrl(int j);
-    void sync_range(size_t at, size_t n) { this->io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, n, at); }
+    void sync_range(size_t at, size_t n) { this->io.sync_range_to_device_exact(at, n); }
     void hdr_mix(size_t at, const mix_cfg& C, int t, int rep);
     void add_A(int j);
     void add_proj(int j);
@@ -174,7 +173,7 @@ private:
     } hs;
     void add_Z();
     struct prep_t {
-        xrt::run run;
+        flm_rt::run run;
         std::vector<std::pair<size_t, size_t>> want;
         double tseq = 0, tcreate = 0;
         int j = -1, stages = 0;
@@ -224,6 +223,3 @@ private:
     npu_sequence* seq = nullptr;
     std::chrono::steady_clock::time_point t_build;
 };
-#else
-class inkling2_verify8 {};
-#endif

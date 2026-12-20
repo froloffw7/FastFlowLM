@@ -77,7 +77,7 @@ static_assert(CB4[0] == -2.734375f && CB4[7] == -0.1279296875f &&
               "CB4 must stay the bf16 values of the shared codebook");
 /// Per-index sign * 1/sqrt(DH) of the codec domain transform (seed 0x1234),
 /// folded into one vector multiply before (forward) or after (inverse) WHT.
-struct sign_scale_table {
+struct alignas(64) sign_scale_table {
     float v[DIM];
     constexpr sign_scale_table() : v() {
         uint32_t s = P4_SEED;

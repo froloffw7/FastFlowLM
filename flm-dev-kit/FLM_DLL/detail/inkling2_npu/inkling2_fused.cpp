@@ -22,8 +22,6 @@
 #include "launch/txn/elf.hpp"
 #endif
 
-#if !defined(FLM_USE_HRX)   // see inkling2_fused.hpp
-
 using namespace inkling2_host;
 
 namespace {
@@ -38,10 +36,15 @@ constexpr size_t PBA = (size_t)193 * YU * 4, PBF = (size_t)2 * D * 4;
 // per layer in argument 1: dense rows (sinks, K / V conv weights; 96 units), router (256), top-k header (1)
 constexpr size_t LW = (size_t)353 * UNIT, L_RW = (size_t)96 * UNIT, L_TH = (size_t)352 * UNIT;
 constexpr int ENDS[5] = {11, 22, 54, 86, 90}, XI3[5] = {1, 2, 0, 0, 0};
-constexpr size_t BO_MAX = (size_t)2040 << 20;
-// bf16 global region: gl_bytes = 4 * NKV * (REC0 + ceil(max_len / KPU) * UNIT) <= BO_MAX.
+constexpr size_t BO_MAX_XRT = (size_t)2040 << 20;
+#if defined(FLM_USE_HRX)
+constexpr size_t BO_MAX = (size_t)3 * 1024 * 1024 * 1024 - 1024 * 1024;   // HRX shim limit 3 GiB (after 1 MiB padding)
+#else
+constexpr size_t BO_MAX = BO_MAX_XRT;
+#endif
+// bf16 global region: gl_bytes = 4 * NKV * (REC0 + ceil(max_len / KPU) * UNIT) <= BO_MAX_XRT.
 constexpr int BF16_XRT_MAX_CONTEXT_DERIVED =
-    (int)((((BO_MAX / (4 * (size_t)NKV)) - REC0) / UNIT) * KPU);
+    (int)((((BO_MAX_XRT / (4 * (size_t)NKV)) - REC0) / UNIT) * KPU);
 static_assert(BF16_XRT_MAX_CONTEXT_DERIVED == BF16_XRT_MAX_CONTEXT,
               "BF16_XRT_MAX_CONTEXT must match the 2040 MiB global decode BO limit");
 
@@ -53,8 +56,12 @@ npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
 
 // A run that does not complete leaves cores stalled; tearing its hw context down right away can wedge amdxdna. On a
 // timeout: mark the device suspect (a test harness's INKLING2_SUSPECT_FILE), keep the context alive past the driver's
-// 60 s job timeout, then report.
-ert_cmd_state wait_run(xrt::run& run, int ms) {
+// 60 s job timeout, then report. HRX has no timed wait: wait() waits the single process stream.
+ert_cmd_state wait_run(flm_rt::run& run, int ms) {
+#if defined(FLM_USE_HRX)
+    (void)ms;
+    return run.wait();
+#else
     ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
     try { st = run.wait(std::chrono::milliseconds(ms)); } catch (const std::exception& e) { std::fprintf(stderr, "inkling2 fused: wait: %s\n", e.what()); }
     if (st != ERT_CMD_STATE_COMPLETED) {
@@ -67,6 +74,7 @@ ert_cmd_state wait_run(xrt::run& run, int ms) {
         try { st = run.wait(std::chrono::milliseconds(1)); } catch (...) {}
     }
     return st;
+#endif
 }
 }   // namespace
 
@@ -164,6 +172,9 @@ inkling2_fused::inkling2_fused(npu_xclbin_manager* npu, const std::string& xclbi
     if ((int)this->src.size() != NL) throw std::runtime_error("inkling2 fused: need every layer's weights");
     this->mgr = npu->register_xclbin(xclbin);
     if (const char* e = getenv("INKLING2_FUSED_PIPE")) this->pipe = atoi(e) != 0;
+#if defined(FLM_USE_HRX)
+    this->pipe = false;   // one HRX stream: do not create the next run while this one is in flight
+#endif
     for (auto& a : this->apps) {
         a = this->mgr->create_app();
 #if !defined(FLM_USE_HRX)
@@ -181,7 +192,7 @@ inkling2_fused::inkling2_fused(npu_xclbin_manager* npu, const std::string& xclbi
     this->PY = 4 * UNIT;
     this->AH = this->PY + (size_t)(NG + 3) * YU * 4;
     this->OH = up(this->AH + (size_t)NAPP * NKV * 128);
-    this->OY = this->OH + 2 * UNIT;
+    this->OY = this->OH + 2 * this->OHU;
     this->ST = up(this->OY + (size_t)2 * OG * YU * 4);
     this->R_HDR = up(this->ST + (size_t)4 * D * 4);
     this->E_HDR = this->R_HDR + UNIT;
@@ -237,7 +248,7 @@ inkling2_fused::inkling2_fused(npu_xclbin_manager* npu, const std::string& xclbi
     plan_proj(this->pp1, this->H1);
     plan_proj(this->pp3, this->H3);
     for (int hu = 0; hu < 2; hu++) {
-        int* oh = (int*)(this->io.data() + this->OH + hu * UNIT);
+        int* oh = (int*)(this->io.data() + this->OH + hu * this->OHU);
         oh[0] = OP_GEMV; oh[1] = 3; oh[2] = 6;
     }
     ((int*)(this->io.data() + this->R_HDR))[0] = OP_ROUTER;
@@ -504,14 +515,14 @@ void inkling2_fused::store_state(model& m) {
             const size_t car = inkling2_tq4::P4_CARRIER_BYTES;
             for (int g = 0; g < NKV; g++) {
                 const size_t Rg = off + (size_t)(g / 2) * rs + (size_t)(g & 1) * REC0;
-                bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)4 * 1024, Rg + RING);
+                bo.sync_range_from_device_exact(Rg + RING, (size_t)4 * 1024);
             }
             for (int col = 0; col < 4; col++) {
                 const size_t C0 = off + (size_t)col * rs + 2 * REC0;
                 if (I.glob) {
                     if (p > q0) {
                         const int g0 = q0 / 16, g1 = (p - 1) / 16;
-                        bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)(g1 - g0 + 1) * car, C0 + (size_t)g0 * car);
+                        bo.sync_range_from_device_exact(C0 + (size_t)g0 * car, (size_t)(g1 - g0 + 1) * car);
                     }
                 } else {
                     bool synced[SWA / 16] = {};
@@ -519,7 +530,7 @@ void inkling2_fused::store_state(model& m) {
                         const int group = (q % SWA) / 16;
                         if (synced[group]) continue;
                         synced[group] = true;
-                        bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, car, C0 + (size_t)group * car);
+                        bo.sync_range_from_device_exact(C0 + (size_t)group * car, car);
                     }
                 }
             }
@@ -539,12 +550,12 @@ void inkling2_fused::store_state(model& m) {
         } else {
             for (int g = 0; g < NKV; g++) {
                 const size_t Rg = off + (size_t)g * rs;
-                bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)4 * 1024, Rg + RING);
+                bo.sync_range_from_device_exact(Rg + RING, (size_t)4 * 1024);
                 for (int q = q0; q < p;) {
                     // one sync per run of consecutive records (a sliding-window slot wraps once at most)
                     const int r0 = rec(q), n = I.glob ? p - q : std::min(p - q, SWA - r0);
                     const size_t u0 = (size_t)r0 / KPU, u1 = (size_t)(r0 + n - 1) / KPU + 1;
-                    bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (u1 - u0) * UNIT, Rg + REC0 + u0 * UNIT);
+                    bo.sync_range_from_device_exact(Rg + REC0 + u0 * UNIT, (u1 - u0) * UNIT);
                     q += n;
                 }
             }
@@ -611,7 +622,7 @@ void inkling2_fused::begin_token(int id) {
     this->io.sync_to_device();
 }
 
-void inkling2_fused::sync_range(size_t at, size_t n) { this->io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, n, at); }
+void inkling2_fused::sync_range(size_t at, size_t n) { this->io.sync_range_to_device_exact(at, n); }
 
 // INKLING2_CTRL_CHECK (test only): an out mode 3 query's bf16 x / rms(x) vs the host's from its fp32 x
 void inkling2_fused::ctrl_check(const uint8_t* q) {
@@ -853,6 +864,9 @@ bool inkling2_fused::run_token() {
 // one run per token: start this position's run (created during the previous run if it was for this position), then
 // build and create the next position's in the other app while this one is on the device
 bool inkling2_fused::run_token_pipe() {
+#if defined(FLM_USE_HRX)
+    std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
+#endif
     const int p = this->pos;
     auto build = [&](int at) {
         this->cur = at & 1;
@@ -861,13 +875,13 @@ bool inkling2_fused::run_token_pipe() {
         seq->clear_cmds();
         for (int j = 0; j < NAPP; j++) add_steps(j, ST_ALL | ST_Z);
         seq->cmds2seq();
-        xrt::run r = this->app().create_run(this->io, this->wt, this->gl[0], this->gl[1], this->cw);
+        flm_rt::run r = this->app().create_run(this->io, this->wt, this->gl[0], this->gl[1], this->cw);
         this->pos = p;
         this->want.clear();
         return r;
     };
     const auto t0 = std::chrono::steady_clock::now();
-    std::optional<xrt::run> run;
+    std::optional<flm_rt::run> run;
     if (this->next_run && this->next_pos == p) run = std::move(this->next_run);
     else run = build(p);
     this->next_run.reset();
@@ -888,7 +902,7 @@ bool inkling2_fused::run_token_pipe() {
             return false;
         }
         const auto t3 = std::chrono::steady_clock::now();
-        this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)D * 2, this->XZ);
+        this->io.sync_range_from_device_exact(this->XZ, (size_t)D * 2);
         const auto t4 = std::chrono::steady_clock::now();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         this->t_seq += ms(t0, t1);
@@ -912,7 +926,7 @@ bool inkling2_fused::run_token_pipe() {
         return false;
     }
     const auto t3 = std::chrono::steady_clock::now();
-    this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)D * 2, this->XZ);
+    this->io.sync_range_from_device_exact(this->XZ, (size_t)D * 2);
     const auto t4 = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     this->t_seq += ms(t0, t1);
@@ -1025,7 +1039,7 @@ void inkling2_fused::add_steps(int j, int stages) {
     const proj_plan& PP = I.three ? this->pp3 : this->pp1;
     const size_t H = I.three ? this->H3 : this->H1;
     const layer_src& Ls = this->src[I.il];
-    const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
+    const uint64_t wa = Ls.w->device_address();
     npu_sequence* seq = this->app().seq();
     // an MM2S BD at an absolute device address (any buffer): written unpushed, its address patched, then pushed
     auto abs_mm2s = [&](int col, int r, int bd, uint64_t a, int elem, const std::vector<uint32_t>& sizes, const std::vector<uint32_t>& strides) {
@@ -1082,8 +1096,10 @@ void inkling2_fused::add_steps(int j, int stages) {
                 const size_t carriers = colbase + 2 * REC0;
                 const int grp = rec / 16, slot = rec % 16;
                 const size_t carrier = carriers + (size_t)grp * car;
-                const size_t o_at = this->OH + (size_t)(g / 4) * UNIT + X_OFF + (size_t)(g % 4) * 768;
-                // S2MM stream order: ring row (256 f), record descriptor 136 B + 376 B pad, O (192 f)
+                const size_t o_at = this->OH + (size_t)(g / 4) * this->OHU + this->O_FIRST + (size_t)(g % 4) * this->O_STEP;
+                // S2MM stream order: ring row (256 f), record descriptor 136 B + 376 B pad, O (192 f).
+                // Exactly 6 output BDs per head on HRX: merge the descriptor pad and O into one
+                // linear 286-word BD whose 94-word pad lands in the reserved gap before each O.
                 seq->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(4), it_channel_0,
                                        {0, 0, 0, (uint32_t)((meta + RING + (size_t)(p & 3) * 1024) / 4)}, {1, 1, 1, 256}, {0, 0, 0, 1});
                 seq->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(5), it_channel_0,
@@ -1095,9 +1111,7 @@ void inkling2_fused::add_steps(int j, int stages) {
                 seq->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(8), it_channel_0,
                                        {0, 0, 0, (uint32_t)((carrier + inkling2_tq4::P4_CHUNK_BYTES + 2048 + (size_t)hi * 64 + (size_t)slot * 4) / 4)}, {1, 1, 1, 1}, {0, 0, 0, 1});
                 seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[g], npu_bd_id(9), it_channel_0,
-                                       {0, 0, 0, (uint32_t)((this->P4_SINK + (size_t)g * 512) / 4)}, {1, 1, 1, 94}, {0, 0, 0, 1});
-                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[g], npu_bd_id(10), it_channel_0,
-                                       {0, 0, 0, (uint32_t)(o_at / 4)}, {1, 1, 1, 192}, {0, 0, 0, 1});
+                                       {0, 0, 0, (uint32_t)((o_at - 94 * 4) / 4)}, {1, 1, 1, 94 + 192}, {0, 0, 0, 1});
                 // MM2S stream: header, Q/gate, A block, head metadata, shared column carriers
                 seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(0), it_channel_0, {0, 0, 0, (uint32_t)(AHj + g * 128)}, {1, 1, 1, 128}, {0, 0, 0, 1});
                 seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(1), it_channel_0, {0, 0, 0, (uint32_t)(Q0 + g * 1536)}, {1, 1, 2, 1536}, {0, 0, QD * 4, 1});
@@ -1108,11 +1122,11 @@ void inkling2_fused::add_steps(int j, int stages) {
                                            {1, 1, 1, (uint32_t)((size_t)ncar * car)}, {0, 0, 0, 1});
             }
             for (int g = 0; g < NKV; g++)
-                for (int i = 0; i < 7; i++) seq->npu_dma_wait(IT[g], S2MM, it_channel_0);
+                for (int i = 0; i < 6; i++) seq->npu_dma_wait(IT[g], S2MM, it_channel_0);
         } else {
             for (int g = 0; g < NKV; g++) {
                 const size_t rsg = W0 + g * rs, ru = rsg + REC0 + (size_t)(rec / KPU) * UNIT;
-                const size_t o_at = this->OH + (size_t)(g / 4) * UNIT + X_OFF + (g % 4) * 768;
+                const size_t o_at = this->OH + (size_t)(g / 4) * this->OHU + this->O_FIRST + (size_t)(g % 4) * this->O_STEP;
                 seq->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(4), it_channel_0, {0, 0, 0, (uint32_t)((rsg + RING + (p & 3) * 1024) / 4)}, {1, 1, 1, 256}, {0, 0, 0, 1});
                 seq->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(5), it_channel_0, {0, 0, 0, (uint32_t)((ru + (rec % KPU) * 16) / 4)}, {1, 1, 16, 4}, {0, 0, 32, 1});
                 seq->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(7), it_channel_0, {0, 0, 0, (uint32_t)((ru + 2048 + (rec % KPU) * 256) / 4)}, {1, 1, 1, 64}, {0, 0, 0, 1});
@@ -1129,8 +1143,15 @@ void inkling2_fused::add_steps(int j, int stages) {
     if (stages & ST_OPROJ) {
         for (int c = 0; c < 16; c++) {
             const int col = c % 8, r = c / 8, hu = c / 8, jj = c % 8;
+            const size_t obase = this->OH + (size_t)hu * this->OHU;
             seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((this->OY + (size_t)(hu * OG + 3 * jj) * YU * 4) / 4)}, {1, 1, 1, (uint32_t)(3 * YU)}, {0, 0, 0, 1});
-            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)(this->OH + hu * UNIT)}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+            // The o-projection header unit is assembled as a 4736-byte stream:
+            // 128 B header, 4 x 768 B O rows gathered from the spaced slots
+            // (stride O_STEP), then 1536 B unread padding to fill the unit.
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(6 + r), chn(r), {0, 0, 0, (uint32_t)obase}, {1, 1, 1, 128}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)(obase + this->O_FIRST)},
+                                   {1, 1, 4, 768}, {0, 0, (uint32_t)this->O_STEP, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(10 + r), chn(r), {0, 0, 0, (uint32_t)this->P4_SINK}, {1, 1, 1, 1536}, {0, 0, 0, 1});
             abs_mm2s(col, r, 2 * r + 1, wa + Ls.o + (size_t)(3 * jj * ONC + 6 * hu) * 3 * UNIT, 4, {1, 3, 333, 64}, {0, (uint32_t)(ONC * 3 * UNIT / 4), 64, 1});
         }
         for (int c = 0; c < 16; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
@@ -1187,11 +1208,14 @@ void inkling2_fused::add_steps(int j, int stages) {
 
 // run the steps added since the sequence was cleared; then the io host copy (all of it, or the ranges the host reads)
 bool inkling2_fused::submit(int stages) {
+#if defined(FLM_USE_HRX)
+    std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
+#endif
     npu_sequence* seq = this->app().seq();
     const auto t0 = this->t_build;
     seq->cmds2seq();
     const auto t1 = std::chrono::steady_clock::now();
-    xrt::run run = this->app().create_run(this->io, this->wt, this->gl[0], this->gl[1], this->cw);
+    flm_rt::run run = this->app().create_run(this->io, this->wt, this->gl[0], this->gl[1], this->cw);
     this->t_create += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
 #if !defined(FLM_USE_HRX)
     if (this->lmh_state) {
@@ -1206,7 +1230,7 @@ bool inkling2_fused::submit(int stages) {
     const auto t2 = std::chrono::steady_clock::now();
     if (this->sync_all) this->io.sync_from_device();
     else
-        for (const auto& r : this->want) this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, r.second, r.first);
+        for (const auto& r : this->want) this->io.sync_range_from_device_exact(r.first, r.second);
     this->want.clear();
     const auto t3 = std::chrono::steady_clock::now();
     this->t_seq += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1217,5 +1241,3 @@ bool inkling2_fused::submit(int stages) {
     this->n_by[stages & 127]++;
     return true;
 }
-
-#endif   // !FLM_USE_HRX
