@@ -1213,8 +1213,10 @@ bool inkling2_fused::submit(int stages) {
 #endif
     npu_sequence* seq = this->app().seq();
     const auto t0 = this->t_build;
+    const auto tc0 = std::chrono::steady_clock::now();
     seq->cmds2seq();
     const auto t1 = std::chrono::steady_clock::now();
+    this->t_cmds += std::chrono::duration<double, std::milli>(t1 - tc0).count();
     flm_rt::run run = this->app().create_run(this->io, this->wt, this->gl[0], this->gl[1], this->cw);
     this->t_create += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
 #if !defined(FLM_USE_HRX)
@@ -1223,8 +1225,12 @@ bool inkling2_fused::submit(int stages) {
     } else
 #endif
     {
+        const auto ts0 = std::chrono::steady_clock::now();
         run.start();
+        const auto ts1 = std::chrono::steady_clock::now();
+        this->t_start += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
         const ert_cmd_state st = wait_run(run, 5000);
+        this->t_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts1).count();
         if (st != ERT_CMD_STATE_COMPLETED) return false;
     }
     const auto t2 = std::chrono::steady_clock::now();

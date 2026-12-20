@@ -127,6 +127,9 @@ public:
     int n_run = 0;
     double t_create = 0;   // of t_run: create_run (the sequence's module setup)
     double t_pre = 0;      // the next position's sequence build and create_run, while a run is on the device
+    double t_cmds = 0;     // of t_seq: cmds2seq (the rest is prepare/add_steps)
+    double t_start = 0;    // of t_run: run.start (HRX: dirty-buffer h2d flush + dispatch + stream flush)
+    double t_wait = 0;     // of t_run: wait_run (device execution)
     double t_by[128] = {};   // run time by step mask (& 127)
     int n_by[128] = {};
 

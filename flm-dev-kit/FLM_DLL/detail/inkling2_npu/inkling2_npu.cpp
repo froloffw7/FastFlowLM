@@ -167,9 +167,20 @@ void inkling2_npu::Impl::decode_npu(int id) {
         this->on_device = true;
         this->dev_ids.clear();
     }
+    static const bool decode_time = std::getenv("INKLING2_DECODE_TIME") != nullptr;
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto T0 = now();
+    const double q0 = this->fused->t_seq, c0 = this->fused->t_create, r0 = this->fused->t_run, y0 = this->fused->t_sync;
+    const double m0 = this->fused->t_cmds, s0 = this->fused->t_start, w0 = this->fused->t_wait;
+    const int n0 = this->fused->n_run;
     for (int attempt = 0;; attempt++) {
+        const auto tb0 = now();
         this->fused->begin_token(id);
-        if (!this->fused->run_token()) {
+        const auto tb1 = now();
+        const bool ran = this->fused->run_token();
+        const auto tr1 = now();
+        if (!ran) {
             // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
             header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
             this->fused.reset();
@@ -179,6 +190,7 @@ void inkling2_npu::Impl::decode_npu(int id) {
             this->model.run(&id, 1, this->logits_f32.data());
             return;
         }
+        const auto tl0 = now();
         if (this->fused->lm_on_npu()) {
             this->fused->logits(this->logits_f32.data());
         } else {
@@ -190,7 +202,24 @@ void inkling2_npu::Impl::decode_npu(int id) {
             }
             lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
         }
-        if (!sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1)) break;
+        const auto tl1 = now();
+        const bool sick = sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1);
+        if (!sick) {
+            if (decode_time) {
+                const int pos = this->fused->position();
+                const double seq = this->fused->t_seq - q0, cmds = this->fused->t_cmds - m0;
+                const double create = this->fused->t_create - c0, run = this->fused->t_run - r0;
+                const double start = this->fused->t_start - s0, wait = this->fused->t_wait - w0;
+                const double sync = this->fused->t_sync - y0;
+                std::fprintf(stderr,
+                             "[INKLING2_DECODE_TIME] pos=%d nrun=%d total=%.3f begin=%.3f run=%.3f seq=%.3f add=%.3f cmds=%.3f "
+                             "create=%.3f start=%.3f wait=%.3f sync=%.3f lm=%.3f sick=%.3f\n",
+                             pos, this->fused->n_run - n0, ms(T0, now()), ms(tb0, tb1), ms(tb1, tr1), seq, seq - cmds,
+                             cmds, create, start, wait, sync, ms(tl0, tl1), ms(tl1, now()));
+                std::fflush(stderr);
+            }
+            break;
+        }
         if (attempt == 0) {
             header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
             this->recover_npu();
