@@ -73,10 +73,11 @@ __attribute__((noinline)) aie::vector<float, 32> dots_out(v64accfloat s0, v64acc
 // column g >> 1, key slot s of the carrier at codes s*128 + hi*64 and rms
 // 2048 + hi*64 + s*4 (u16 LE in the low half).
 //
-// q is [3 heads][hi 128 | lo 128] bf16. decode8() turns 4 code bytes into 8
-// centroids in a vector register and the dot consumes them immediately; the
-// hi and lo halves of q are both mac'ed so the bf16 score keeps the fp32
-// precision of the split. The record's key rms scales the final dot.
+// q is [3 heads][hi 128 | lo 128] bf16. decode16() turns 8 code bytes into 16
+// centroids in a vector register; each 32-dim key chunk is decoded once and
+// reused for all three query heads, and the hi and lo halves of q are both
+// mac'ed so the bf16 score keeps the fp32 precision of the split. The record's
+// key rms scales the decoded chunk before the dot.
 // Output matches dots_out(): [8 records][4 (3 heads, 0)].
 // ---------------------------------------------------------------------------
 constexpr int P4_UNIT_K_OFF = 0;
@@ -90,28 +91,39 @@ __attribute__((noinline, minsize)) aie::vector<float, 32> qk_dot_p4(const bf16* 
 #pragma clang loop unroll(disable)
     for (int r = 0; r < KPU; r++) {
         out[4 * r + 3] = 0.0f;
-        const uint8_t* codes = kchunk + (slot0 + r) * (inkling2_tq4::P4_HEADS_PER_COL * inkling2_tq4::P4_CODE_BYTES) +
-                               head_hi * inkling2_tq4::P4_CODE_BYTES;
+        const uint8_t* codes = kchunk + inkling2_tq4::p4_code_off(slot0 + r, head_hi);
         uint16_t rq;
-        __builtin_memcpy(&rq, kchunk + 2048 + head_hi * 64 + (slot0 + r) * 4, sizeof(rq));
-        // the key's rms as a bf16 vector (folded into the decoded centroids: a
+        __builtin_memcpy(&rq, kchunk + inkling2_tq4::p4_rms_off(slot0 + r, head_hi), sizeof(rq));
+        // the key's rms as a bf16 scalar (folded into the decoded chunk: a
         // scalar float mul would be a libcall)
-        const aie::vector<bf16, 8> rmsv = aie::mul(
+        const bf16 rms = aie::mul(
             aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)rq), 0)).to_vector<bf16>(),
-            aie::broadcast<bf16, 8>((bf16)flm::tq4::RMS_STEP16)).to_vector<bf16>();
+            aie::broadcast<bf16, 8>((bf16)flm::tq4::RMS_STEP16)).to_vector<bf16>().get(0);
+        // Decode each 32-dim key chunk once and reuse it for the three query
+        // heads instead of re-decoding and rms-scaling it once per head.
+        aie::accum<accfloat, 32> acc0 = aie::zeros<accfloat, 32>();
+        aie::accum<accfloat, 32> acc1 = aie::zeros<accfloat, 32>();
+        aie::accum<accfloat, 32> acc2 = aie::zeros<accfloat, 32>();
+        const bf16* const q0 = q;
+        const bf16* const q1 = q + 2 * DH;
+        const bf16* const q2 = q + 4 * DH;
+        const aie::vector<bf16, 32> rms32x2 = aie::broadcast<bf16, 32>(rms);
 #pragma clang loop unroll(disable)
-        for (int h = 0; h < 3; h++) {
-            aie::accum<accfloat, 16> acc = aie::zeros<accfloat, 16>();
-#pragma clang loop unroll(disable)
-            for (int d = 0; d < inkling2_tq4::DIM; d += 16) {
-                const aie::vector<bf16, 16> c = aie::mul(
-                    aie::concat(inkling2_tq4::decode8(codes + d / 2), inkling2_tq4::decode8(codes + d / 2 + 4)),
-                    aie::concat(rmsv, rmsv)).to_vector<bf16>();
-                acc = aie::mac(acc, c, aie::load_v<16>(q + 256 * h + d));
-                acc = aie::mac(acc, c, aie::load_v<16>(q + 256 * h + 128 + d));
-            }
-            out[4 * r + h] = aie::reduce_add(acc.to_vector<float>());
+        for (int d = 0; d < inkling2_tq4::DIM; d += 32) {
+            const uint8_t* const cp = codes + d / 2;
+            const aie::vector<bf16, 32> kv = aie::mul(
+                aie::concat(inkling2_tq4::decode16(cp), inkling2_tq4::decode16(cp + 8)),
+                rms32x2).to_vector<bf16>();
+            acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + d));
+            acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + DH + d));
+            acc1 = aie::mac(acc1, kv, aie::load_v<32>(q1 + d));
+            acc1 = aie::mac(acc1, kv, aie::load_v<32>(q1 + DH + d));
+            acc2 = aie::mac(acc2, kv, aie::load_v<32>(q2 + d));
+            acc2 = aie::mac(acc2, kv, aie::load_v<32>(q2 + DH + d));
         }
+        out[4 * r + 0] = aie::reduce_add(acc0.to_vector<float>());
+        out[4 * r + 1] = aie::reduce_add(acc1.to_vector<float>());
+        out[4 * r + 2] = aie::reduce_add(acc2.to_vector<float>());
     }
     return aie::load_v<32>(out);
 }

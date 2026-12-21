@@ -460,14 +460,33 @@ __attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, c
 #endif
 
 #if defined(PLANE4_KV)
+// Decode nrec records of one head half of a plane4 V chunk into bf16
+// [nrec][DH] once for all NR rows (the scratch at a + X_RB is free during the
+// attention pass, before O is written there).
+__attribute__((noinline, minsize)) void decode_v_p4(bf16* dst, const uint8_t* vchunk, int nrec, int head_hi, int slot0) {
+    const uint8_t* vcodes = vchunk + head_hi * inkling2_tq4::P4_CODE_BYTES;
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < nrec; k++) {
+        const uint8_t* codes = vcodes + (slot0 + k) * inkling2_tq4::P4_SLOT_STRIDE_BYTES;
+#pragma clang loop unroll(disable)
+        for (int d = 0; d < DH; d += 32) {
+            const uint8_t* cp = codes + d / 2;
+            aie::store_v(dst + DH * k + d,
+                         aie::concat(inkling2_tq4::decode16(cp), inkling2_tq4::decode16(cp + 8)));
+        }
+    }
+}
+
 // Register-decoder P*V for one plane4 half unit. The unit is a 16-key carrier
 // (or the self-pass scratch chunk): V chunk at +2176 = [16 keys][2 heads]
-// [64 B codes] then [2 heads][16 keys][4 B rms]. The records slot0 ..
-// slot0 + nrec - 1 of this core's head half are decoded one 8-dim block at a
-// time (block outer, record inner: one accumulator load / store per block) and
-// scaled by p * rms into the three heads' P V accumulators.
-__attribute__((noinline, minsize)) void attn_tail_p4(float* st, float* sh, const uint8_t* vchunk, int nrec,
-                                                     int head_hi, int slot0) {
+// [64 B codes] then [2 heads][16 keys][4 B rms]. vdec holds the decoded V
+// rows of this head half (decode_v_p4 ran once for all NR rows). The records
+// slot0 .. slot0 + nrec - 1 are processed one 32-dim block at a time (block
+// outer, record inner: one accumulator load / store per block) and scaled by
+// p * rms into the three heads' P V accumulators; the per-record rms and
+// p * rms products are precomputed once for all four 32-dim blocks.
+__attribute__((noinline, minsize)) void attn_tail_p4(float* st, float* sh, const bf16* vdec, const uint8_t* vchunk,
+                                                     int nrec, int head_hi, int slot0) {
     const v32 sc = aie::load_v<32>(sh + SH_CV);
     const aie::vector<bf16, 32> ph = aie::select(
         exp2_p(aie::sub(sc, aie::load_v<32>(st + ST_M))),
@@ -477,26 +496,33 @@ __attribute__((noinline, minsize)) void attn_tail_p4(float* st, float* sh, const
     bf16* pp = (bf16*)(sh + SH_P);
     // p scaled by the rms step once (vector bf16: scalar float math is a libcall)
     aie::store_v(pp, aie::mul(ph, aie::broadcast<bf16, 32>((bf16)flm::tq4::RMS_STEP16)).to_vector<bf16>());
-    const uint8_t* vcodes = vchunk + head_hi * inkling2_tq4::P4_CODE_BYTES;
-    const uint8_t* vrms = vchunk + 2048 + head_hi * 64;
+    const uint8_t* vrms = vchunk + inkling2_tq4::P4_COL_CODE_BYTES + head_hi * inkling2_tq4::P4_HEAD_RMS_BYTES;
+    // The scaled probabilities depend only on the key, not on the dimension
+    // chunk: decode each key's rms and fold it into p once for all DH/32 chunks.
+    alignas(aie::vector_decl_align) bf16 ps[32];
 #pragma clang loop unroll(disable)
-    for (int d = 0; d < DH; d += 16) {   // one 16-dim block of every record
-        aie::accum<accfloat, 16> a0(aie::load_v<16>(st + d)), a1(aie::load_v<16>(st + DH + d)),
-            a2(aie::load_v<16>(st + 2 * DH + d));
+    for (int k = 0; k < nrec; k++) {
+        uint16_t q;
+        __builtin_memcpy(&q, vrms + 4 * (slot0 + k), sizeof(q));
+        const aie::vector<bf16, 8> rv =
+            aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)q), 0)).to_vector<bf16>();
+        ps[4 * k + 0] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * k]), rv).to_vector<bf16>().get(0);
+        ps[4 * k + 1] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * k + 1]), rv).to_vector<bf16>().get(0);
+        ps[4 * k + 2] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * k + 2]), rv).to_vector<bf16>().get(0);
+    }
+#pragma clang loop unroll(disable)
+    for (int d = 0; d < DH; d += 32) {
+        aie::accum<accfloat, 32> a0(aie::load_v<32>(st + d)), a1(aie::load_v<32>(st + DH + d)),
+            a2(aie::load_v<32>(st + 2 * DH + d));
 #pragma clang loop unroll(disable)
         for (int k = 0; k < nrec; k++) {
-            uint16_t q;
-            __builtin_memcpy(&q, vrms + 4 * (slot0 + k), sizeof(q));
-            const aie::vector<bf16, 8> rv =
-                aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)q), 0)).to_vector<bf16>();
-            const uint8_t* codes = vcodes + (slot0 + k) * 128 + d / 2;
-            const aie::vector<bf16, 16> c = aie::concat(inkling2_tq4::decode8(codes), inkling2_tq4::decode8(codes + 4));
-            const aie::vector<bf16, 8> p0 = aie::mul(aie::broadcast<bf16, 8>(pp[4 * k]), rv).to_vector<bf16>();
-            const aie::vector<bf16, 8> p1 = aie::mul(aie::broadcast<bf16, 8>(pp[4 * k + 1]), rv).to_vector<bf16>();
-            const aie::vector<bf16, 8> p2 = aie::mul(aie::broadcast<bf16, 8>(pp[4 * k + 2]), rv).to_vector<bf16>();
-            a0 = aie::mac(a0, c, aie::concat(p0, p0));
-            a1 = aie::mac(a1, c, aie::concat(p1, p1));
-            a2 = aie::mac(a2, c, aie::concat(p2, p2));
+            const aie::vector<bf16, 32> vv = aie::load_v<32>(vdec + DH * k + d);
+            const aie::vector<bf16, 32> p0 = aie::broadcast<bf16, 32>(ps[4 * k + 0]);
+            const aie::vector<bf16, 32> p1 = aie::broadcast<bf16, 32>(ps[4 * k + 1]);
+            const aie::vector<bf16, 32> p2 = aie::broadcast<bf16, 32>(ps[4 * k + 2]);
+            a0 = aie::mac(a0, vv, p0);
+            a1 = aie::mac(a1, vv, p1);
+            a2 = aie::mac(a2, vv, p2);
         }
         aie::store_v(st + d, a0.to_vector<float>());
         aie::store_v(st + DH + d, a1.to_vector<float>());
@@ -504,12 +530,11 @@ __attribute__((noinline, minsize)) void attn_tail_p4(float* st, float* sh, const
     }
 }
 
-void attn_unit_p4(float* st, float* sh,
-                                            const uint8_t* vchunk, v32 sc, int nrec, int head_hi, int slot0) {
+void attn_unit_p4(float* st, float* sh, const bf16* vdec, const uint8_t* vchunk, v32 sc, int nrec, int head_hi, int slot0) {
     const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(st + ST_M));
     if (!aie::gt(mx, aie::add(aie::load_v<32>(st + ST_M), 8.0f)).empty()) rescale(st, sh, mx);
     aie::store_v(sh + SH_CV, sc);
-    attn_tail_p4(st, sh, vchunk, nrec, head_hi, slot0);
+    attn_tail_p4(st, sh, vdec, vchunk, nrec, head_hi, slot0);
 }
 #endif
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
@@ -715,8 +740,9 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
                 const float* const mb = b + S_MB + S_SLOT * mk;
                 const int t0 = KPU * half;
                 const int nrec = nk - (s0 + t0) < KPU ? nk - (s0 + t0) : KPU;
+                decode_v_p4((bf16*)(a + X_RB), vu, nrec, hi, t0);
                 for (int u = 0; u < NR; u++)
-                    attn_unit_p4(a + X_ST + ST_ROW * u, sh, vu,
+                    attn_unit_p4(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_RB), vu,
                                  aie::load_v<32>(mb + 32 * u), nrec, hi, t0);
                 mem_barrier();
                 p_release(M_FREE);
@@ -744,8 +770,10 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
         mem_barrier();
         {
             const float* const mb = b + S_MB + S_SLOT * mk;
+            const uint8_t* const vs = (const uint8_t*)(a + P4_V);
+            decode_v_p4((bf16*)(a + X_RB), vs, NR, hi, 0);
             for (int u = 0; u < NR; u++)
-                attn_unit_p4(a + X_ST + ST_ROW * u, sh, (const uint8_t*)(a + P4_V),
+                attn_unit_p4(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_RB), vs,
                              aie::load_v<32>(mb + 32 * u), NR, hi, 0);
         }
         mem_barrier();

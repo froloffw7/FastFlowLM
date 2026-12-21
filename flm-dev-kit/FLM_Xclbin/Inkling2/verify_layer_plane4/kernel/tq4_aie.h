@@ -40,6 +40,12 @@ constexpr int P4_CHUNK_BYTES = P4_KEYS * P4_HEADS_PER_COL * P4_CODE_BYTES +
 constexpr int P4_CARRIER_BYTES = 2 * P4_CHUNK_BYTES + 384;                      // 4736
 constexpr uint32_t P4_SEED = 0x1234u;       // codebook sign seed (host packer)
 
+constexpr int P4_COL_CODE_BYTES = 2048;          ///< 16 keys x 2 heads x 64 B
+constexpr int P4_HEAD_RMS_BYTES = 64;             ///< 16 keys x 4 B per head
+constexpr int P4_SLOT_STRIDE_BYTES = 128;         ///< both heads' codes of one key
+constexpr int p4_code_off(int slot, int hi) { return slot * P4_SLOT_STRIDE_BYTES + hi * P4_CODE_BYTES; }
+constexpr int p4_rms_off(int slot, int hi) { return P4_COL_CODE_BYTES + hi * P4_HEAD_RMS_BYTES + slot * 4; }
+
 using geom = flm::tq4::geometry<DIM, P4_KEYS, 8, 8, P4_RMS_SLOT_BYTES, 0>;
 using rope_geom = flm::tq4::rope_geometry<DIM, 0, 16>;
 
@@ -135,17 +141,16 @@ inline __attribute__((always_inline)) bf16 centroid_bf16(uint8_t code) {
     return __builtin_bit_cast(bf16, flm::tq4::CB4_BITS[code & 0xF]);
 }
 
-/// 4 code bytes (8 nibbles, low nibble = even dim) -> 8 centroids in one
-/// bf16 vector register. No intermediate memory tile is written. Out of line:
-/// the QK / PV decoders call it in their inner loops, and its 8 LUT loads +
-/// inserts are bigger than a call.
-__attribute__((noinline, minsize)) aie::vector<bf16, 8> decode8(const uint8_t* p) {
-    const uint8_t b0 = p[0], b1 = p[1], b2 = p[2], b3 = p[3];
-    return aie::vector<bf16, 8>(
-        centroid_bf16(b0 & 0xF), centroid_bf16(b0 >> 4),
-        centroid_bf16(b1 & 0xF), centroid_bf16(b1 >> 4),
-        centroid_bf16(b2 & 0xF), centroid_bf16(b2 >> 4),
-        centroid_bf16(b3 & 0xF), centroid_bf16(b3 >> 4));
+/// 8 code bytes (16 nibbles) -> 16 centroids in one bf16 vector, via the
+/// byte -> centroid-pair table from the shared TQ4 header: one table load per
+/// two dims instead of scalar centroid loads per nibble.
+static constexpr flm::tq4::cb_pair_table CB_PAIR{};
+__attribute__((noinline, minsize)) aie::vector<bf16, 16> decode16(const uint8_t* p) {
+    const uint32_t* const t = CB_PAIR.v;
+    const aie::vector<uint32_t, 8> w(
+        t[p[0]], t[p[1]], t[p[2]], t[p[3]],
+        t[p[4]], t[p[5]], t[p[6]], t[p[7]]);
+    return aie::vector_cast<bf16>(w);
 }
 
 /// Order-preserving unsigned key of a float: key(a) < key(b) iff a < b.
