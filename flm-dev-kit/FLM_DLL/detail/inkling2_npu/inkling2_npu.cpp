@@ -760,11 +760,8 @@ void inkling2_npu::Impl::load_drafter() {
         header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
         return;
     }
-    if (inkling2_tq4::plane4()) {
-        header_print_r("WARNING", "inkling2: DFlash2 is not available with FLM_TQ4_PLANE4=1 (dflash2.xclbin is not built "
-                                  "for plane4 yet); decoding one token at a time");
-        return;
-    }
+    if (inkling2_tq4::plane4())
+        header_print("FLM", "DFlash2 drafter with TQ4 plane4: verify_plane4.xclbin (caps=7)");
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "inkling2: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };

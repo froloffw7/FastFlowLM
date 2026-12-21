@@ -820,6 +820,13 @@ bool inkling2_fused::run_token() {
     npu_sequence* seq = this->app().seq();
     static const int dev_ck = getenv("INKLING2_CTRL_CHECK") ? atoi(getenv("INKLING2_CTRL_CHECK")) : 0;
     int pending = 0, last = 0;
+#if defined(FLM_USE_HRX)
+    // At long plane4 contexts a token's 48 applications can exceed the amdxdna 5 s deadline in a
+    // single submission (DEADLINE_EXCEEDED): split into two sequential submits (0..23 and 24..47).
+    const int chunk = this->plane4() && this->pos >= 24576 ? std::min(this->chain, NAPP / 2) : this->chain;
+#else
+    const int chunk = this->chain;
+#endif
     auto start = [&]() {
         if (pending) return;
         seq->clear_cmds();
@@ -856,7 +863,7 @@ bool inkling2_fused::run_token() {
             if (dev_ck > 1) dev_check(j, false, dev_ck - 1);
             add(j, ST_MOE, true);
         }
-        if (pending >= this->chain && !flush()) return false;
+        if (pending >= chunk && !flush()) return false;
     }
     return flush();
 }
