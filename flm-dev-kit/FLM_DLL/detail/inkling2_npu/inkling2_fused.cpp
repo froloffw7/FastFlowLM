@@ -821,9 +821,13 @@ bool inkling2_fused::run_token() {
     static const int dev_ck = getenv("INKLING2_CTRL_CHECK") ? atoi(getenv("INKLING2_CTRL_CHECK")) : 0;
     int pending = 0, last = 0;
 #if defined(FLM_USE_HRX)
-    // At long plane4 contexts a token's 48 applications can exceed the amdxdna 5 s deadline in a
-    // single submission (DEADLINE_EXCEEDED): split into two sequential submits (0..23 and 24..47).
-    const int chunk = this->plane4() && this->pos >= 24576 ? std::min(this->chain, NAPP / 2) : this->chain;
+    // Mid-token executable/context replacement on HRX wedges amdxdna (ert state 8).
+    // Keep one submission per decode token (unless INKLING2_FUSED_SPLIT=1 is explicitly set for A/B).
+    static const bool force_split = []() {
+        const char* v = std::getenv("INKLING2_FUSED_SPLIT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const int chunk = force_split && this->plane4() && this->pos >= 24576 ? std::min(this->chain, NAPP / 2) : NAPP;
 #else
     const int chunk = this->chain;
 #endif

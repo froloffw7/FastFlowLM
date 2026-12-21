@@ -153,13 +153,19 @@ bool inkling2_lm_head::run(const uint16_t* xv, float* logits) {
 #endif
     } catch (const std::exception& e) { std::fprintf(stderr, "inkling2 lm_head: wait: %s\n", e.what()); }
     if (st != ERT_CMD_STATE_COMPLETED) {
-        // a stalled array: keep the context past the driver's job timeout before anything tears it down
         if (FILE* f = getenv("INKLING2_SUSPECT_FILE") ? fopen(getenv("INKLING2_SUSPECT_FILE"), "w") : nullptr) {
             std::fprintf(f, "inkling2 lm_head run state %d\n", (int)st);
             fclose(f);
         }
+#if !defined(FLM_USE_HRX)
+        // XRT: a stalled array: keep the context past the driver's job timeout before anything tears it down
         std::fprintf(stderr, "inkling2 lm_head: RUN DID NOT COMPLETE (state %d): holding the context 90 s\n", (int)st);
         std::this_thread::sleep_for(std::chrono::seconds(90));
+#else
+        // HRX: the wait already returned the driver's DEADLINE_EXCEEDED; holding the context does not recover it,
+        // so fall back to the host lm_head immediately
+        std::fprintf(stderr, "inkling2 lm_head: RUN DID NOT COMPLETE (state %d); lm_head falls back to the host\n", (int)st);
+#endif
         return false;
     }
     const auto td = clk::now();

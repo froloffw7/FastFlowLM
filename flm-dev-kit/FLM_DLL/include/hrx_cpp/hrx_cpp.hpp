@@ -549,17 +549,19 @@ public:
 // host has dirtied (host_dirty), exactly once, right before the device reads
 // them. Device-owned buffers (host_dirty == false) are left untouched so they
 // are never clobbered. Mirrors the shim's "h2d only dirty inputs" phase.
-inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
+inline bool hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
+    bool err = false;
     std::lock_guard<std::mutex> lk(buf_coh_mu());
     auto& coh = buf_coh();
     for (const auto& b : binds) {
-        if (!b.buffer) continue;
+        if (!b.buffer || b.length == 0) continue;
         BufCoh& st = coh[b.buffer];
         if (st.host_dirty) {
             if (st.host_all) {
                 // whole-buffer mark (every flush() caller): the binding's range, as before
-                hrx_report(hrx_buffer_flush_range(b.buffer, b.offset, b.length),
-                           "hrx_buffer_flush_range");
+                const bool failed = hrx_report(hrx_buffer_flush_range(b.buffer, b.offset, b.length),
+                                               "run::record hrx_buffer_flush_range");
+                if (failed) err = true;
                 // A 0-offset binding spans the whole buffer (length == size), so
                 // the whole dirty buffer has now been flushed and can be cleared.
                 // A non-zero offset (Shared-Executable Collapse sub-range binding)
@@ -567,7 +569,7 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
                 // range are still host-dirty, so keep the flag set and let later
                 // bindings flush their own ranges (re-flushing a clean range is
                 // idempotent). This prevents clearing dirty bytes we never flushed.
-                if (b.offset == 0) st.host_dirty = false;
+                else if (b.offset == 0) st.host_dirty = false;
             } else {
                 // ranged marks (flush_range()): only the dirty bytes inside this binding go, and they are no longer dirty;
                 // dirty bytes outside the binding stay marked for the dispatch that binds them
@@ -576,8 +578,11 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
                 for (const auto& r : dirty) {
                     const size_t lo = (std::max)(b0, r.first), hi = (std::min)(b1, r.second);
                     if (lo >= hi) continue;
-                    hrx_report(hrx_buffer_flush_range(b.buffer, lo, hi - lo),
-                               "hrx_buffer_flush_range");
+                    if (hrx_report(hrx_buffer_flush_range(b.buffer, lo, hi - lo),
+                                   "run::record hrx_buffer_flush_range")) {
+                        err = true;
+                        continue;
+                    }
                     coh_remove_range(st.host_ranges, lo, hi);
                 }
                 if (st.host_ranges.empty()) {
@@ -587,6 +592,7 @@ inline void hrx_h2d_bindings(const std::vector<hrx_buffer_ref_t>& binds) {
             }
         }
     }
+    return err;
 }
 
 // After a dispatch completes, the device holds the freshest copy of every bound
@@ -611,6 +617,9 @@ public:
     hrx_executable_t exe_ = nullptr;
     uint32_t ord_ = 0;
     std::vector<hrx_buffer_ref_t> binds_;
+    bool submitted_ = false;
+    bool flushed_ = false;
+    bool submit_error_ = false;
 
     run() = default;
     explicit run(hrx_executable_t exe, uint32_t ord) : exe_(exe), ord_(ord) {}
@@ -619,7 +628,8 @@ public:
     }
 
     run(const run& other)
-        : exe_(other.exe_), ord_(other.ord_), binds_(other.binds_) {
+        : exe_(other.exe_), ord_(other.ord_), binds_(other.binds_), submitted_(other.submitted_),
+          flushed_(other.flushed_), submit_error_(other.submit_error_) {
         if (exe_) hrx_executable_retain(exe_);
     }
 
@@ -630,11 +640,15 @@ public:
         exe_ = other.exe_;
         ord_ = other.ord_;
         binds_ = other.binds_;
+        submitted_ = other.submitted_;
+        flushed_ = other.flushed_;
+        submit_error_ = other.submit_error_;
         return *this;
     }
 
     run(run&& other) noexcept
-        : exe_(other.exe_), ord_(other.ord_), binds_(std::move(other.binds_)) {
+        : exe_(other.exe_), ord_(other.ord_), binds_(std::move(other.binds_)), submitted_(other.submitted_),
+          flushed_(other.flushed_), submit_error_(other.submit_error_) {
         other.exe_ = nullptr;
     }
 
@@ -644,6 +658,9 @@ public:
         exe_ = other.exe_;
         ord_ = other.ord_;
         binds_ = std::move(other.binds_);
+        submitted_ = other.submitted_;
+        flushed_ = other.flushed_;
+        submit_error_ = other.submit_error_;
         other.exe_ = nullptr;
         return *this;
     }
@@ -661,35 +678,55 @@ public:
         binds_.push_back({b, offset, size});
     }
 
-    void record() {
+    bool record() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
+        submitted_ = false;
+        flushed_ = false;
+        submit_error_ = false;
         if (!exe_) {
             std::fprintf(stderr, "[hrx][ERROR] run::record with null executable\n");
-            return;
+            submit_error_ = true;
+            return false;
         }
         // Zero bindings is valid: RTP/control-only runs such as
         // set_layer_rtp.create_run() and gemma4e layer_pre_load.create_run().
         // Opcode scalars live in the TXN stream, not as BO bindings.
-        hrx_h2d_bindings(binds_);
+        if (hrx_h2d_bindings(binds_)) {
+            submit_error_ = true;
+            return false;
+        }
         hrx_dispatch_config_t cfg = {{1, 1, 1}, {1, 1, 1}, 0};
         hrx_status_t s = hrx_stream_dispatch(rt().stream, exe_, ord_, &cfg,
                                              nullptr, 0, binds_.data(),
                                              binds_.size(), HRX_DISPATCH_FLAG_NONE);
-        hrx_report(s, "run::record hrx_stream_dispatch");
+        if (hrx_report(s, "run::record hrx_stream_dispatch")) {
+            submit_error_ = true;
+            return false;
+        }
+        submitted_ = true;
+        return true;
     }
 
     void start() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
-        record();
+        if (!record()) return;
         hrx_status_t s = hrx_stream_flush(rt().stream);
-        hrx_report(s, "run::start hrx_stream_flush");
+        if (hrx_report(s, "run::start hrx_stream_flush")) {
+            submit_error_ = true;
+            return;
+        }
+        flushed_ = true;
     }
 
     ert_cmd_state wait() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
+        if (submit_error_) return ERT_CMD_STATE_ERROR;
+        if (!flushed_) {
+            return submitted_ ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
+        }
         hrx_status_t s = hrx_stream_wait(rt().stream);
         bool err = hrx_report(s, "run::wait hrx_stream_wait");
-        hrx_mark_dispatched(binds_);
+        if (!err && submitted_) hrx_mark_dispatched(binds_);
         return err ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
     }
 };
@@ -697,26 +734,47 @@ public:
 class runlist {
 public:
     std::vector<run> runs_;
+    bool flushed_ = false;
+    bool submit_error_ = false;
 
     runlist() = default;
     explicit runlist(const hw_context& /*ctx*/) {}
 
     void add(const run& r) { runs_.push_back(r); }
     void add(run&& r) { runs_.push_back(std::move(r)); }
-    void reset() { runs_.clear(); }
+    void reset() {
+        runs_.clear();
+        flushed_ = false;
+        submit_error_ = false;
+    }
 
     void execute() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
-        for (auto& r : runs_) r.record();
+        flushed_ = false;
+        submit_error_ = false;
+        bool any_submitted = false;
+        for (auto& r : runs_) {
+            if (r.record()) any_submitted = true;
+            else submit_error_ = true;
+        }
+        if (!any_submitted) return;
         hrx_status_t s = hrx_stream_flush(rt().stream);
-        hrx_report(s, "runlist::execute hrx_stream_flush");
+        if (hrx_report(s, "runlist::execute hrx_stream_flush")) {
+            submit_error_ = true;
+            return;
+        }
+        flushed_ = true;
     }
     ert_cmd_state wait() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
+        if (!flushed_) return submit_error_ ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
         hrx_status_t s = hrx_stream_wait(rt().stream);
         bool err = hrx_report(s, "runlist::wait hrx_stream_wait");
-        for (auto& r : runs_) hrx_mark_dispatched(r.binds_);
-        return err ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
+        if (!err) {
+            for (auto& r : runs_)
+                if (r.submitted_) hrx_mark_dispatched(r.binds_);
+        }
+        return (submit_error_ || err) ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
     }
 };
 

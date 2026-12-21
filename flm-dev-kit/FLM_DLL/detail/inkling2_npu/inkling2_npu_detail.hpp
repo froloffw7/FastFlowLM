@@ -98,6 +98,7 @@ struct inkling2_npu::Impl {
     std::unique_ptr<inkling2_lm_head> lmh;
 #endif
     bool on_device = false;       // the device has the newest state (the host's is behind by dev_ids)
+    bool npu_faulted = false;     // a hard NPU run failed: no automatic dispatch until a new request/reinit
     std::vector<int> dev_ids;     // the tokens run on the device since its state was the host's
     std::vector<float> fused_x;   // the last token's final-normed x
     std::vector<float> logits_f32;
@@ -185,6 +186,8 @@ struct inkling2_npu::Impl {
     /// \brief after sick output: the device's tokens replayed on the host, every layer's weight buffer bound to a run
     ///        again, the device state reloaded from the host
     void recover_npu();
+    /// \brief tear down the NPU contexts (lm_head, verify, decode); recreate them cleanly when `recreate` is true
+    void reset_npu_state(bool recreate);
     void make_v8();
     /// \brief verify() / rollback() on the compute thread
     void verify_block(const int* ids, float* logits);

@@ -111,6 +111,7 @@ void inkling2_npu::Impl::make_fused() {
     this->v8_active = false;
     this->fused.reset();
     this->on_device = false;
+    this->npu_faulted = false;
     this->dev_ids.clear();
     const char* on = std::getenv("INKLING2_NPU_DECODE");
     if (!this->prefill || (on && std::strcmp(on, "0") == 0)) return;
@@ -199,12 +200,12 @@ void inkling2_npu::Impl::decode_npu(int id) {
         const bool ran = this->fused->run_token();
         const auto tr1 = now();
         if (!ran) {
-            // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
+            // the device is suspect: replay the device's tokens on the host, tear the contexts down and leave the
+            // NPU off until the next request reinitializes them; this token runs on the host
             header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
-            this->fused.reset();
-            this->on_device = false;
             if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
-            this->dev_ids.clear();
+            this->reset_npu_state(false);
+            this->npu_faulted = true;
             this->model.run(&id, 1, this->logits_f32.data());
             return;
         }
@@ -253,16 +254,17 @@ void inkling2_npu::Impl::decode_npu(int id) {
         if (attempt == 0) {
             header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
             this->recover_npu();
-            continue;
+            if (this->fused) continue;
+            // recovery could not rebuild the NPU decode: run this token on the host and keep the NPU out until a new request
+            this->npu_faulted = true;
+            this->model.run(&id, 1, this->logits_f32.data());
+            return;
         }
-        // still sick: the host (caught up by recover_npu) runs this token; decode stays on the host
+        // still sick: the host runs this token; decode stays on the host until the next request reinitializes the NPU
         header_print_r("FLM", "inkling2: the NPU decode is still non-finite after a recovery; decode continues on the host");
-        this->lmh8.reset();
-        this->v8.reset();
-        this->v8_active = false;
-        this->fused.reset();
-        this->on_device = false;
-        this->dev_ids.clear();
+        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
         this->model.run(&id, 1, this->logits_f32.data());
         return;
     }
@@ -288,20 +290,64 @@ bool inkling2_npu::Impl::sick_output(const uint16_t* x, int rows, const float* l
     return false;
 }
 
+void inkling2_npu::Impl::reset_npu_state(bool recreate) {
+    const bool had_v8 = this->v8 != nullptr;
+#if defined(FLM_USE_HRX)
+    this->lmh.reset();
+#endif
+    this->lmh8.reset();
+    this->v8.reset();
+    this->v8_active = false;
+    this->v8_tried = false;
+    this->fused.reset();
+    this->on_device = false;
+    this->dev_ids.clear();
+    if (!recreate) return;
+    this->make_fused();
+    if (!this->fused) return;
+    if (had_v8) {
+        try {
+            this->make_v8();
+        } catch (const std::exception& e) {
+            header_print_r("FLM", std::string("inkling2: verify recreate failed (") + e.what() + "); verify continues on the host");
+            this->lmh8.reset();
+            this->v8.reset();
+            this->v8_tried = false;
+        }
+    }
+}
+
 void inkling2_npu::Impl::recover_npu() {
     inkling2_array_lock array(this->prefill->switched());
     if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
     this->dev_ids.clear();
     this->prefill->rebind_weights();
+    try {
+        this->reset_npu_state(true);
+    } catch (const std::exception& e) {
+        header_print_r("FLM", std::string("inkling2: NPU context recreate failed (") + e.what() + ")");
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
+        return;
+    }
+    if (!this->fused) {
+        this->npu_faulted = true;
+        return;
+    }
     this->fused->load_state(this->model);
     this->on_device = true;
+    this->npu_faulted = false;
     if (this->v8) this->v8->mirror_ok = false;
 }
 
 void inkling2_npu::Impl::make_v8() {
-    this->v8_tried = true;
     const char* on = std::getenv("INKLING2_NPU_VERIFY");
-    if (!this->fused || (on && std::strcmp(on, "0") == 0)) return;
+    if (on && std::strcmp(on, "0") == 0) {
+        this->v8_tried = true;
+        return;
+    }
+    if (!this->fused) return;
+    this->v8_tried = true;
     const bool p4 = inkling2_tq4::plane4();
     const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
     const std::string xb = utils::path_join(dir, p4 ? "verify_plane4.xclbin" : "verify.xclbin");
@@ -353,6 +399,7 @@ void inkling2_npu::Impl::make_v8() {
 }
 
 bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
+    if (this->npu_faulted) return false;
     if (!this->v8_tried) this->make_v8();
     if (!this->v8 || !this->fused) return false;
     if (!this->on_device) {
@@ -385,15 +432,12 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     ok = ok && this->v8->run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z);
     this->v8->chain = false;
     if (!ok) {
-        // the device is suspect: the host replays the device's tokens; verify and decode continue on the host
+        // the device is suspect: replay the device's tokens on the host, tear the contexts down and leave the NPU
+        // off until the next request reinitializes it; verify and decode continue on the host
         header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
-        this->lmh8.reset();
-        this->v8.reset();
-        this->v8_active = false;
-        this->fused.reset();
-        this->on_device = false;
         if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
-        this->dev_ids.clear();
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
         return false;
     }
     const auto T2 = now();
@@ -436,14 +480,11 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
             this->recover_npu();
             return this->verify_npu(ids, logits, true);
         }
-        // still sick: the host (caught up by recover_npu) verifies; decode stays on the host
+        // still sick: the host (caught up by recover_npu) verifies; decode stays on the host until a new request
         header_print_r("FLM", "inkling2: the NPU verify is still non-finite after a recovery; verify and decode continue on the host");
-        this->lmh8.reset();
-        this->v8.reset();
-        this->v8_active = false;
-        this->fused.reset();
-        this->on_device = false;
-        this->dev_ids.clear();
+        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+        this->reset_npu_state(false);
+        this->npu_faulted = true;
         return false;
     }
     const auto T3 = now();
@@ -856,6 +897,10 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
         this->sc.declines++;
         return;
     }
+    if (this->npu_faulted) {
+        this->sc.declines++;
+        return;
+    }
     if (!host_verify) {
         if (!this->v8_tried) this->make_v8();
         if (!this->v8 || !this->fused) {
@@ -1049,7 +1094,7 @@ std::string inkling2_npu::Impl::spec_timing_block() const {
 bool inkling2_npu::supports_speculation() const {
     const Impl* d = this->_impl;
     const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
-    return d->df != nullptr && !d->df_broken && (d->fused != nullptr || host_verify);
+    return d->df != nullptr && !d->df_broken && !d->npu_faulted && (d->fused != nullptr || host_verify);
 }
 
 std::vector<int> inkling2_npu::speculate(int last_token, int max_draft) {
@@ -1114,7 +1159,10 @@ void inkling2_npu::reset_speculation_stats() {
 
 bool inkling2_npu::last_verify_on_npu() const { return this->_impl->v8_active; }
 
-bool inkling2_npu::decode_on_npu() const { return this->_impl->fused != nullptr; }
+bool inkling2_npu::decode_on_npu() const {
+    const Impl* d = this->_impl;
+    return d->fused != nullptr && !d->npu_faulted;
+}
 
 bool inkling2_npu::read_taps(int pos, int n, float* dst) {
     Impl* d = this->_impl;
@@ -1129,7 +1177,7 @@ buffer<bf16> inkling2_npu::forward(int ids) {
     d->verify_base = -1;
     const auto t0 = std::chrono::steady_clock::now();
     d->compute.call([d, ids] {
-        if (d->fused) d->decode_npu(ids);
+        if (d->fused && !d->npu_faulted) d->decode_npu(ids);
         else d->model.run(&ids, 1, d->logits_f32.data());
     });
     buffer<bf16> y = this->_impl->publish_logits();
@@ -1162,6 +1210,15 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
     d->verify_base = -1;
     d->spec_prime_pending = true;
     d->compute.call([d, &ids, images] {
+        if (d->npu_faulted) {
+            // a new request: try to bring the NPU back with fresh contexts
+            try {
+                d->reset_npu_state(true);
+            } catch (const std::exception& e) {
+                header_print_r("FLM", std::string("inkling2: NPU reinitialize failed (") + e.what() + ")");
+                d->npu_faulted = true;
+            }
+        }
         d->sync_host();
         if (!images) {
             d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data());
