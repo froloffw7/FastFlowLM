@@ -149,7 +149,25 @@ void inkling2_npu::Impl::make_fused() {
         else header_print_r("FLM", "inkling2: lm_head on the host (the decode switches did not load)");
     }
 #else
-    header_print("inkling2", "lm_head on the host (HRX Phase 5A: switches not used)");
+    // HRX Phase 5A+: standalone lm_head.xclbin as its own npu_app; missing/failed xclbin falls back to the host.
+    const char* lmh_env = std::getenv("INKLING2_NPU_LMH");
+    const bool lmh_off = lmh_env && std::strcmp(lmh_env, "0") == 0;
+    const std::string lmxb = utils::path_join(dir, "lm_head.xclbin");
+    if (this->lmh) {
+        header_print("inkling2", "lm_head on the NPU (" << lmxb << ")");
+    } else if (lmh_off) {
+        header_print("inkling2", "lm_head on the host (INKLING2_NPU_LMH=0)");
+    } else if (!std::filesystem::exists(lmxb)) {
+        header_print("inkling2", "lm_head on the host (HRX: " << lmxb << " not found)");
+    } else {
+        try {
+            this->lmh = std::make_unique<inkling2_lm_head>(this->npu, lmxb, this->model.w());
+            header_print("inkling2", "lm_head on the NPU (" << lmxb << ")");
+        } catch (const std::exception& e) {
+            this->lmh.reset();
+            header_print_r("FLM", std::string("inkling2: lm_head on the host (") + e.what() + ")");
+        }
+    }
 #endif
 }
 
@@ -191,9 +209,21 @@ void inkling2_npu::Impl::decode_npu(int id) {
             return;
         }
         const auto tl0 = now();
+        bool lm_done = false;
         if (this->fused->lm_on_npu()) {
             this->fused->logits(this->logits_f32.data());
-        } else {
+            lm_done = true;
+        }
+#if defined(FLM_USE_HRX)
+        else if (this->lmh) {
+            lm_done = this->lmh->run(this->fused->x_out(), this->logits_f32.data());
+            if (!lm_done) {
+                header_print_r("FLM", "inkling2: lm_head run did not complete; lm_head continues on the host");
+                this->lmh.reset();
+            }
+        }
+#endif
+        if (!lm_done) {
             const uint16_t* x = this->fused->x_out();
             this->fused_x.resize(D);
             for (int c = 0; c < D; c++) {

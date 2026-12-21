@@ -1186,6 +1186,7 @@ no kernel is built for it.
 | `inkling2.switches` | `xclbins-Inkling2_switches` | Peano |
 | `inkling2_decode.switches` | `xclbins-Inkling2_decode_switches` | Peano |
 | `inkling2_decode_plane4.switches` | `xclbins-Inkling2_decode_switches_plane4` | Peano |
+| `lm_head.xclbin` | `xclbins-Inkling2_lm_head` | Peano |
 | `inkling2_verify.switches` | `xclbins-Inkling2_verify_switches` | Peano |
 | `inkling2_verify_plane4.switches` | `xclbins-Inkling2_verify_switches_plane4` | Peano |
 | `mm_rtm2_glu.xclbin` | `xclbins-Inkling2_prefill_moe` | Peano |

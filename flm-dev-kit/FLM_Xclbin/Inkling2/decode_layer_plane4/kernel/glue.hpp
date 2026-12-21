@@ -475,29 +475,31 @@ __attribute__((noinline, minsize)) v32 qk_p4_dec(const bf16* q, const uint8_t* k
                                       hi * inkling2_tq4::P4_CODE_BYTES;
         uint16_t rq;
         __builtin_memcpy(&rq, kchunk + inkling2_tq4::p4_rms_off(t0 + t, hi), sizeof(rq));
-        const aie::vector<bf16, 8> rmsv = aie::mul(
+        const bf16 rms = aie::mul(
             aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)rq), 0)).to_vector<bf16>(),
-            aie::broadcast<bf16, 8>((bf16)flm::tq4::RMS_STEP16)).to_vector<bf16>();
+            aie::broadcast<bf16, 8>((bf16)flm::tq4::RMS_STEP16)).to_vector<bf16>().get(0);
         out[4 * t + 3] = 0.0f;
-        // Decode each 16-dim key chunk once and reuse it for the three query
+        // Decode each 32-dim key chunk once and reuse it for the three query
         // heads instead of re-decoding and rms-scaling it once per head.
-        aie::accum<accfloat, 16> acc0 = aie::zeros<accfloat, 16>();
-        aie::accum<accfloat, 16> acc1 = aie::zeros<accfloat, 16>();
-        aie::accum<accfloat, 16> acc2 = aie::zeros<accfloat, 16>();
+        aie::accum<accfloat, 32> acc0 = aie::zeros<accfloat, 32>();
+        aie::accum<accfloat, 32> acc1 = aie::zeros<accfloat, 32>();
+        aie::accum<accfloat, 32> acc2 = aie::zeros<accfloat, 32>();
         const bf16* const q0 = q;
         const bf16* const q1 = q + 2 * DH;
         const bf16* const q2 = q + 4 * DH;
-        const aie::vector<bf16, 16> rms16 = aie::concat(rmsv, rmsv);
+        const aie::vector<bf16, 32> rms32x2 = aie::broadcast<bf16, 32>(rms);
 #pragma clang loop unroll(disable)
-        for (int d = 0; d < DH; d += 16) {
-            const aie::vector<bf16, 16> kv = aie::mul(
-                inkling2_tq4::decode16(codes + d / 2), rms16).to_vector<bf16>();
-            acc0 = aie::mac(acc0, kv, aie::load_v<16>(q0 + d));
-            acc0 = aie::mac(acc0, kv, aie::load_v<16>(q0 + DH + d));
-            acc1 = aie::mac(acc1, kv, aie::load_v<16>(q1 + d));
-            acc1 = aie::mac(acc1, kv, aie::load_v<16>(q1 + DH + d));
-            acc2 = aie::mac(acc2, kv, aie::load_v<16>(q2 + d));
-            acc2 = aie::mac(acc2, kv, aie::load_v<16>(q2 + DH + d));
+        for (int d = 0; d < DH; d += 32) {
+            const uint8_t* const cp = codes + d / 2;
+            const aie::vector<bf16, 32> kv = aie::mul(
+                aie::concat(inkling2_tq4::decode16(cp), inkling2_tq4::decode16(cp + 8)),
+                rms32x2).to_vector<bf16>();
+            acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + d));
+            acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + DH + d));
+            acc1 = aie::mac(acc1, kv, aie::load_v<32>(q1 + d));
+            acc1 = aie::mac(acc1, kv, aie::load_v<32>(q1 + DH + d));
+            acc2 = aie::mac(acc2, kv, aie::load_v<32>(q2 + d));
+            acc2 = aie::mac(acc2, kv, aie::load_v<32>(q2 + DH + d));
         }
         out[4 * t + 0] = aie::reduce_add(acc0.to_vector<float>());
         out[4 * t + 1] = aie::reduce_add(acc1.to_vector<float>());
@@ -521,25 +523,35 @@ __attribute__((noinline, minsize)) void attn_tail_p4_dec(float* b, const uint8_t
     const uint8_t* const vcodes = vchunk + hi * inkling2_tq4::P4_CODE_BYTES;
     const uint8_t* const vrms = vchunk + inkling2_tq4::P4_COL_CODE_BYTES + hi * inkling2_tq4::P4_HEAD_RMS_BYTES;
     float* const acc = b + B_ACC;
+    // The scaled probabilities depend only on the key, not on the dimension
+    // chunk: decode each key's rms and fold it into p once for all DH/32 chunks.
+    alignas(aie::vector_decl_align) bf16 ps[32];
 #pragma clang loop unroll(disable)
-    for (int d = 0; d < DH; d += 16) {
-        aie::accum<accfloat, 16> a0(aie::load_v<16>(acc + d));
-        aie::accum<accfloat, 16> a1(aie::load_v<16>(acc + DH + d));
-        aie::accum<accfloat, 16> a2(aie::load_v<16>(acc + 2 * DH + d));
+    for (int t = 0; t < nk8; ++t) {
+        uint16_t rq;
+        __builtin_memcpy(&rq, vrms + 4 * (t0 + t), sizeof(rq));
+        const aie::vector<bf16, 8> rv =
+            aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)rq), 0)).to_vector<bf16>();
+        ps[4 * t + 0] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t]), rv).to_vector<bf16>().get(0);
+        ps[4 * t + 1] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t + 1]), rv).to_vector<bf16>().get(0);
+        ps[4 * t + 2] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t + 2]), rv).to_vector<bf16>().get(0);
+    }
+#pragma clang loop unroll(disable)
+    for (int d = 0; d < DH; d += 32) {
+        aie::accum<accfloat, 32> a0(aie::load_v<32>(acc + d));
+        aie::accum<accfloat, 32> a1(aie::load_v<32>(acc + DH + d));
+        aie::accum<accfloat, 32> a2(aie::load_v<32>(acc + 2 * DH + d));
 #pragma clang loop unroll(disable)
         for (int t = 0; t < nk8; ++t) {
-            uint16_t rq;
-            __builtin_memcpy(&rq, vrms + 4 * (t0 + t), sizeof(rq));
-            const aie::vector<bf16, 8> rv =
-                aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)rq), 0)).to_vector<bf16>();
             const uint8_t* const codes = vcodes + (t0 + t) * inkling2_tq4::P4_SLOT_STRIDE_BYTES + d / 2;
-            const aie::vector<bf16, 16> vv = inkling2_tq4::decode16(codes);
-            const aie::vector<bf16, 8> p0 = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t]), rv).to_vector<bf16>();
-            const aie::vector<bf16, 8> p1 = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t + 1]), rv).to_vector<bf16>();
-            const aie::vector<bf16, 8> p2 = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t + 2]), rv).to_vector<bf16>();
-            a0 = aie::mac(a0, vv, aie::concat(p0, p0));
-            a1 = aie::mac(a1, vv, aie::concat(p1, p1));
-            a2 = aie::mac(a2, vv, aie::concat(p2, p2));
+            const aie::vector<bf16, 32> vv =
+                aie::concat(inkling2_tq4::decode16(codes), inkling2_tq4::decode16(codes + 8));
+            const aie::vector<bf16, 32> p0 = aie::broadcast<bf16, 32>(ps[4 * t + 0]);
+            const aie::vector<bf16, 32> p1 = aie::broadcast<bf16, 32>(ps[4 * t + 1]);
+            const aie::vector<bf16, 32> p2 = aie::broadcast<bf16, 32>(ps[4 * t + 2]);
+            a0 = aie::mac(a0, vv, p0);
+            a1 = aie::mac(a1, vv, p1);
+            a2 = aie::mac(a2, vv, p2);
         }
         aie::store_v(acc + d, a0.to_vector<float>());
         aie::store_v(acc + DH + d, a1.to_vector<float>());

@@ -15,6 +15,7 @@
 #include "models/inkling2/inkling2_npu.hpp"
 #include "inkling2_fused.hpp"
 #include "inkling2_host.hpp"
+#include "inkling2_lm_head.hpp"
 #include "inkling2_lmh8.hpp"
 #include "inkling2_prefill.hpp"
 #include "inkling2_verify8.hpp"
@@ -92,6 +93,10 @@ struct inkling2_npu::Impl {
     // decode on the NPU (null: on the host). The host model keeps the sequence state; the first NPU token loads it
     // to the device, and the tokens the NPU runs go back to the host (sync_host) before anything else reads it.
     std::unique_ptr<inkling2_fused> fused;
+#if defined(FLM_USE_HRX)
+    // HRX has no control-packet switches: the standalone lm_head.xclbin runs as its own npu_app (null: host lm_head)
+    std::unique_ptr<inkling2_lm_head> lmh;
+#endif
     bool on_device = false;       // the device has the newest state (the host's is behind by dev_ids)
     std::vector<int> dev_ids;     // the tokens run on the device since its state was the host's
     std::vector<float> fused_x;   // the last token's final-normed x
