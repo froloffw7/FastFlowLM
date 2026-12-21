@@ -136,8 +136,20 @@ struct inkling2_npu::Impl {
     std::vector<float> spec_logits;  // [VERIFY_ROWS][VOCAB_PAD] of the last cycle
     int spec_logit_rows = 0;
     uint64_t spec_last_prime_us = 0;
+    // cost-based adaptive speculation guard: EMA of a full non-prime cycle against the same tokens decoded plainly
+    static constexpr int PROBE_TOKENS = 64;
+    struct spec_guard_state {
+        double ema_cycle_us = 0;   // EMA of a full non-prime cycle
+        double ema_commit = 0;     // EMA of committed tokens (AL + 1)
+        double ema_plain_us = 0;   // EMA of one plain decode token
+        int seen = 0;              // non-prime cycles accounted in the cycle/commit EMA
+        int plain_seen = 0;        // forward() calls observed
+        int plain_since_probe = 0; // plain tokens decoded since bypass began
+        bool bypass = false;       // speculation is skipped until the next probe
+    } sg;
     struct spec_counters {
         uint64_t cycles = 0, accepted = 0, drafted = 0, tokens = 0, declines = 0, restarts = 0, host_verifies = 0;
+        uint64_t guard_skips = 0;
         uint64_t extend_rows = 0, prime_cycles = 0, prime_rows = 0;
         uint64_t extend_us = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0, prime_us = 0;
         uint64_t hist[VERIFY_ROWS] = {};   // cycles by drafts accepted (0 .. 7)
