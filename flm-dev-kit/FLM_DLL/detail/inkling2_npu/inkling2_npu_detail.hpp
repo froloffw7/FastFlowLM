@@ -4,6 +4,7 @@
 /// \file inkling2_npu_detail.hpp
 /// \brief inkling2_npu::Impl
 #pragma once
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -98,7 +99,7 @@ struct inkling2_npu::Impl {
     std::unique_ptr<inkling2_lm_head> lmh;
 #endif
     bool on_device = false;       // the device has the newest state (the host's is behind by dev_ids)
-    bool npu_faulted = false;     // a hard NPU run failed: no automatic dispatch until a new request/reinit
+    std::atomic<bool> npu_faulted{false};   // a hard NPU run failed: no automatic dispatch until a new request/reinit
     std::vector<int> dev_ids;     // the tokens run on the device since its state was the host's
     std::vector<float> fused_x;   // the last token's final-normed x
     std::vector<float> logits_f32;
@@ -112,6 +113,7 @@ struct inkling2_npu::Impl {
     // speculation: the drafter's taps, and the convolution states before each token of the last verify
     inkling2_host::tap_sink taps;
     std::vector<float> verify_conv;   // [VERIFY_ROWS + 1][conv_floats]: state before token i; [VERIFY_ROWS] = after all
+    std::vector<float> verify_hx, verify_raw, verify_tp;   // verify scratch: host lm_head input/raw logits and taps
     int verify_base = -1;             // position before that verify (-1: none to roll back)
     // the batched verifier on the NPU (built at the first verify; null: verify on the host, one token at a time)
     std::unique_ptr<inkling2_verify8> v8;
@@ -138,14 +140,21 @@ struct inkling2_npu::Impl {
     int spec_logit_rows = 0;
     uint64_t spec_last_prime_us = 0;
     // cost-based adaptive speculation guard: EMA of a full non-prime cycle against the same tokens decoded plainly
-    static constexpr int PROBE_TOKENS = 64;
+    static constexpr int PROBE_TOKENS = 256;
+    static int probe_tokens_base();
     struct spec_guard_state {
-        double ema_cycle_us = 0;   // EMA of a full non-prime cycle
-        double ema_commit = 0;     // EMA of committed tokens (AL + 1)
-        double ema_plain_us = 0;   // EMA of one plain decode token
-        int seen = 0;              // non-prime cycles accounted in the cycle/commit EMA
+        double ema_cycle_us = 0;   // EMA of a full non-probe cycle
+        double ema_commit = 0;     // EMA of committed tokens (AL + 1) in non-probe cycles
+        double ema_plain_us = 0;   // EMA of one plain decode token (measured inside forward's compute)
+        double probe_cycle_us = 0; // EMA of probe cycles (bypass == true)
+        double probe_commit = 0;   // EMA of committed tokens in probe cycles
+        int seen = 0;              // non-probe cycles accounted in the cycle/commit EMA
+        int probe_seen = 0;        // probe cycles accounted in the probe EMA
+        int probe_good = 0;        // consecutive cold probes below the exit threshold
         int plain_seen = 0;        // forward() calls observed
         int plain_since_probe = 0; // plain tokens decoded since bypass began
+        int probe_tokens = probe_tokens_base(); // current probe interval (256 -> 512 backoff)
+        int ctx_bucket = -1;       // context-length band (0/4096/16384/24576) last seen
         bool bypass = false;       // speculation is skipped until the next probe
     } sg;
     struct spec_counters {
@@ -203,6 +212,8 @@ struct inkling2_npu::Impl {
     std::string spec_timing_block() const;
     /// \brief the device's tokens back into the host model (call before the host model is read or changed)
     void sync_host();
+    /// \brief reset the guard EMAs when the context crosses a length band (4k/16k/24k)
+    void check_guard_context(int pos);
     /// \brief (re)create the NPU decode for MAX_L (needs the prefill's weight buffers); INKLING2_NPU_DECODE=0, or a
     ///        context too long for its buffers, leaves decode on the host
     void make_fused();

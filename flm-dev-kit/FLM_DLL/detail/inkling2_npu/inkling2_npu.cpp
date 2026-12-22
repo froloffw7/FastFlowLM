@@ -93,6 +93,35 @@ inkling2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, int MAX_L)
     }
 }
 
+int inkling2_npu::Impl::probe_tokens_base() {
+    static const int base = [] {
+        if (const char* e = std::getenv("FLM_DFLASH_PROBE_TOKENS")) {
+            if (e[0]) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && v > 0) return (int)std::min<long>(v, 1 << 20);
+            }
+        }
+        return (int)PROBE_TOKENS;
+    }();
+    return base;
+}
+
+void inkling2_npu::Impl::check_guard_context(int pos) {
+    const int bucket = pos >= 24576 ? 3 : pos >= 16384 ? 2 : pos >= 4096 ? 1 : 0;
+    if (this->sg.ctx_bucket < 0) {
+        this->sg.ctx_bucket = bucket;
+        return;
+    }
+    if (bucket > this->sg.ctx_bucket) {
+        // a new context-length band invalidates the shorter-context EMA
+        this->sg = spec_guard_state{};
+        this->sg.ctx_bucket = bucket;
+    } else if (bucket != this->sg.ctx_bucket) {
+        this->sg.ctx_bucket = bucket;
+    }
+}
+
 buffer<bf16>& inkling2_npu::Impl::publish_logits() {
     for (int i = 0; i < VOCAB; i++) this->logits[i] = bf16(this->logits_f32[i]);
     // the frontend samples over config vocab_size (the padded one); the padding rows are no tokens
@@ -111,7 +140,6 @@ void inkling2_npu::Impl::make_fused() {
     this->v8_active = false;
     this->fused.reset();
     this->on_device = false;
-    this->npu_faulted = false;
     this->dev_ids.clear();
     const char* on = std::getenv("INKLING2_NPU_DECODE");
     if (!this->prefill || (on && std::strcmp(on, "0") == 0)) return;
@@ -173,6 +201,7 @@ void inkling2_npu::Impl::make_fused() {
 }
 
 void inkling2_npu::Impl::sync_host() {
+    this->v8_active = false;
     if (!this->on_device) return;
     this->fused->store_state(this->model);
     this->on_device = false;
@@ -408,6 +437,10 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
         this->dev_ids.clear();
         this->v8->mirror_ok = false;
     }
+    // a verify writes VERIFY_ROWS rows: the block must fit below the device context limit
+    if (!this->fused || this->fused->position() < 0 ||
+        this->fused->position() + VERIFY_ROWS > this->fused->max_length())
+        return false;
     const int p0 = this->fused->position();
     bool ok = true;
     const bool tm = std::getenv("INKLING2_V8_TIME") != nullptr;
@@ -442,6 +475,8 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     }
     const auto T2 = now();
     const auto Tc0 = now();
+    // keep the rollback anchor before the first state commit: if anything after the commit throws, rollback knows p0
+    this->verify_base = p0;
 #if !defined(FLM_USE_HRX)
     this->lmh8->start((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, D);
     // the commit (host copies of the verify's blocks into the decode state) while the lm_head window runs: its BOs are not
@@ -450,24 +485,23 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     const auto Tc1 = now();
     this->lmh8->finish(logits, VOCAB_PAD);
 #else
-    // HRX Phase 5A: no lm_head switches/guests; commit the verify state and run the 8-row
-    // lm_head on the host in one batched qmm pass.
-    this->v8->commit(VERIFY_ROWS);
+    // HRX Phase 5A: no lm_head switches/guests; run the 8-row lm_head on the host in one batched qmm pass.
+    // The verify's state is committed once in rollback_block(keep); committing VERIFY_ROWS here would be undone there.
     const auto Tc1 = now();
     {
         const uint16_t* xb = (const uint16_t*)(this->v8->io_data() + this->v8->XZV);
-        std::vector<float> hx((size_t)VERIFY_ROWS * D);
-        for (size_t i = 0; i < hx.size(); i++) {
+        this->verify_hx.resize((size_t)VERIFY_ROWS * D);
+        for (size_t i = 0; i < this->verify_hx.size(); i++) {
             const uint32_t u = (uint32_t)xb[i] << 16;
             float f;
             std::memcpy(&f, &u, 4);
-            hx[i] = f;
+            this->verify_hx[i] = f;
         }
-        std::vector<float> raw((size_t)VERIFY_ROWS * VOCAB);
-        lm_head_raw(this->model.w(), hx.data(), VERIFY_ROWS, raw.data());
+        this->verify_raw.resize((size_t)VERIFY_ROWS * VOCAB);
+        lm_head_raw(this->model.w(), this->verify_hx.data(), VERIFY_ROWS, this->verify_raw.data());
         for (int t = 0; t < VERIFY_ROWS; t++) {
             float* dst = logits + (size_t)t * VOCAB_PAD;
-            const float* src = raw.data() + (size_t)t * VOCAB;
+            const float* src = this->verify_raw.data() + (size_t)t * VOCAB;
             for (int c = 0; c < VOCAB; c++) dst[c] = SOFTCAP * std::tanh(src[c] / SOFTCAP);
         }
     }
@@ -489,10 +523,11 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     }
     const auto T3 = now();
     if (this->taps.on()) {
-        std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);
-        this->v8->tap_rows(VERIFY_ROWS, tp.data(), (size_t)NTAP * D);
+        this->verify_tp.resize((size_t)VERIFY_ROWS * NTAP * D);
+        this->v8->tap_rows(VERIFY_ROWS, this->verify_tp.data(), (size_t)NTAP * D);
         this->taps.begin(p0);
-        for (int t = 0; t < VERIFY_ROWS; t++) std::memcpy(this->taps.row(p0 + t), tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
+        for (int t = 0; t < VERIFY_ROWS; t++)
+            std::memcpy(this->taps.row(p0 + t), this->verify_tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
         this->taps.end(p0 + VERIFY_ROWS);
     }
     // a foreign CPU load or a tight power limit lowers the NPU clocks under the verify (measured: a one-thread memory stream
@@ -542,7 +577,6 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
         std::fprintf(stderr, "v8 runs:%s\n", by.c_str());
     }
     this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);
-    this->verify_base = p0;
     this->v8_active = true;
     return true;
 }
@@ -575,13 +609,17 @@ int inkling2_npu::Impl::read_state(hybrid_engine_state& st, int kv_from) {
     st.context_length = length;
     st.general_token_idx = length;
     st.kv_from = kv_from;
+    st.kv_format = hybrid_engine_state::kKvRowsBf16;
+    st.kv_source = inkling2_tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot;
     return length;
 }
 
 bool inkling2_npu::Impl::state_fits(const hybrid_engine_state& st) const {
     if (!st.filled || st.state.size() != 1 || st.state[0].size() * sizeof(bf16) != model::fixed_bytes() ||
         st.kv_k.size() != (size_t)model::NGLOBAL || st.kv_v.size() != (size_t)model::NGLOBAL ||
-        st.context_length > this->MAX_L) {
+        st.kv_format != hybrid_engine_state::kKvRowsBf16 ||
+        st.kv_source != (inkling2_tq4::plane4() ? hybrid_engine_state::kKvSourcePlane4 : hybrid_engine_state::kKvSourceSlot) ||
+        st.kv_from < 0 || st.kv_from > st.context_length || st.context_length > this->MAX_L) {
         return false;
     }
     const size_t rows = static_cast<size_t>(st.context_length - st.kv_from);
@@ -763,6 +801,11 @@ void inkling2_npu::Impl::verify_block(const int* ids, float* logits) {
 void inkling2_npu::Impl::rollback_block(int keep) {
     keep = std::clamp(keep, 0, (int)VERIFY_ROWS);
     if (this->v8_active && this->v8) {
+        if (this->dev_ids.size() < (size_t)VERIFY_ROWS) {
+            this->v8_active = false;
+            this->verify_base = -1;
+            return;
+        }
         this->v8->commit(keep);
         this->dev_ids.resize(this->dev_ids.size() - VERIFY_ROWS + keep);
         this->taps.truncate(this->verify_base + keep);
@@ -901,6 +944,7 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
         this->sc.declines++;
         return;
     }
+    this->check_guard_context(pos);
     if (!host_verify) {
         if (!this->v8_tried) this->make_v8();
         if (!this->v8 || !this->fused) {
@@ -908,13 +952,15 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
             return;
         }
     }
-    if (!guard_off && this->sg.bypass && this->sg.plain_since_probe < PROBE_TOKENS) {
+    if (!guard_off && this->sg.bypass && this->sg.plain_since_probe < this->sg.probe_tokens) {
         this->sc.guard_skips++;
         return;   // empty out: the caller decodes this step plainly through forward()
     }
+    const bool probe_cycle = !guard_off && this->sg.bypass;
     const auto t0 = clk::now();
     int blk[R];
     int ext_rows = 0;
+    bool cold_restart = false;
     clk::time_point t1, t2;
     try {
         // the drafter's context up to the anchor: the taps of the positions run since its last extend
@@ -939,6 +985,7 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
                 // tokens ran without taps (one-token decode): the drafter starts over at the anchor
                 this->df->restart(pos);
                 this->sc.restarts++;
+                cold_restart = true;
             }
         } else if (this->df->context_length() != pos) {
             this->df->extend(pos, 0, nullptr);   // past the sequence (it was cut back): forget the rows beyond it
@@ -1012,35 +1059,71 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
         this->sc.cycle_us += us(t0, t4);
         const double cyc_us = (double)us(t0, t4);
         const double tok = (double)commit;
-        if (this->sg.seen == 0) {
-            this->sg.ema_cycle_us = cyc_us;
-            this->sg.ema_commit = tok;
-        } else {
-            this->sg.ema_cycle_us += (cyc_us - this->sg.ema_cycle_us) / 8;
-            this->sg.ema_commit += (tok - this->sg.ema_commit) / 8;
-        }
-        this->sg.seen++;
-        if (this->sg.plain_seen < 3) {
-            // a fully speculative reply never calls forward(), so ema_plain_us would stay 0 and the guard could
-            // never fire. Until the first real plain samples replace it, bootstrap it from the measured verify
-            // time (the 8-row verify costs about 4 single-token decodes on the NPU).
-            const double estimate_us = 0.25 * (double)us(t2, t3);
-            if (this->sg.ema_plain_us <= 0) this->sg.ema_plain_us = estimate_us;
-            else this->sg.ema_plain_us += (estimate_us - this->sg.ema_plain_us) / 8;
-        }
-        if (!guard_off && this->sg.seen >= 4 && this->sg.ema_plain_us > 0 && this->sg.ema_commit > 0) {
-            const double plain_win = this->sg.ema_commit * this->sg.ema_plain_us;
-            if (!this->sg.bypass) {
+        if (!probe_cycle) {
+            // normal cycles only: probe cycles have their own EMA and never contaminate this one
+            if (this->sg.seen == 0) {
+                this->sg.ema_cycle_us = cyc_us;
+                this->sg.ema_commit = tok;
+            } else {
+                this->sg.ema_cycle_us += (cyc_us - this->sg.ema_cycle_us) / 8;
+                this->sg.ema_commit += (tok - this->sg.ema_commit) / 8;
+            }
+            this->sg.seen++;
+            if (this->sg.plain_seen == 0) {
+                // a fully speculative reply never calls forward(), so until the first real forward sample arrives
+                // bootstrap ema_plain_us from the measured verify time (the 8-row verify costs about 4 plain decodes);
+                // forward() replaces this estimate with its first measured clock sample
+                this->sg.ema_plain_us = 0.25 * (double)us(t2, t3);
+            }
+            if (!guard_off && this->sg.seen >= 4 && this->sg.ema_plain_us > 0 && this->sg.ema_commit > 0) {
+                const double plain_win = this->sg.ema_commit * this->sg.ema_plain_us;
                 if (this->sg.ema_cycle_us > 1.05 * plain_win) {
                     this->sg.bypass = true;
                     this->sg.plain_since_probe = 0;
+                    this->sg.probe_tokens = probe_tokens_base();
+                    this->sg.probe_seen = 0;
+                    this->sg.probe_good = 0;
+                    this->sg.probe_cycle_us = 0;
+                    this->sg.probe_commit = 0;
                 }
-            } else if (this->sg.ema_cycle_us < 0.95 * plain_win) {
-                this->sg.bypass = false;
-                this->sg.plain_since_probe = 0;
-            } else {
-                this->sg.plain_since_probe = 0;
             }
+        } else {
+            if (this->sg.probe_seen == 0) {
+                this->sg.probe_cycle_us = cyc_us;
+                this->sg.probe_commit = tok;
+            } else {
+                this->sg.probe_cycle_us += (cyc_us - this->sg.probe_cycle_us) / 8;
+                this->sg.probe_commit += (tok - this->sg.probe_commit) / 8;
+            }
+            this->sg.probe_seen++;
+            if (!guard_off && this->sg.ema_plain_us > 0 && this->sg.probe_commit > 0) {
+                const double plain_win = this->sg.probe_commit * this->sg.ema_plain_us;
+                const bool good = this->sg.probe_cycle_us < 0.95 * plain_win;
+                bool leave = false;
+                if (good) {
+                    // a cold probe must confirm twice; a warm-window probe can leave at once
+                    if (!cold_restart || ++this->sg.probe_good >= 2) leave = true;
+                } else {
+                    this->sg.probe_good = 0;
+                }
+                if (leave) {
+                    this->sg.bypass = false;
+                    this->sg.plain_since_probe = 0;
+                    this->sg.probe_tokens = probe_tokens_base();
+                    this->sg.probe_seen = 0;
+                    this->sg.probe_good = 0;
+                    this->sg.probe_cycle_us = 0;
+                    this->sg.probe_commit = 0;
+                    this->sg.seen = 0;
+                    this->sg.ema_cycle_us = 0;
+                    this->sg.ema_commit = 0;
+                } else {
+                    // unconfirmed / failed probe: back off 256 -> 512
+                    const int cap = std::max(512, probe_tokens_base());
+                    this->sg.probe_tokens = std::min(cap, std::max(probe_tokens_base(), this->sg.probe_tokens * 2));
+                }
+            }
+            if (this->sg.bypass) this->sg.plain_since_probe = 0;
         }
     }
     this->spec_prime_pending = false;
@@ -1175,18 +1258,25 @@ bool inkling2_npu::read_taps(int pos, int n, float* dst) {
 buffer<bf16> inkling2_npu::forward(int ids) {
     Impl* d = this->_impl;
     d->verify_base = -1;
-    const auto t0 = std::chrono::steady_clock::now();
-    d->compute.call([d, ids] {
+    double plain_us = 0;
+    d->compute.call([d, ids, &plain_us] {
+        const auto t0 = std::chrono::steady_clock::now();
         if (d->fused && !d->npu_faulted) d->decode_npu(ids);
         else d->model.run(&ids, 1, d->logits_f32.data());
+        const auto t1 = std::chrono::steady_clock::now();
+        plain_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        const int pos = (d->fused && d->on_device) ? d->fused->position() : d->model.position();
+        d->check_guard_context(pos);
     });
     buffer<bf16> y = this->_impl->publish_logits();
-    const auto t1 = std::chrono::steady_clock::now();
-    const double plain_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     const int prev_plain = d->sg.plain_seen++;
-    if (prev_plain >= 2) {
-        if (prev_plain == 2 || d->sg.ema_plain_us <= 0) d->sg.ema_plain_us = plain_us;
-        else d->sg.ema_plain_us += (plain_us - d->sg.ema_plain_us) / 8;
+    if (prev_plain == 0) {
+        // the first real plain decode replaces the verify-time bootstrap estimate
+        d->sg.ema_plain_us = plain_us;
+    } else if (d->sg.ema_plain_us <= 0) {
+        d->sg.ema_plain_us = plain_us;
+    } else {
+        d->sg.ema_plain_us += (plain_us - d->sg.ema_plain_us) / 8;
     }
     if (d->sg.bypass) d->sg.plain_since_probe++;
     return y;
@@ -1205,30 +1295,40 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
         throw std::runtime_error("inkling2: empty prompt");
     }
     Impl* d = this->_impl;
-    // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp)
-    inkling2_array_lock array(d->prefill && d->prefill->switched());
     d->verify_base = -1;
     d->spec_prime_pending = true;
-    d->compute.call([d, &ids, images] {
-        if (d->npu_faulted) {
-            // a new request: try to bring the NPU back with fresh contexts
-            try {
-                d->reset_npu_state(true);
-            } catch (const std::exception& e) {
-                header_print_r("FLM", std::string("inkling2: NPU reinitialize failed (") + e.what() + ")");
-                d->npu_faulted = true;
+    d->sg.probe_tokens = Impl::probe_tokens_base();
+    d->sg.probe_good = 0;
+    try {
+        d->compute.call([d, &ids, images] {
+            // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp);
+            // acquire on the compute thread so a concurrent recover_npu() cannot invert the lock order
+            inkling2_array_lock array(d->prefill && d->prefill->switched());
+            if (d->npu_faulted) {
+                // a new request: try to bring the NPU back with fresh contexts
+                try {
+                    if (d->prefill) d->prefill->rebind_weights();
+                    d->reset_npu_state(true);
+                    d->npu_faulted = d->fused == nullptr;
+                } catch (const std::exception& e) {
+                    header_print_r("FLM", std::string("inkling2: NPU reinitialize failed (") + e.what() + ")");
+                    d->npu_faulted = true;
+                }
             }
-        }
-        d->sync_host();
-        if (!images) {
-            d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data());
-            return;
-        }
-        // the tower's rows replace the embeddings of the placeholder tokens (inside the array lock above)
-        const std::vector<uint16_t> rows = d->encode_images(*images);
-        d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data(), rows.data(), (int)(rows.size() / D),
-                     inkling2_npu::image_token_id);
-    });
+            d->sync_host();
+            if (!images) {
+                d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data());
+                return;
+            }
+            // the tower's rows replace the embeddings of the placeholder tokens (inside the array lock above)
+            const std::vector<uint16_t> rows = d->encode_images(*images);
+            d->model.run(ids.data(), (int)ids.size(), d->logits_f32.data(), rows.data(), (int)(rows.size() / D),
+                         inkling2_npu::image_token_id);
+        });
+    } catch (...) {
+        d->npu_faulted = true;
+        throw;
+    }
     return this->_impl->publish_logits();
 }
 
@@ -1240,17 +1340,29 @@ void inkling2_npu::set_context_length(int L) {
     d->a_warned = false;
     if (L == 0) d->on_device = false;   // nothing of the device's tokens is kept
     d->sync_host();
+    const int old_pos = d->model.position();
     if (L == 0) {
         d->model.reset();
         d->forget_drafter_context(0);
-    }
-    else {
+    } else {
         L = std::clamp(L, 0, d->MAX_L);
-        d->model.set_position(L);
-        // the drafter's context and the taps hold the same tokens below L
-        d->taps.truncate(L);
-        d->df_limit = std::min(d->df_limit, L);
+        if (L == 0) {
+            d->model.reset();
+            d->forget_drafter_context(0);
+        } else {
+            if (L < old_pos) {
+                // rewind: the conv state and SWA rows beyond L (or overwritten by them) are stale
+                std::vector<uint8_t> zero_fixed(model::fixed_bytes(), 0);
+                d->model.load_fixed(reinterpret_cast<const u8*>(zero_fixed.data()), L);
+            } else {
+                d->model.set_position(L);
+            }
+            // the drafter's context and the taps hold the same tokens below L
+            d->taps.truncate(L);
+            d->df_limit = std::min(d->df_limit, L);
+        }
     }
+    d->check_guard_context(d->model.position());
 }
 
 void inkling2_npu::clear_context() {
@@ -1273,19 +1385,24 @@ buffer<bf16> inkling2_npu::get_v_cache(int layer_idx, int idx) {
 }
 
 void inkling2_npu::update_max_length(uint32_t MAX_L) {
-    const nlohmann::json& t = this->_impl->config.sub("text_config");
+    Impl* d = this->_impl;
+    const nlohmann::json& t = d->config.sub("text_config");
     const int model_max = cfg_get<int>(t, "model_max_length", 1 << 20);
-    this->_impl->sync_host();
-    if (inkling2_tq4::plane4()) {
-        const int req = (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max());
-        this->_impl->MAX_L = plane4_context_limit(req, true);
-    } else {
-        this->_impl->MAX_L = bf16_context_limit(
-            (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), model_max, true);
-    }
-    this->_impl->model.set_max_length(this->_impl->MAX_L);
-    // the device caches are sized for the context length
-    this->_impl->make_fused();
+    d->compute.call([d, MAX_L, model_max] {
+        inkling2_array_lock array(d->prefill && d->prefill->switched());
+        d->sync_host();
+        if (inkling2_tq4::plane4()) {
+            const int req = (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max());
+            d->MAX_L = plane4_context_limit(req, true);
+        } else {
+            d->MAX_L = bf16_context_limit(
+                (int)std::min<uint32_t>(MAX_L, std::numeric_limits<int>::max()), model_max, true);
+        }
+        d->model.set_max_length(d->MAX_L);
+        // the device caches are sized for the context length
+        d->make_fused();
+        if (d->fused) d->npu_faulted = false;
+    });
 }
 
 int inkling2_npu::get_current_context_length() {

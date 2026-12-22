@@ -110,6 +110,24 @@ size_t group_copy(u8* dst, const qmat& w, int glu = 0) {
     return (size_t)groups * nc * NPU_GROUP * Q4K_BYTES;
 }
 
+/// \brief start a run and throw on a failed start (HRX start returns the ERT state; XRT start throws)
+void start_run(flm_rt::run& r, const char* what) {
+#if defined(FLM_USE_HRX)
+    flm::npu::require_completed_ert_state(flm::npu::to_ert_cmd_state(r.start()), what);
+#else
+    try {
+        r.start();
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(what) + " failed to start: " + e.what());
+    }
+#endif
+}
+
+/// \brief wait for a run and throw unless it completed (works with both wait() signatures)
+void wait_run(flm_rt::run& r, const char* what) {
+    flm::npu::wait_for_completion(r, what);
+}
+
 }  // namespace
 
 inkling2_prefill::inkling2_prefill(npu_xclbin_manager* npu, const std::string& xclbin)
@@ -304,12 +322,12 @@ bool inkling2_prefill::attn_in(int il, const float* xq, const float* xk, const f
             npu_app& a = this->app(T, DIN, D, np);
             runs.push_back(a.create_run(bound_arg{&Ln.ay, (size_t)cov * y0 * sizeof(u16)}, Ln.ax[i],
                                         bound_arg{&B.w, mm::q4k_bytes((size_t)parts[i].row0 * D)}));
-            runs.back().start();
+            start_run(runs.back(), "inkling2 prefill attn_in start");
             this->npu_s[one ? 0 : 1] += since(tsub);
             this->npu_sn[one ? 0 : 1]++;
             y0 += np;
         }
-        for (flm_rt::run& r : runs) r.wait();
+        for (flm_rt::run& r : runs) wait_run(r, "inkling2 prefill attn_in wait");
         this->npu_t[one ? 0 : 1] += since(tn);
         this->npu_n[one ? 0 : 1]++;
     }
@@ -378,10 +396,10 @@ bool inkling2_prefill::attn_out(int il, const float* O, int T, float* y, bf16_ro
         } ntr{il, "out", treq, tn};
         npu_app& a = this->app(T, DIN_O, QD, NPAD_D);
         flm_rt::run r = a.create_run(Ln.ay, Ln.ax[0], bound_arg{&B.w, B.o});
-        r.start();
+        start_run(r, "inkling2 prefill attn_out start");
         this->npu_s[2] += since(tn);
         this->npu_sn[2]++;
-        r.wait();
+        wait_run(r, "inkling2 prefill attn_out wait");
         this->npu_t[2] += since(tn);
         this->npu_n[2]++;
     }
@@ -545,7 +563,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         std::unique_lock<std::recursive_mutex> stream_lock(hrx::stream_mu());
 #endif
         gu[g] = this->app_gu[g].create_run(chain ? this->ea : this->egu, this->ex, B.w);
-        gu[g].start();
+        start_run(gu[g], "inkling2 prefill expert gate_up start");
         this->npu_s[5] += since(tsub);
         this->npu_sn[5]++;
         mark("started gu" + std::to_string(g));
@@ -553,7 +571,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         this->runs++;
         this->t[3] += since(t);
         if (serial) {
-            gu[g].wait();
+            wait_run(gu[g], "inkling2 prefill expert gate_up wait");
             mark("ran gu" + std::to_string(g));
             this->t[16] += since(t);
         }
@@ -565,7 +583,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
             t = clk::now();
             built_dn[g].get();
             dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
-            dn[g].start();
+            start_run(dn[g], "inkling2 prefill expert down start");
             this->runs++;
             this->t[4] += since(t);
         }
@@ -584,10 +602,10 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
 #if defined(FLM_USE_HRX)
         {
             std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
-            gu[g].wait();
+            wait_run(gu[g], "inkling2 prefill expert gate_up wait");
         }
 #else
-        gu[g].wait();
+        wait_run(gu[g], "inkling2 prefill expert gate_up wait");
 #endif
         mark("done gu" + std::to_string(g));
         this->t[5] += since(t);
@@ -619,14 +637,14 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
 #if defined(FLM_USE_HRX)
         std::unique_lock<std::recursive_mutex> stream_lock(hrx::stream_mu());
 #endif
-        dn[g].start();
+        start_run(dn[g], "inkling2 prefill expert down start");
         this->npu_s[6] += since(tsub);
         this->npu_sn[6]++;
         mark("started dn" + std::to_string(g));
         this->runs++;
         this->t[4] += since(t);
         if (serial) {
-            dn[g].wait();
+            wait_run(dn[g], "inkling2 prefill expert down wait");
             mark("ran dn" + std::to_string(g));
             this->t[17] += since(t);
         }
@@ -676,10 +694,10 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
 #if defined(FLM_USE_HRX)
         {
             std::lock_guard<std::recursive_mutex> stream_lock(hrx::stream_mu());
-            dn[g].wait();
+            wait_run(dn[g], "inkling2 prefill expert down wait");
         }
 #else
-        dn[g].wait();
+        wait_run(dn[g], "inkling2 prefill expert down wait");
 #endif
         mark("done dn" + std::to_string(g));
         this->t[6] += since(t);

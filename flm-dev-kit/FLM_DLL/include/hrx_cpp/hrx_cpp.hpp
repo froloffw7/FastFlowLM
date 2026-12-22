@@ -680,9 +680,13 @@ public:
 
     bool record() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
-        submitted_ = false;
-        flushed_ = false;
-        submit_error_ = false;
+        if (this->submitted_) {
+            std::fprintf(stderr, "[hrx][ERROR] run::record on an already submitted run\n");
+            this->submit_error_ = true;
+            return false;
+        }
+        this->flushed_ = false;
+        this->submit_error_ = false;
         if (!exe_) {
             std::fprintf(stderr, "[hrx][ERROR] run::record with null executable\n");
             submit_error_ = true;
@@ -707,27 +711,49 @@ public:
         return true;
     }
 
-    void start() {
+    ert_cmd_state start() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
-        if (!record()) return;
+        if (!record()) return ERT_CMD_STATE_ERROR;
         hrx_status_t s = hrx_stream_flush(rt().stream);
         if (hrx_report(s, "run::start hrx_stream_flush")) {
             submit_error_ = true;
-            return;
+            // best effort: drain the stream before the error unwinds to a context teardown
+            hrx_status_t ws = hrx_stream_wait(rt().stream);
+            if (!hrx_status_is_ok(ws)) hrx_report(ws, "run::start hrx_stream_wait drain");
+            else {
+                submitted_ = false;
+                flushed_ = false;
+            }
+            return ERT_CMD_STATE_ERROR;
         }
         flushed_ = true;
+        return ERT_CMD_STATE_COMPLETED;
     }
 
     ert_cmd_state wait() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
-        if (submit_error_) return ERT_CMD_STATE_ERROR;
-        if (!flushed_) {
-            return submitted_ ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
+        if (submitted_) {
+            // Even when start()'s flush failed (submit_error_), drain the stream before returning an error: the
+            // caller may tear down the context and BOs right after this return.
+            hrx_status_t s = hrx_stream_wait(rt().stream);
+            bool err = !hrx_status_is_ok(s);
+            if (err) hrx_report(s, "run::wait hrx_stream_wait");
+            else {
+                hrx_mark_dispatched(binds_);
+                submitted_ = false;
+                flushed_ = false;
+            }
+            return (err || submit_error_) ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
         }
-        hrx_status_t s = hrx_stream_wait(rt().stream);
-        bool err = hrx_report(s, "run::wait hrx_stream_wait");
-        if (!err && submitted_) hrx_mark_dispatched(binds_);
-        return err ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
+        if (submit_error_) {
+            flushed_ = false;
+            return ERT_CMD_STATE_ERROR;
+        }
+        if (!flushed_) {
+            return ERT_CMD_STATE_COMPLETED;
+        }
+        flushed_ = false;
+        return ERT_CMD_STATE_COMPLETED;
     }
 };
 
@@ -761,20 +787,47 @@ public:
         hrx_status_t s = hrx_stream_flush(rt().stream);
         if (hrx_report(s, "runlist::execute hrx_stream_flush")) {
             submit_error_ = true;
+            // best effort: drain before the error unwinds to a context teardown
+            hrx_status_t ws = hrx_stream_wait(rt().stream);
+            if (!hrx_status_is_ok(ws)) hrx_report(ws, "runlist::execute hrx_stream_wait drain");
+            else {
+                for (auto& r : runs_)
+                    if (r.submitted_) {
+                        r.submitted_ = false;
+                        r.flushed_ = false;
+                    }
+            }
             return;
         }
         flushed_ = true;
     }
     ert_cmd_state wait() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());
-        if (!flushed_) return submit_error_ ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
-        hrx_status_t s = hrx_stream_wait(rt().stream);
-        bool err = hrx_report(s, "runlist::wait hrx_stream_wait");
-        if (!err) {
-            for (auto& r : runs_)
-                if (r.submitted_) hrx_mark_dispatched(r.binds_);
+        bool any_submitted = false;
+        for (const auto& r : runs_) any_submitted |= r.submitted_;
+        if (any_submitted) {
+            // Even when execute()'s flush failed (submit_error_), drain the stream before returning an error.
+            hrx_status_t s = hrx_stream_wait(rt().stream);
+            bool err = !hrx_status_is_ok(s);
+            if (err) hrx_report(s, "runlist::wait hrx_stream_wait");
+            else {
+                for (auto& r : runs_)
+                    if (r.submitted_) {
+                        hrx_mark_dispatched(r.binds_);
+                        r.submitted_ = false;
+                        r.flushed_ = false;
+                    }
+            }
+            if (!err) flushed_ = false;
+            return (err || submit_error_) ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
         }
-        return (submit_error_ || err) ? ERT_CMD_STATE_ERROR : ERT_CMD_STATE_COMPLETED;
+        if (submit_error_) {
+            flushed_ = false;
+            return ERT_CMD_STATE_ERROR;
+        }
+        if (!flushed_) return ERT_CMD_STATE_COMPLETED;
+        flushed_ = false;
+        return ERT_CMD_STATE_COMPLETED;
     }
 };
 

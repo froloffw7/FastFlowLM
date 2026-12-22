@@ -211,7 +211,7 @@ private:
             revision, data.first, data.second, &ord);
         if (exe == nullptr){
             header_print_r("ERROR", "Failed to build HRX executable from ctrl_seq");
-            exit(1);
+            throw std::runtime_error("hrx: failed to build executable from ctrl_seq");
         }
         // npu_app owns one reference; this temporary reference only verifies
         // that the immutable generation is ready for subsequent dispatches.
@@ -228,7 +228,7 @@ private:
             this->module_version, data.first, data.second, &ord);
         if (exe == nullptr) {
             header_print_r("ERROR", "Failed to acquire HRX executable");
-            exit(1);
+            throw std::runtime_error("hrx: failed to acquire executable");
         }
         return hrx::run(exe, ord);
     }

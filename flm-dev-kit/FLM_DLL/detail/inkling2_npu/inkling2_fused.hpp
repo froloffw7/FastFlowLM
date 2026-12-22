@@ -98,6 +98,7 @@ public:
     /// \brief the token's applications ran: the next position
     void end_token() { this->pos++; }
     int position() const { return this->pos; }
+    int max_length() const { return this->max_len; }
     bool plane4() const { return this->p4; }
 
     // ---- the io layout (byte offsets) and its host copy after the last run, for tests
