@@ -86,7 +86,8 @@ constexpr int P4_UNIT_PAD = 384;
 
 __attribute__((noinline, minsize)) aie::vector<float, 32> qk_dot_p4(const bf16* __restrict q,
                                                            const uint8_t* __restrict kchunk,
-                                                           int head_hi, int slot0) {
+                                                           int head_hi, int slot0,
+                                                           const uint16_t* lut_ab, const uint16_t* lut_cd) {
     alignas(aie::vector_decl_align) float out[32];
 #pragma clang loop unroll(disable)
     for (int r = 0; r < KPU; r++) {
@@ -112,7 +113,7 @@ __attribute__((noinline, minsize)) aie::vector<float, 32> qk_dot_p4(const bf16* 
         for (int d = 0; d < inkling2_tq4::DIM; d += 32) {
             const uint8_t* const cp = codes + d / 2;
             const aie::vector<bf16, 32> kv = aie::mul(
-                aie::concat(inkling2_tq4::decode16(cp), inkling2_tq4::decode16(cp + 8)),
+                inkling2_tq4::decode32(cp, lut_ab, lut_cd),
                 rms32x2).to_vector<bf16>();
             acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + d));
             acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + DH + d));
@@ -194,12 +195,13 @@ __attribute__((noinline)) uint32_t bias_lanes(const bf16* rt, const bf16* rb, in
 // the partner's part of one half unit (K chunk at kk, the 8 records s0 + slot0 .. of nk) into mailbox slot mb [NR][32]:
 // per row u, the rel bias plus (u >= hr) q k, the invalid lanes NEG. head_hi: this core's KV head half; slot0: 0 or 8.
 __attribute__((noinline)) void score_unit(float* mb, const float* b, const uint8_t* kk, int P, int s0, int nk, int ring, int hr,
-                                          int head_hi, int slot0) {
+                                          int head_hi, int slot0,
+                                          const uint16_t* lut_ab, const uint16_t* lut_cd) {
     for (int u = 0; u < NR; u++) {
         aie::vector<float, 32> tv;
         const uint32_t im = bias_lanes((const bf16*)(b + S_RB), (const bf16*)(b + S_RR) + 192 * u, P, u, s0 + slot0, nk, ring, tv);
 #if defined(PLANE4_KV)
-        tv = aie::add(qk_dot_p4((const bf16*)(b + S_QB) + 768 * u, kk, head_hi, slot0), tv);
+        tv = aie::add(qk_dot_p4((const bf16*)(b + S_QB) + 768 * u, kk, head_hi, slot0, lut_ab, lut_cd), tv);
 #else
         if (u >= hr) tv = aie::add(qk_dot((const bf16*)(b + S_QB) + 768 * u, (const bf16*)kk), tv);
 #endif
@@ -210,12 +212,13 @@ __attribute__((noinline)) void score_unit(float* mb, const float* b, const uint8
 // Self-attend scores for the 4 rows of this pass: Q (full hi + lo) of row u
 // against the just-packed rows in the K chunk at b + S_SELF, plus the causal
 // relative bias (distances u - v, NEG past row u). Written to one mailbox slot.
-__attribute__((noinline, minsize)) void score_self_unit(float* mb, const float* b, int head_hi) {
+__attribute__((noinline, minsize)) void score_self_unit(float* mb, const float* b, int head_hi,
+                                                       const uint16_t* lut_ab, const uint16_t* lut_cd) {
     const uint8_t* kk = (const uint8_t*)b + S_SELF * 4;
     for (int u = 0; u < NR; u++) {
         aie::vector<float, 32> tv = bias_win((const bf16*)(b + S_RB), (const bf16*)(b + S_RR) + 192 * u, REL_EXT - 1 - u);
         tv = aie::select(tv, aie::broadcast<float, 32>(NEG), aie::mask<32>::from_uint32(~((1u << (4 * (u + 1))) - 1)));
-        tv = aie::add(qk_dot_p4((const bf16*)(b + S_QB) + 768 * u, kk, head_hi, 0), tv);
+        tv = aie::add(qk_dot_p4((const bf16*)(b + S_QB) + 768 * u, kk, head_hi, 0, lut_ab, lut_cd), tv);
         aie::store_v(mb + S_SLOT / NR * u, tv);
     }
 }

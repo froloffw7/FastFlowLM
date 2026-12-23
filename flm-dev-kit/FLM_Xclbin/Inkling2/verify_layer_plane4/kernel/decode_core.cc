@@ -238,8 +238,12 @@ static constexpr int TK_IDS = 1152, TK_WTS = 1216, TK_UNION = 1280, TK_NU = 1344
 static constexpr int L_TILES = 160;    // tiles of h (8 tokens x 8 k each): 1152 real + zero padding to 1280
 
 extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1, uint8* sc, uint8* scp,
-                            int32_t* tkb, int32_t row, volatile int32_t* rl) {
+                            int32_t* tkb, int32_t row, volatile int32_t* rl,
+                            uint16_t* lut_ab, uint16_t* lut_cd) {
     aie::set_rounding(aie::rounding_mode::conv_even);
+#if defined(PLANE4_KV)
+    inkling2_tq4::init_lut(lut_ab, lut_cd);
+#endif
     const int ch = row;   // the shim channel feeding this core: col + 8 row
     row >>= 3;
     uint8* const W[RING] = {w0, w1, w2};
@@ -515,7 +519,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                         _lock_acquire(attn_sc::M_FREE);
                         mem_barrier();
                         attn_sc::score_unit((float*)sc + attn_sc::S_MB + attn_sc::S_SLOT * mk, b, W[hw], P, s0, nk, ring, hr,
-                                            head_hi, attn_sc::KPU * half);
+                                            head_hi, attn_sc::KPU * half, lut_ab, lut_cd);
                         mem_barrier();
                         _lock_release(attn_sc::M_FULL);
                         mk ^= 1;
@@ -525,7 +529,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 // self-attend scores of the just-packed rows (K chunk at sc + S_SELF)
                 _lock_acquire(attn_sc::M_FREE);
                 mem_barrier();
-                attn_sc::score_self_unit((float*)sc + attn_sc::S_MB + attn_sc::S_SLOT * mk, b, head_hi);
+                attn_sc::score_self_unit((float*)sc + attn_sc::S_MB + attn_sc::S_SLOT * mk, b, head_hi, lut_ab, lut_cd);
                 mem_barrier();
                 _lock_release(attn_sc::M_FULL);
                 mk ^= 1;
@@ -534,7 +538,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                     _lock_acquire(W_CONS);
                     _lock_acquire(attn_sc::M_FREE);
                     mem_barrier();
-                    attn_sc::score_unit((float*)sc + attn_sc::S_MB + attn_sc::S_SLOT * mk, b, W[hw], P, s0, nk, ring, hr, 0, 0);
+                    attn_sc::score_unit((float*)sc + attn_sc::S_MB + attn_sc::S_SLOT * mk, b, W[hw], P, s0, nk, ring, hr, 0, 0, lut_ab, lut_cd);
                     mem_barrier();
                     _lock_release(attn_sc::M_FULL);
                     if (++hw == RING) hw = 0;

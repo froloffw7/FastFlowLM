@@ -18,6 +18,7 @@ from pathlib import Path
 
 from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
+from aie.ir import IntegerAttr, IntegerType
 import aie.dialects.aie as aie
 try:  # mlir-aie as pinned by CI
     from aie.helpers.dialects.ext.scf import _for as range_
@@ -108,15 +109,28 @@ def stream_core(ct, unit_ty, y_ty, x_ty, acc_ty, xn_ty, xs_ty, xr_ty, ss_ty, gu_
     return w, y, rl
 
 
-def glue_core(ct, partner, fn, obj, na, nb):
+def lut_buf(ct, ty, suffix, bank, address):
+    # aie::parallel_lookup reads ab and cd in the same cycle, so the two table
+    # halves must sit in different memory banks (0 and 3, as in Qwen3_8).  The
+    # linker's basic-sequential scheme packs the other buffers around explicit
+    # addresses: ab goes right after the stack (bank 0) and cd at the end of
+    # bank 3 (offset 0xFBC0), both 64-byte aligned.
+    b = aie.buffer(ct.tile, ty, name=f"lut_{suffix}_{ct.row}_{ct.col}", address=address)
+    b.owner.attributes["mem_bank"] = IntegerAttr.get(IntegerType.get_signless(32), bank)
+    return b
+
+
+def glue_core(ct, partner, fn, obj, na, nb, lut_ty):
     w, y, rl = partner
+    lut_ab = lut_buf(ct, lut_ty, "ab", 0, STACK)
     a = aie.buffer(ct.tile, np.ndarray[(na,), np.dtype[np.float32]], name=f"ga_{ct.row}_{ct.col}")
     b = aie.buffer(ct.tile, np.ndarray[(nb,), np.dtype[np.float32]], name=f"gb_{ct.row}_{ct.col}")
+    lut_cd = lut_buf(ct, lut_ty, "cd", 3, 0xFBC0)
 
     @aie.core(ct.tile, stack_size=STACK, **core_link_kwargs(obj))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            fn(*w, *y, rl, a, b)
+            fn(*w, *y, rl, a, b, lut_ab, lut_cd)
 
 
 HUB_COL, HUB_ROW = 0, 3     # CT index: core (0, 5)
@@ -203,10 +217,11 @@ def design():
             gu_ty = np.ndarray[(GU,), np.dtype[np.float32]]
             hb_ty = np.ndarray[(H_PAD,), np.dtype[np.uint16]]
             rl_ty = np.ndarray[(4,), np.dtype[np.int32]]
+            lut_ty = np.ndarray[(32,), np.dtype[np.int16]]
             args = [unit_ty] * RING + [y_ty] * 2 + [x_ty, acc_ty, xn_ty, xs_ty, xr_ty, ss_ty, gu_ty, hb_ty, gu_ty, T.i32(), rl_ty]
             def glue_args(na, nb):
                 return [unit_ty] * RING + [y_ty] * 2 + [rl_ty, np.ndarray[(na,), np.dtype[np.float32]],
-                                                         np.ndarray[(nb,), np.dtype[np.float32]]]
+                                                         np.ndarray[(nb,), np.dtype[np.float32]], lut_ty, lut_ty]
 
             def ext(name, ty):
                 return aie.external_func(name, ty, link_with=f"{name}.o") if NEW_LINK_API else aie.external_func(name, ty)
@@ -228,9 +243,9 @@ def design():
                     connect_dma(IT[j], st, r, 1)
                     connect_dma(st, IT[j], 0, r)
                     if r == 0:
-                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, GLUE_B)
+                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, GLUE_B, lut_ty)
                     elif j != HUB_COL:
-                        glue_core(CT[3][j], partner, glue_fn["glue_dn"], "glue_dn.o", GLUE_DN_A, GLUE_DN_B)
+                        glue_core(CT[3][j], partner, glue_fn["glue_dn"], "glue_dn.o", GLUE_DN_A, GLUE_DN_B, lut_ty)
             for j in range(COLS):
                 aie.packetflow(pkt_id=CTRL_IDS[j], source=hub.tile, source_port=aie.WireBundle.DMA, source_channel=1,
                                dest=IT[j].tile, dest_port=aie.WireBundle.TileControl, dest_channel=0)

@@ -141,16 +141,34 @@ inline __attribute__((always_inline)) bf16 centroid_bf16(uint8_t code) {
     return __builtin_bit_cast(bf16, flm::tq4::CB4_BITS[code & 0xF]);
 }
 
-/// 8 code bytes (16 nibbles) -> 16 centroids in one bf16 vector, via the
-/// byte -> centroid-pair table from the shared TQ4 header: one table load per
-/// two dims instead of scalar centroid loads per nibble.
-static constexpr flm::tq4::cb_pair_table CB_PAIR{};
-__attribute__((noinline, minsize)) aie::vector<bf16, 16> decode16(const uint8_t* p) {
-    const uint32_t* const t = CB_PAIR.v;
-    const aie::vector<uint32_t, 8> w(
-        t[p[0]], t[p[1]], t[p[2]], t[p[3]],
-        t[p[4]], t[p[5]], t[p[6]], t[p[7]]);
-    return aie::vector_cast<bf16>(w);
+/// Fill the two IRON LUT buffers with the codebook.  The tables are IRON
+/// buffers pinned to memory banks 0 and 3: aie::parallel_lookup reads both
+/// halves in the same cycle, so they must sit in different banks.
+__attribute__((always_inline)) inline void init_lut(uint16_t* ab, uint16_t* cd) {
+    const aie::vector<uint16_t, 16> v = aie::load_unaligned_v<16>(flm::tq4::CB4_BITS, 2);
+    aie::store_v(ab, v);
+    aie::store_v(ab + 16, v);
+    aie::store_v(cd, v);
+    aie::store_v(cd + 16, v);
+}
+
+__attribute__((always_inline)) static inline aie::vector<bf16, 32> lut_fetch32(
+    aie::vector<uint8_t, 32> idx, const uint16_t* ab, const uint16_t* cd) {
+    using lut_t = aie::lut<4, bf16>;
+    const lut_t lut(16, (const bf16*)ab, (const bf16*)cd);
+    aie::parallel_lookup<uint8_t, lut_t, aie::lut_oor_policy::truncate> lookup(lut, 0);
+    return lookup.fetch(idx);
+}
+__attribute__((always_inline)) static inline aie::vector<bf16, 64> decode64(
+    const uint8_t* p, const uint16_t* ab, const uint16_t* cd) {
+    const aie::vector<uint8_t, 32> raw32 = aie::load_v<32>(p);
+    const aie::vector<uint8_t, 64> raw = raw32.template grow<64>();
+    const auto lo = aie::bit_and(raw, aie::broadcast<uint8_t, 64>((uint8_t)0x0F));
+    const auto hi = aie::downshift(raw, 4);
+    const auto zip = aie::interleave_zip(lo, hi, 1u);
+    const aie::vector<uint8_t, 64> nib = zip.first;
+    return aie::concat(lut_fetch32(nib.template extract<32>(0), ab, cd),
+                       lut_fetch32(nib.template extract<32>(1), ab, cd));
 }
 
 /// Order-preserving unsigned key of a float: key(a) < key(b) iff a < b.

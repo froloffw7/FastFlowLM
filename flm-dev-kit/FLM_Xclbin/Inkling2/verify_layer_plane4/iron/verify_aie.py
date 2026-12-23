@@ -16,6 +16,7 @@ import numpy as np
 
 from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
+from aie.ir import IntegerAttr, IntegerType
 import aie.dialects.aie as aie
 try:  # mlir-aie as pinned by CI
     from aie.helpers.dialects.ext.scf import _for as range_
@@ -60,10 +61,22 @@ assert TQ_SUM["rope_pass_bytes"] == 4352, TQ_SUM  # 4 columns x (1024 codes + 64
 assert UNIT == 2 * TQ_SUM["chunk_bytes"] + 384, "carrier = K chunk + V chunk + pad"
 
 
-def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
+def lut_buf(ct, ty, suffix, bank, address):
+    # aie::parallel_lookup reads ab and cd in the same cycle, so the two table
+    # halves must sit in different memory banks (0 and 3, as in Qwen3_8).  The
+    # linker's basic-sequential scheme packs the other buffers around explicit
+    # addresses: ab goes right after the stack (bank 0) and cd at the end of
+    # bank 3 (offset 0xFBC0), both 64-byte aligned.
+    b = aie.buffer(ct.tile, ty, name=f"lut_{suffix}_{ct.row}_{ct.col}", address=address)
+    b.owner.attributes["mem_bank"] = IntegerAttr.get(IntegerType.get_signless(32), bank)
+    return b
+
+
+def stream_core(ct, unit_ty, y_ty, rl_ty, lut_ty, lut_ab, fn, sc, scp, tk, row):
     w = [aie.buffer(ct.tile, unit_ty, name=f"w{i}_{ct.row}_{ct.col}") for i in range(RING)]
     y = [aie.buffer(ct.tile, y_ty, name=f"y{i}_{ct.row}_{ct.col}") for i in range(2)]
     rl = aie.buffer(ct.tile, rl_ty, name=f"rl_{ct.row}_{ct.col}")
+    lut_cd = lut_buf(ct, lut_ty, "cd", 3, 0xFBC0)
     aie.lock(ct.tile, lock_id=8, init=0)   # GL_GO
     aie.lock(ct.tile, lock_id=9, init=0)   # GL_DONE
     w_prod = aie.lock(ct.tile, lock_id=0, init=RING)
@@ -74,7 +87,7 @@ def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
     @aie.core(ct.tile, stack_size=STACK, **core_link_kwargs("decode_core.o" if tk is None else "decode_core_hn.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            fn(*w, *y, sc, scp, rl if tk is None else tk, row, rl)
+            fn(*w, *y, sc, scp, rl if tk is None else tk, row, rl, lut_ab, lut_cd)
 
     @aie.mem(ct.tile)
     def mem_body(block):
@@ -98,16 +111,18 @@ def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
     return w, y, rl
 
 
-def glue_core(ct, partner, fn, obj, na, nb, stack=STACK, b=None):
+def glue_core(ct, partner, fn, obj, na, nb, lut_ty, stack=STACK, b=None):
     w, y, rl = partner
+    lut_ab = lut_buf(ct, lut_ty, "ab", 0, stack)
     a = aie.buffer(ct.tile, np.ndarray[(na,), np.dtype[np.float32]], name=f"ga_{ct.row}_{ct.col}")
     if b is None:
         b = aie.buffer(ct.tile, np.ndarray[(nb,), np.dtype[np.float32]], name=f"gb_{ct.row}_{ct.col}")
+    lut_cd = lut_buf(ct, lut_ty, "cd", 3, 0xFBC0)
 
     @aie.core(ct.tile, stack_size=stack, **core_link_kwargs(obj))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            fn(*w, *y, rl, a, b)
+            fn(*w, *y, rl, a, b, lut_ab, lut_cd)
 
 
 HUB_COL, HUB_ROW = 0, 3     # CT index: core (0, 5)
@@ -186,15 +201,17 @@ def design():
             y_ty = np.ndarray[(Y_UNIT,), np.dtype[np.float32]]
             sc_ty = np.ndarray[(SC_BYTES,), np.dtype[np.uint8]]
             rl_ty = np.ndarray[(RLW,), np.dtype[np.int32]]
-            args = [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, rl_ty, T.i32(), rl_ty]
+            lut_ty = np.ndarray[(32,), np.dtype[np.int16]]
+            args = [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, rl_ty, T.i32(), rl_ty, lut_ty, lut_ty]
             def glue_args(na, b_ty):
-                return [unit_ty] * RING + [y_ty] * 2 + [rl_ty, np.ndarray[(na,), np.dtype[np.float32]], b_ty]
+                return [unit_ty] * RING + [y_ty] * 2 + [rl_ty, np.ndarray[(na,), np.dtype[np.float32]], b_ty,
+                                                         lut_ty, lut_ty]
 
             def ext(name, ty):
                 return aie.external_func(name, ty, link_with=f"{name}.o") if NEW_LINK_API else aie.external_func(name, ty)
             fn = ext("decode_core", args)
             tk_ty = np.ndarray[(TK,), np.dtype[np.int32]]
-            fn_hn = ext("decode_core_hn", [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, tk_ty, T.i32(), rl_ty])
+            fn_hn = ext("decode_core_hn", [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, tk_ty, T.i32(), rl_ty, lut_ty, lut_ty])
             glue_fn = {"glue_up": ext("glue_up", glue_args(GLUE_A, sc_ty)),
                        "glue_dn": ext("glue_dn", glue_args(GLUE_DN_A, np.ndarray[(GLUE_DN_B,), np.dtype[np.float32]]))}
             hub = CT[HUB_ROW][HUB_COL]
@@ -202,7 +219,12 @@ def design():
             for j in range(COLS):
                 # h of expert slot j: both cores write their half into the landing zones of both scratch buffers
                 # (kernel/decode_core.cc); the handshake locks 4-7 are in the row 3 tile
-                scb = [aie.buffer(CT[1 + r][j].tile, sc_ty, name=f"sc_{CT[1 + r][j].row}_{j}") for r in range(2)]
+                scb = []
+                lut_abs = []
+                for r in range(2):
+                    st = CT[1 + r][j]
+                    lut_abs.append(lut_buf(st, lut_ty, "ab", 0, STACK))
+                    scb.append(aie.buffer(st.tile, sc_ty, name=f"sc_{st.row}_{j}"))
                 aie.lock(CT[1][j].tile, lock_id=4, init=0)   # HB_H2: row 3 wrote its half
                 aie.lock(CT[1][j].tile, lock_id=5, init=0)   # HB_H3: row 4 wrote its half
                 aie.lock(CT[1][j].tile, lock_id=6, init=1)   # HB_C2: row 3 took the whole h
@@ -214,13 +236,13 @@ def design():
                 for r in range(STREAM_ROWS):
                     tk = hub_tk if (j == HUB_COL and r == 1) else None
                     st = CT[1 + r][j]
-                    partner = stream_core(st, unit_ty, y_ty, rl_ty, fn if tk is None else fn_hn, scb[r], scb[1 - r], tk, j + COLS * r)
+                    partner = stream_core(st, unit_ty, y_ty, rl_ty, lut_ty, lut_abs[r], fn if tk is None else fn_hn, scb[r], scb[1 - r], tk, j + COLS * r)
                     connect_dma(IT[j], st, r, 1)
                     connect_dma(st, IT[j], 0, r)
                     if r == 0:
-                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, 0, GLUE_STACK, b=scb[0])
+                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, 0, lut_ty, GLUE_STACK, b=scb[0])
                     elif j != HUB_COL:
-                        glue_core(CT[3][j], partner, glue_fn["glue_dn"], "glue_dn.o", GLUE_DN_A, GLUE_DN_B)
+                        glue_core(CT[3][j], partner, glue_fn["glue_dn"], "glue_dn.o", GLUE_DN_A, GLUE_DN_B, lut_ty)
             for j in range(COLS):
                 aie.packetflow(pkt_id=CTRL_IDS[j], source=hub.tile, source_port=aie.WireBundle.DMA, source_channel=1,
                                dest=IT[j].tile, dest_port=aie.WireBundle.TileControl, dest_channel=0)

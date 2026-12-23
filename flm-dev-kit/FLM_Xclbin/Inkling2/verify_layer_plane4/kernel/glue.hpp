@@ -463,7 +463,8 @@ __attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, c
 // Decode nrec records of one head half of a plane4 V chunk into bf16
 // [nrec][DH] once for all NR rows (the scratch at a + X_RB is free during the
 // attention pass, before O is written there).
-__attribute__((noinline, minsize)) void decode_v_p4(bf16* dst, const uint8_t* vchunk, int nrec, int head_hi, int slot0) {
+__attribute__((noinline, minsize)) void decode_v_p4(bf16* dst, const uint8_t* vchunk, int nrec, int head_hi, int slot0,
+                                                    const uint16_t* lut_ab, const uint16_t* lut_cd) {
     const uint8_t* vcodes = vchunk + head_hi * inkling2_tq4::P4_CODE_BYTES;
 #pragma clang loop unroll(disable)
     for (int k = 0; k < nrec; k++) {
@@ -471,8 +472,7 @@ __attribute__((noinline, minsize)) void decode_v_p4(bf16* dst, const uint8_t* vc
 #pragma clang loop unroll(disable)
         for (int d = 0; d < DH; d += 32) {
             const uint8_t* cp = codes + d / 2;
-            aie::store_v(dst + DH * k + d,
-                         aie::concat(inkling2_tq4::decode16(cp), inkling2_tq4::decode16(cp + 8)));
+            aie::store_v(dst + DH * k + d, inkling2_tq4::decode32(cp, lut_ab, lut_cd));
         }
     }
 }
@@ -541,10 +541,13 @@ void attn_unit_p4(float* st, float* sh, const bf16* vdec, const uint8_t* vchunk,
 }  // namespace
 
 extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1, volatile int32_t* rl,
-                          float* a, float* b) {
+                          float* a, float* b, uint16_t* lut_ab, uint16_t* lut_cd) {
     uint8* const W[RING] = {w0, w1, w2};
     float* const Y[2] = {y0, y1};
     aie::set_rounding(aie::rounding_mode::conv_even);
+#if GLUE_UP && defined(PLANE4_KV)
+    inkling2_tq4::init_lut(lut_ab, lut_cd);
+#endif
     p_acquire(GL_GO);
     mem_barrier();
     int wi = rl[0], yi = rl[1];
@@ -740,7 +743,7 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
                 const float* const mb = b + S_MB + S_SLOT * mk;
                 const int t0 = KPU * half;
                 const int nrec = nk - (s0 + t0) < KPU ? nk - (s0 + t0) : KPU;
-                decode_v_p4((bf16*)(a + X_RB), vu, nrec, hi, t0);
+                decode_v_p4((bf16*)(a + X_RB), vu, nrec, hi, t0, lut_ab, lut_cd);
                 for (int u = 0; u < NR; u++)
                     attn_unit_p4(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_RB), vu,
                                  aie::load_v<32>(mb + 32 * u), nrec, hi, t0);
@@ -771,7 +774,7 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
         {
             const float* const mb = b + S_MB + S_SLOT * mk;
             const uint8_t* const vs = (const uint8_t*)(a + P4_V);
-            decode_v_p4((bf16*)(a + X_RB), vs, NR, hi, 0);
+            decode_v_p4((bf16*)(a + X_RB), vs, NR, hi, 0, lut_ab, lut_cd);
             for (int u = 0; u < NR; u++)
                 attn_unit_p4(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_RB), vs,
                              aie::load_v<32>(mb + 32 * u), NR, hi, 0);

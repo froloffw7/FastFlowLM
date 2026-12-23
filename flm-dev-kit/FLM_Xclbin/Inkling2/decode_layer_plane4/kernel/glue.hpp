@@ -467,7 +467,8 @@ __attribute__((noinline)) void attn_unit(const float* a, float* b, const bf16* u
 // q k for the 8 records t0 .. t0 + nk8 - 1 of one K column chunk, out
 // [8 records][4 (3 heads, 0)] like dots_out(). q is [3][hi 128 | lo 128] bf16
 // in the codec domain; the key's rms scales the decoded centroids (bf16).
-__attribute__((noinline, minsize)) v32 qk_p4_dec(const bf16* q, const uint8_t* kchunk, int hi, int t0) {
+__attribute__((noinline, minsize)) v32 qk_p4_dec(const bf16* q, const uint8_t* kchunk, int hi, int t0,
+                                                const uint16_t* lut_ab, const uint16_t* lut_cd) {
     alignas(aie::vector_decl_align) float out[32];
 #pragma clang loop unroll(disable)
     for (int t = 0; t < 8; ++t) {
@@ -479,31 +480,30 @@ __attribute__((noinline, minsize)) v32 qk_p4_dec(const bf16* q, const uint8_t* k
             aie::accum<accfloat, 8>(aie::to_float<float>(aie::broadcast<int32, 8>((int32)rq), 0)).to_vector<bf16>(),
             aie::broadcast<bf16, 8>((bf16)flm::tq4::RMS_STEP16)).to_vector<bf16>().get(0);
         out[4 * t + 3] = 0.0f;
-        // Decode each 32-dim key chunk once and reuse it for the three query
-        // heads instead of re-decoding and rms-scaling it once per head.
-        aie::accum<accfloat, 32> acc0 = aie::zeros<accfloat, 32>();
-        aie::accum<accfloat, 32> acc1 = aie::zeros<accfloat, 32>();
-        aie::accum<accfloat, 32> acc2 = aie::zeros<accfloat, 32>();
+        // Decode each 64-dim key chunk once and reuse it for the three query
+        // heads with 64-lane bf16 MACs.
+        v64accfloat acc0 = aie::zeros<accfloat, 64>();
+        v64accfloat acc1 = aie::zeros<accfloat, 64>();
+        v64accfloat acc2 = aie::zeros<accfloat, 64>();
         const bf16* const q0 = q;
         const bf16* const q1 = q + 2 * DH;
         const bf16* const q2 = q + 4 * DH;
-        const aie::vector<bf16, 32> rms32x2 = aie::broadcast<bf16, 32>(rms);
+        const aie::vector<bf16, 64> rms64 = aie::broadcast<bf16, 64>(rms);
 #pragma clang loop unroll(disable)
-        for (int d = 0; d < DH; d += 32) {
+        for (int d = 0; d < DH; d += 64) {
             const uint8_t* const cp = codes + d / 2;
-            const aie::vector<bf16, 32> kv = aie::mul(
-                aie::concat(inkling2_tq4::decode16(cp), inkling2_tq4::decode16(cp + 8)),
-                rms32x2).to_vector<bf16>();
-            acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + d));
-            acc0 = aie::mac(acc0, kv, aie::load_v<32>(q0 + DH + d));
-            acc1 = aie::mac(acc1, kv, aie::load_v<32>(q1 + d));
-            acc1 = aie::mac(acc1, kv, aie::load_v<32>(q1 + DH + d));
-            acc2 = aie::mac(acc2, kv, aie::load_v<32>(q2 + d));
-            acc2 = aie::mac(acc2, kv, aie::load_v<32>(q2 + DH + d));
+            const aie::vector<bf16, 64> kv = aie::mul(
+                inkling2_tq4::decode64(cp, lut_ab, lut_cd), rms64).to_vector<bf16>();
+            acc0 = ::mac_elem_64(kv, aie::load_v<64>(q0 + d), acc0);
+            acc0 = ::mac_elem_64(kv, aie::load_v<64>(q0 + DH + d), acc0);
+            acc1 = ::mac_elem_64(kv, aie::load_v<64>(q1 + d), acc1);
+            acc1 = ::mac_elem_64(kv, aie::load_v<64>(q1 + DH + d), acc1);
+            acc2 = ::mac_elem_64(kv, aie::load_v<64>(q2 + d), acc2);
+            acc2 = ::mac_elem_64(kv, aie::load_v<64>(q2 + DH + d), acc2);
         }
-        out[4 * t + 0] = aie::reduce_add(acc0.to_vector<float>());
-        out[4 * t + 1] = aie::reduce_add(acc1.to_vector<float>());
-        out[4 * t + 2] = aie::reduce_add(acc2.to_vector<float>());
+        out[4 * t + 0] = aie::reduce_add(aie::accum<accfloat, 64>(acc0).to_vector<float>());
+        out[4 * t + 1] = aie::reduce_add(aie::accum<accfloat, 64>(acc1).to_vector<float>());
+        out[4 * t + 2] = aie::reduce_add(aie::accum<accfloat, 64>(acc2).to_vector<float>());
     }
     return aie::load_v<32>(out);
 }
@@ -511,7 +511,8 @@ __attribute__((noinline, minsize)) v32 qk_p4_dec(const bf16* q, const uint8_t* k
 // softmax + register-decoder P V for one 8-key half of a plane4 unit: scores
 // in log2 units were stored in b + B_TMP by attn_unit_p4_dec, rel bias in tv.
 __attribute__((noinline, minsize)) void attn_tail_p4_dec(float* b, const uint8_t* vchunk,
-                                                         int hi, int t0, int nk8) {
+                                                         int hi, int t0, int nk8,
+                                                         const uint16_t* lut_ab, const uint16_t* lut_cd) {
     const v32 sc = aie::load_v<32>(b + B_TMP);
     v32 d = aie::sub(sc, aie::load_v<32>(b + B_M));
     d = aie::max(d, -125.0f);
@@ -537,47 +538,50 @@ __attribute__((noinline, minsize)) void attn_tail_p4_dec(float* b, const uint8_t
         ps[4 * t + 2] = aie::mul(aie::broadcast<bf16, 8>(pp[4 * t + 2]), rv).to_vector<bf16>().get(0);
     }
 #pragma clang loop unroll(disable)
-    for (int d = 0; d < DH; d += 32) {
-        aie::accum<accfloat, 32> a0(aie::load_v<32>(acc + d));
-        aie::accum<accfloat, 32> a1(aie::load_v<32>(acc + DH + d));
-        aie::accum<accfloat, 32> a2(aie::load_v<32>(acc + 2 * DH + d));
+    for (int d = 0; d < DH; d += 64) {
+        v64accfloat a0 = aie::accum<accfloat, 64>(aie::load_v<64>(acc + d));
+        v64accfloat a1 = aie::accum<accfloat, 64>(aie::load_v<64>(acc + DH + d));
+        v64accfloat a2 = aie::accum<accfloat, 64>(aie::load_v<64>(acc + 2 * DH + d));
 #pragma clang loop unroll(disable)
         for (int t = 0; t < nk8; ++t) {
             const uint8_t* const codes = vcodes + (t0 + t) * inkling2_tq4::P4_SLOT_STRIDE_BYTES + d / 2;
-            const aie::vector<bf16, 32> vv =
-                aie::concat(inkling2_tq4::decode16(codes), inkling2_tq4::decode16(codes + 8));
-            const aie::vector<bf16, 32> p0 = aie::broadcast<bf16, 32>(ps[4 * t + 0]);
-            const aie::vector<bf16, 32> p1 = aie::broadcast<bf16, 32>(ps[4 * t + 1]);
-            const aie::vector<bf16, 32> p2 = aie::broadcast<bf16, 32>(ps[4 * t + 2]);
-            a0 = aie::mac(a0, vv, p0);
-            a1 = aie::mac(a1, vv, p1);
-            a2 = aie::mac(a2, vv, p2);
+            const aie::vector<bf16, 64> vv = inkling2_tq4::decode64(codes, lut_ab, lut_cd);
+            const aie::vector<bf16, 64> p0 = aie::broadcast<bf16, 64>(ps[4 * t + 0]);
+            const aie::vector<bf16, 64> p1 = aie::broadcast<bf16, 64>(ps[4 * t + 1]);
+            const aie::vector<bf16, 64> p2 = aie::broadcast<bf16, 64>(ps[4 * t + 2]);
+            a0 = ::mac_elem_64(vv, p0, a0);
+            a1 = ::mac_elem_64(vv, p1, a1);
+            a2 = ::mac_elem_64(vv, p2, a2);
         }
-        aie::store_v(acc + d, a0.to_vector<float>());
-        aie::store_v(acc + DH + d, a1.to_vector<float>());
-        aie::store_v(acc + 2 * DH + d, a2.to_vector<float>());
+        aie::store_v(acc + d, aie::accum<accfloat, 64>(a0).to_vector<float>());
+        aie::store_v(acc + DH + d, aie::accum<accfloat, 64>(a1).to_vector<float>());
+        aie::store_v(acc + 2 * DH + d, aie::accum<accfloat, 64>(a2).to_vector<float>());
     }
 }
 
 // one 8-key half of a plane4 unit: q k + rel bias, online max/rescale, then
 // the softmax / P V tail. `kv` points at a K chunk with V right after it.
 __attribute__((noinline, minsize)) void attn_unit_p4_dec(const float* a, float* b, const uint8_t* kv,
-                                                         int hi, int t0, int nk8) {
-    const v32 sc = aie::add(qk_p4_dec((const bf16*)(a + A_BQ), kv, hi, t0), aie::load_v<32>(b + B_TV));
+                                                         int hi, int t0, int nk8,
+                                                         const uint16_t* lut_ab, const uint16_t* lut_cd) {
+    const v32 sc = aie::add(qk_p4_dec((const bf16*)(a + A_BQ), kv, hi, t0, lut_ab, lut_cd), aie::load_v<32>(b + B_TV));
     const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(b + B_M));
     if (!aie::gt(mx, aie::add(aie::load_v<32>(b + B_M), 8.0f)).empty()) rescale(b, mx);
     aie::store_v(b + B_TMP, sc);
-    attn_tail_p4_dec(b, kv + inkling2_tq4::P4_CHUNK_BYTES, hi, t0, nk8);
+    attn_tail_p4_dec(b, kv + inkling2_tq4::P4_CHUNK_BYTES, hi, t0, nk8, lut_ab, lut_cd);
 }
 #endif  // PLANE4_KV && GLUE_UP
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 }  // namespace
 
 extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, uint8* w3, float* y0, float* y1, volatile int32_t* rl,
-                          float* a, float* b) {
+                          float* a, float* b, uint16_t* lut_ab, uint16_t* lut_cd) {
     uint8* const W[RING] = {w0, w1, w2, w3};
     float* const Y[2] = {y0, y1};
     aie::set_rounding(aie::rounding_mode::conv_even);
+#if GLUE_UP && defined(PLANE4_KV)
+    inkling2_tq4::init_lut(lut_ab, lut_cd);
+#endif
     p_acquire(GL_GO);
     mem_barrier();
     int wi = rl[0], yi = rl[1];
@@ -752,7 +756,7 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, uint8* w3, float* y0,
         for (int c = 0; c < 3 * DH; c += 16) aie::store_v(b + B_ACC + c, aie::zeros<float, 16>());
         gather_tv(a, b, p, -1, 0, false);
 #if defined(PLANE4_KV)
-        attn_unit_p4_dec(a, b, (const uint8_t*)(a + P4_K), hi, 0, 1);
+        attn_unit_p4_dec(a, b, (const uint8_t*)(a + P4_K), hi, 0, 1, lut_ab, lut_cd);
         // the cache: one 16-key carrier per unit, as two 8-key halves (the KPU records the online
         // softmax state was built for); unit() hands the previous carrier back
         for (int g0 = 0; g0 < nk; g0 += 16) {
@@ -761,7 +765,7 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, uint8* w3, float* y0,
                 const int s0 = g0 + 8 * half;
                 if (s0 >= nk) break;
                 gather_tv(a, b, p, s0, nk, ring);
-                attn_unit_p4_dec(a, b, (const uint8_t*)cur, hi, 8 * half, nk - s0 < KPU ? nk - s0 : KPU);
+                attn_unit_p4_dec(a, b, (const uint8_t*)cur, hi, 8 * half, nk - s0 < KPU ? nk - s0 : KPU, lut_ab, lut_cd);
             }
         }
 #else
