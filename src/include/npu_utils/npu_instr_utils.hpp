@@ -511,7 +511,7 @@ class npu_sequence{
                             " does not fit the 10-bit BD dim field (max " +
                             std::to_string(dim_size_max) + ")");
                     }
-                    if (size[i] > 1 && stride[i] > dim_stride_max + 1) {
+                    if (size[i] != 1 && stride[i] > dim_stride_max + 1) {
                         throw std::runtime_error(
                             "npu_dma_memcpy_nd: stride[" + std::to_string(i) +
                             "] = " + std::to_string(stride[i]) + " on tile (" +
