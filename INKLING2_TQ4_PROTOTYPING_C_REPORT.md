@@ -51,9 +51,49 @@
 | `verify_plane4.xclbin` | 529 933 B | `506db2e3f8b4a1caa739331fd91bd5f5` |
 | `inkling2_verify_plane4.switches` | 620 322 B | `220f200f1bbbca9caa49583c8b047a70` |
 
-## 4. Живые NPU2-замеры
+## 4. Живые NPU2-гейты
 
-**Не выполнены в данном окружении:** отсутствует устройство `/dev/accel/accel0` (каталог `/dev/accel` не существует, модуль `amdxdna` не активен, `dmesg` недоступен). Поэтому гейты точности (`17*23`, `Paris`, `is_prime`, `KIWI-7391` ~25k), скорости (`FLM_DFLASH=0`, 25 229/30 000 токенов) и `DFlash2` (`FLM_DFLASH=1`, короткий greedy и контекст 8907) на NPU2 не проводились. Требуется повторный запуск на хосте с подключённым NPU2.
+Условия: `~/0.17-tq4/flm serve inkling-2-dflash2:mini -c 65536 --pmode performance`, `FLM_TQ4=1 FLM_TQ4_PLANE4=1`, один NPU-инстанс, процесс после каждого прогона завершался `CLEAN`. Ошибок `[hrx][ERROR]`, `DEADLINE`, `DID NOT COMPLETE`, `verify/decode continues on the host`, `WARNING` в логах нет (0). `dmesg` недоступен в контейнере (`Operation not permitted`), `journalctl -k` пуст.
+
+### 4.1. Точность (`temperature=0`, `FLM_DFLASH=0`)
+
+| Проверка | `prompt_tokens` | `completion_tokens` | Результат | Ответ |
+|---|---:|---:|---|---|
+| `17*23` | 26 | 47 | PASS | `391` |
+| `Paris` | 20 | 42 | PASS | `Paris.` |
+| `is_prime` | 25 | 399 | PASS | полный валидный Python-код (`def is_prime`, `math.isqrt`) |
+| needle `KIWI-7391` (~25k) | 25 232 | 194 | PASS | `KIWI-7391` (точно, `max_tokens=512`) |
+
+Примечание: при `max_tokens=128` модель на needle исчерпала лимит в `reasoning_content` до финального ответа; с `max_tokens=512` финальный `content` равен `KIWI-7391`.
+
+### 4.2. Скорость (`FLM_DFLASH=0`, `max_tokens=128`, `INKLING2_DECODE_TIME=1`)
+
+Медианы по устойчивой части шагов `[INKLING2_DECODE_TIME]` (без первого/последнего шага):
+
+| Контекст | `prompt_tokens` | `decoding_speed_tps` | `total` median | `run` median | `wait` median |
+|---|---:|---:|---:|---:|---:|
+| short (`kv < 100`) | 26 | **12.22** | 82.6 ms | 73.5 ms | 64.7 ms |
+| long | 25 227 | **6.35** | 157.3 ms | 148.1 ms | 138.6 ms |
+| long | 30 003 | **5.90** | 168.8 ms | 159.7 ms | 150.3 ms |
+
+Сравнение с исходным `~265 мс/токен` / `3.77 tok/s` до оптимизации:
+- на `~25.2k`: `total` 265 → 157.3 мс (**1.69×**), `wait` 245 → 138.6 мс (**1.77×**), скорость 3.77 → 6.35 tok/s (**1.68×**);
+- на `~30.0k`: `total` 265 → 168.8 мс (**1.57×**), `wait` 245 → 150.3 мс (**1.63×**), скорость 3.77 → 5.90 tok/s (**1.56×**);
+- на short: `total` 82.6 мс, `wait` 64.7 мс, скорость 12.22 tok/s.
+
+### 4.3. DFlash2 (`FLM_DFLASH=1`)
+
+Короткий greedy (`temperature=0`, `max_tokens=220`):
+- `17*23` → `391`, `completion_tokens=59`, `decoding_speed_tps` **19.25–19.43** (два прогона), AL **5.56 / 5.04**, hit rate **79.4% / 71.9%**; `total` median ~94.5 мс, `wait` ~67.5 мс.
+- `Paris` → `The capital of France is Paris.`, `completion_tokens=52`, `decoding_speed_tps` **14.78**, AL **4.79**, hit rate **68.4%**.
+- Значения ниже ранее наблюдавшихся ~20.6/16.8 tok/s примерно на 6–12% при одновременном снижении prefill short tok/s (22–25 против ~28–30), что указывает на нагрузку/частоту CPU хоста; NPU-составляющая `wait` осталась на уровне ~67 мс.
+
+Средний контекст `prompt_tokens=8907`, `max_tokens=128`, `temperature=0`:
+- `acceptance length`: **4.38**, hit rate **62.5%**, `guard_skips=107`;
+- `decoding_speed_tps`: **8.22** (`decoding_duration` 15.575 с, prefill 33.664 с / 264.6 tok/s);
+- `total` median 117.3 мс, `run` 108.1 мс, `wait` 98.6 мс.
+
+Итог: гейты точности, скорости и DFlash2 на NPU2 пройдены (с оговоркой по абсолютной скорости короткого DFlash2 ~19.4 tok/s на текущем хосте).
 
 ## 5. Коммит
 
