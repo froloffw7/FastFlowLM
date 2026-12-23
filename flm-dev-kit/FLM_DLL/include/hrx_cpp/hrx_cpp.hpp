@@ -17,6 +17,7 @@
 /// hrx_stream_dispatch() + hrx_stream_synchronize().
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,10 @@
 #include "hrx_amdxdna.h"
 #include "hrx_runtime.h"
 #include "npu_utils/runtime_wait.hpp"
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 // ---- ert_cmd_state: command states that FLM's npu_utils returns/maps.
 #ifndef FLM_ERT_CMD_STATE_DEFINED
@@ -56,12 +61,61 @@ enum ert_cmd_state {
 
 namespace hrx {
 
+// Which module's hrx_gpu_initialize() succeeded. Keep this function and its
+// bool& return type identical to the product header (src/include/hrx_cpp):
+// both headers are linked into the same process and the GNU-unique local
+// static must resolve to one object. It intentionally lives outside Runtime so
+// changing it does not change Runtime's layout for prebuilt engines.
+inline bool& runtime_owns_shutdown() {
+    static bool owns = false;
+    return owns;
+}
+
+/// \brief What Runtime::shutdown() did.
+enum class shutdown_status {
+    released,     ///< stream released and hrx_gpu_shutdown() called: the device memory and the accel fd are back
+    not_open,     ///< nothing was open
+    not_owner,    ///< another module's hrx_gpu_initialize() opened the device, so only that module may close it
+    busy,         ///< kept for source compatibility with the product header
+    unsupported,  ///< this Runtime is not the only one in the process (Windows, or a copy that is not GNU-unique)
+    failed,       ///< hrx_gpu_shutdown() reported an error; the stream is released and the Runtime reset anyway
+};
+
+inline const char* shutdown_status_name(shutdown_status s) {
+    switch (s) {
+    case shutdown_status::released: return "released";
+    case shutdown_status::not_open: return "not_open";
+    case shutdown_status::not_owner: return "not_owner";
+    case shutdown_status::busy: return "busy";
+    case shutdown_status::unsupported: return "unsupported";
+    case shutdown_status::failed: return "failed";
+    }
+    return "unknown";
+}
+
+// Atomic lifecycle flags: the runtime can be torn down on a recovery path while
+// another thread checks whether old handles may still be released. Runtime's
+// public fields stay unchanged (prebuilt engines share its GNU-unique static).
+inline std::atomic<bool>& runtime_available() {
+    static std::atomic<bool> available{false};
+    return available;
+}
+inline std::atomic<bool>& runtime_shutting_down() {
+    static std::atomic<bool> shutting_down{false};
+    return shutting_down;
+}
+
+inline std::recursive_mutex& stream_mu();
+
 // ---------------------------------------------------------------------------
 // Process-wide HRX runtime (one device + one stream), lazily initialized.
 // ---------------------------------------------------------------------------
 class Runtime {
 public:
     static Runtime& get() {
+        runtime_owns_shutdown();
+        runtime_available();
+        runtime_shutting_down();
         static Runtime r;
         return r;
     }
@@ -70,6 +124,7 @@ public:
     bool ok = false;
 
     void ensure() {
+        std::lock_guard<std::recursive_mutex> lk(stream_mu());
         if (ok) return;
         // Assign device/stream only after both succeed. A failed stream_create
         // used to leave `dev` non-null with `ok == false`, and `if (dev) return`
@@ -77,16 +132,22 @@ public:
         hrx_device_t d = nullptr;
         hrx_stream_t s = nullptr;
         hrx_status_t init_status = hrx_gpu_initialize(0);
+        const bool initialized_here = hrx_status_is_ok(init_status);
         const bool initialized =
-            hrx_status_is_ok(init_status) ||
+            initialized_here ||
             hrx_status_code(init_status) == HRX_STATUS_ALREADY_EXISTS;
         hrx_status_ignore(init_status);
+        // Only the module that actually opened HRX may close it again. On
+        // Linux the app and all engines share this Runtime; on failure leave
+        // ownership untouched so another module can still release it.
+        if (initialized_here) runtime_owns_shutdown() = true;
         if (initialized &&
             hrx_status_is_ok(hrx_gpu_device_get(0, &d)) &&
             hrx_status_is_ok(hrx_stream_create(d, 0, &s))) {
             dev = d;
             stream = s;
             ok = true;
+            runtime_available().store(true, std::memory_order_release);
             if (std::getenv("HRX_DEBUG"))
                 std::fprintf(stderr, "[hrx] device+stream initialized (Runtime@%p)\n",
                              (void*)this);
@@ -95,17 +156,42 @@ public:
             ok = false;
             dev = nullptr;
             stream = nullptr;
+            runtime_available().store(false, std::memory_order_release);
         }
     }
 
+    // Runs at static destruction, after the engines owned by main are gone.
+    // Releases this stream. The instance whose hrx_gpu_initialize() succeeded
+    // then calls hrx_gpu_shutdown(), which destroys the device and its heap.
+    ~Runtime();
+
+    /// \brief Release the HRX stream and, as the owner, shut HRX down. The next
+    ///        rt() re-opens a fresh device and stream.
+    /// \note Every NPU object that still holds old handles must be destroyed
+    ///       first; the recovery path in inkling2_npu does that before calling
+    ///       this. Safe to call from the compute thread while stream_mu is
+    ///       held (recursive).
+    shutdown_status shutdown();
+
 private:
     Runtime() = default;
+    /// \brief Release this stream and, as the owner, shut HRX down.
+    bool release();
+    /// \brief Whether this object is the process-wide Runtime the engines also use.
+    bool is_process_runtime() const;
 };
 
 inline Runtime& rt() {
     Runtime& r = Runtime::get();
     r.ensure();
     return r;
+}
+
+// Check without re-opening HRX: old bo/executable destructors may run after
+// Runtime::shutdown(), when the device is already closed.
+inline bool runtime_handles_valid() {
+    return Runtime::get().ok &&
+           !runtime_shutting_down().load(std::memory_order_acquire);
 }
 
 // One process-wide recursive mutex serializing every operation on the single HRX
@@ -229,7 +315,8 @@ public:
     }
 
     void reset() noexcept {
-        if (executable_) hrx_executable_release(executable_);
+        // Old executable owners may be destroyed after Runtime::shutdown().
+        if (executable_ && runtime_handles_valid()) hrx_executable_release(executable_);
         executable_ = nullptr;
         revision_ = UINT64_MAX;
         ordinal_ = 0;
@@ -408,6 +495,81 @@ inline std::unordered_map<hrx_buffer_t, BufCoh>& buf_coh() {
     return m;
 }
 
+inline bool Runtime::release() {
+    std::lock_guard<std::recursive_mutex> lk(stream_mu());
+    runtime_shutting_down().store(true, std::memory_order_release);
+    if (!stream && !dev && !runtime_owns_shutdown()) {
+        ok = false;
+        runtime_available().store(false, std::memory_order_release);
+        runtime_shutting_down().store(false, std::memory_order_release);
+        return true;
+    }
+    bool failed = false;
+    // hrx_stream_create() retains the device, and hrx_gpu_shutdown() does not
+    // release streams, so drop this stream first.
+    if (stream) hrx_stream_release(stream);
+    stream = nullptr;
+    if (runtime_owns_shutdown()) {
+        // No hrx_device_release(): hrx_gpu_shutdown() already owns that reference.
+        failed = hrx_report(hrx_gpu_shutdown(), "hrx_gpu_shutdown");
+        runtime_owns_shutdown() = false;
+    }
+    dev = nullptr;
+    ok = false;
+    runtime_available().store(false, std::memory_order_release);
+    if (std::getenv("HRX_DEBUG"))
+        std::fprintf(stderr, "[hrx] device+stream released (Runtime@%p)\n",
+                     (void*)this);
+    runtime_shutting_down().store(false, std::memory_order_release);
+    return !failed;
+}
+
+inline Runtime::~Runtime() { release(); }
+
+inline bool Runtime::is_process_runtime() const {
+#ifdef _WIN32
+    return false;
+#else
+    // On Linux the app and every engine library define Runtime::get()'s static as STB_GNU_UNIQUE, so the
+    // dynamic linker binds them all to one object. Releasing anything else would leave the engines' stream
+    // holding the device. A copy that is not exported (static link, hidden visibility, -fno-gnu-unique) is
+    // not found here, and is refused.
+    return dlsym(RTLD_DEFAULT, "_ZZN3hrx7Runtime3getEvE1r") == static_cast<const void*>(this);
+#endif
+}
+
+inline shutdown_status Runtime::shutdown() {
+    std::lock_guard<std::recursive_mutex> lk(stream_mu());
+    if (!stream && !dev && !ok && !runtime_owns_shutdown()) return shutdown_status::not_open;
+    if (!is_process_runtime()) {
+        std::fprintf(stderr, "[hrx] shutdown refused: this Runtime is not the process-wide one\n");
+        return shutdown_status::unsupported;
+    }
+    // The dev-kit engines own their executables directly (there is no exe_cache here); their owners must have
+    // destroyed every hrx::run/executable_owner before shutdown. Synchronize the stream so no dispatch is in
+    // flight while the device goes away.
+    if (stream) hrx_report(hrx_stream_synchronize(stream), "Runtime::shutdown hrx_stream_synchronize");
+    if (runtime_owns_shutdown()) return release() ? shutdown_status::released : shutdown_status::failed;
+    // The shared Runtime may have been opened by the app's copy of the product header (flm-real). Its
+    // ownership flag is a hidden local static in that module, so this engine's copy cannot see it. The
+    // Runtime object itself is shared (STB_GNU_UNIQUE), so ok/stream/dev are the live state; tear the
+    // device down here anyway, otherwise a recovery in the engine would be a silent no-op.
+    if (!ok) return shutdown_status::not_owner;
+    runtime_shutting_down().store(true, std::memory_order_release);
+    bool failed = false;
+    if (stream) hrx_stream_release(stream);
+    stream = nullptr;
+    failed = hrx_report(hrx_gpu_shutdown(), "hrx_gpu_shutdown");
+    dev = nullptr;
+    ok = false;
+    runtime_available().store(false, std::memory_order_release);
+    if (std::getenv("HRX_DEBUG"))
+        std::fprintf(stderr, "[hrx] device+stream released (Runtime@%p, shared owner)\n",
+                     (void*)this);
+    runtime_shutting_down().store(false, std::memory_order_release);
+    return failed ? shutdown_status::failed : shutdown_status::released;
+}
+
 // ---------------------------------------------------------------------------
 // Buffers
 // ---------------------------------------------------------------------------
@@ -426,7 +588,10 @@ public:
                 std::lock_guard<std::mutex> clk(buf_coh_mu());
                 buf_coh().erase(hbuf_);
             }
-            hrx_buffer_release(hbuf_);
+            // An old buffer may outlive Runtime::shutdown() (e.g. a failed
+            // request teardown). Never release a handle into a closed device;
+            // rt().ok would re-open it, so check the current state instead.
+            if (runtime_handles_valid()) hrx_buffer_release(hbuf_);
         }
         hbuf_ = nullptr;
         mapped_ = nullptr;
@@ -624,7 +789,7 @@ public:
     run() = default;
     explicit run(hrx_executable_t exe, uint32_t ord) : exe_(exe), ord_(ord) {}
     ~run() {
-        if (exe_) hrx_executable_release(exe_);
+        if (exe_ && runtime_handles_valid()) hrx_executable_release(exe_);
     }
 
     run(const run& other)
@@ -636,7 +801,7 @@ public:
     run& operator=(const run& other) {
         if (this == &other) return *this;
         if (other.exe_) hrx_executable_retain(other.exe_);
-        if (exe_) hrx_executable_release(exe_);
+        if (exe_ && runtime_handles_valid()) hrx_executable_release(exe_);
         exe_ = other.exe_;
         ord_ = other.ord_;
         binds_ = other.binds_;
@@ -654,7 +819,7 @@ public:
 
     run& operator=(run&& other) noexcept {
         if (this == &other) return *this;
-        if (exe_) hrx_executable_release(exe_);
+        if (exe_ && runtime_handles_valid()) hrx_executable_release(exe_);
         exe_ = other.exe_;
         ord_ = other.ord_;
         binds_ = std::move(other.binds_);

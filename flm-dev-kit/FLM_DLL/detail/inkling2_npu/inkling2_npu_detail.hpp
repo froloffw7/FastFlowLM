@@ -100,6 +100,10 @@ struct inkling2_npu::Impl {
 #endif
     bool on_device = false;       // the device has the newest state (the host's is behind by dev_ids)
     std::atomic<bool> npu_faulted{false};   // a hard NPU run failed: no automatic dispatch until a new request/reinit
+    // HRX hard-error recovery budget for the current request: a failed decode/verify may
+    // recreate the HRX context up to this many times before settling on the host fallback.
+    static constexpr uint32_t MAX_HRX_RECOVERIES = 3;
+    uint32_t hrx_recoveries = 0;
     std::vector<int> dev_ids;     // the tokens run on the device since its state was the host's
     std::vector<float> fused_x;   // the last token's final-normed x
     std::vector<float> logits_f32;
@@ -119,6 +123,7 @@ struct inkling2_npu::Impl {
     std::unique_ptr<inkling2_verify8> v8;
     std::unique_ptr<inkling2_lmh8> lmh8;
     bool v8_tried = false;
+    bool v8_created = false;          // verify was built before: recreate it after a hard HRX reset
     bool v8_active = false;           // the last verify ran on the NPU: rollback() commits `keep` rows there
     // the slow-verify warning: running mean of the verify's A-run time against the calibrated quiet time (see verify())
     double a_mean = 0;
@@ -192,9 +197,10 @@ struct inkling2_npu::Impl {
     ///        non-finite x (rows of D, bf16), or logits (rows of ld, every stride-th checked) non-finite or more than
     ///        half pinned at -SOFTCAP (softcap's exp clamp maps NaN there)
     static bool sick_output(const uint16_t* x, int rows, const float* logits, size_t ld, int stride);
-    /// \brief after sick output: the device's tokens replayed on the host, every layer's weight buffer bound to a run
-    ///        again, the device state reloaded from the host
-    void recover_npu();
+    /// \brief after sick output / a failed HRX run: release the current NPU objects, on HRX shut the HRX
+    ///        runtime down and recreate a clean context, rebind the prefill weights and reload the device state
+    ///        from the host. Returns true when the NPU decode is usable again.
+    bool recover_npu();
     /// \brief tear down the NPU contexts (lm_head, verify, decode); recreate them cleanly when `recreate` is true
     void reset_npu_state(bool recreate);
     void make_v8();

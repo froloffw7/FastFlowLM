@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,19 @@
 using namespace inkling2_host;
 
 namespace {
+
+std::string log_timestamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &now);
+#else
+    localtime_r(&now, &tm);
+#endif
+    char buf[32];
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm) == 0) return std::string();
+    return std::string(buf);
+}
 
 /// \brief throw if config.json does not describe the model this engine was written for
 void check_config(const LM_Config& config) {
@@ -229,6 +243,18 @@ void inkling2_npu::Impl::decode_npu(int id) {
         const bool ran = this->fused->run_token();
         const auto tr1 = now();
         if (!ran) {
+#if defined(FLM_USE_HRX)
+            // Hard HRX error (DEADLINE_EXCEEDED / ert state 8): release the old NPU objects, shut the HRX
+            // context down and rebuild it. If that succeeded, retry this same token on the NPU.
+            header_print_r("FLM", "inkling2: an NPU decode run did not complete; recreating the NPU HRX context");
+            if (this->recover_npu()) {
+                this->decode_npu(id);
+                return;
+            }
+            header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
+            this->model.run(&id, 1, this->logits_f32.data());
+            return;
+#else
             // the device is suspect: replay the device's tokens on the host, tear the contexts down and leave the
             // NPU off until the next request reinitializes them; this token runs on the host
             header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
@@ -237,6 +263,7 @@ void inkling2_npu::Impl::decode_npu(int id) {
             this->npu_faulted = true;
             this->model.run(&id, 1, this->logits_f32.data());
             return;
+#endif
         }
         const auto tl0 = now();
         bool lm_done = false;
@@ -282,8 +309,7 @@ void inkling2_npu::Impl::decode_npu(int id) {
         }
         if (attempt == 0) {
             header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
-            this->recover_npu();
-            if (this->fused) continue;
+            if (this->recover_npu() && this->fused) continue;
             // recovery could not rebuild the NPU decode: run this token on the host and keep the NPU out until a new request
             this->npu_faulted = true;
             this->model.run(&id, 1, this->logits_f32.data());
@@ -320,7 +346,7 @@ bool inkling2_npu::Impl::sick_output(const uint16_t* x, int rows, const float* l
 }
 
 void inkling2_npu::Impl::reset_npu_state(bool recreate) {
-    const bool had_v8 = this->v8 != nullptr;
+    const bool had_v8 = this->v8 != nullptr || this->v8_created;
 #if defined(FLM_USE_HRX)
     this->lmh.reset();
 #endif
@@ -346,27 +372,54 @@ void inkling2_npu::Impl::reset_npu_state(bool recreate) {
     }
 }
 
-void inkling2_npu::Impl::recover_npu() {
-    inkling2_array_lock array(this->prefill->switched());
-    if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+bool inkling2_npu::Impl::recover_npu() {
+    inkling2_array_lock array(this->prefill && this->prefill->switched());
+    // The device may run ahead of the host model: keep the tokens it produced so the host can replay them
+    // after the old NPU objects are gone.
+    std::vector<int> replay = std::move(this->dev_ids);
     this->dev_ids.clear();
-    this->prefill->rebind_weights();
+    // Release every NPU object of this instance BEFORE closing the HRX device: their destructors must not
+    // touch a device/stream that is going away.
+    this->reset_npu_state(false);
     try {
+        if (!replay.empty()) this->model.run(replay.data(), (int)replay.size(), nullptr);
+#if defined(FLM_USE_HRX)
+        if (this->hrx_recoveries >= MAX_HRX_RECOVERIES) {
+            header_print_r("FLM", "inkling2: NPU HRX recovery limit reached (" + std::to_string(MAX_HRX_RECOVERIES) +
+                                     " attempts); decode continues on the host");
+            this->npu_faulted = true;
+            return false;
+        }
+        this->hrx_recoveries++;
+        const hrx::shutdown_status ss = hrx::Runtime::get().shutdown();
+        if (ss != hrx::shutdown_status::released && ss != hrx::shutdown_status::not_open)
+            header_print_r("FLM", std::string("inkling2: HRX Runtime::shutdown returned ") + hrx::shutdown_status_name(ss));
+#endif
+        if (this->prefill) this->prefill->rebind_weights();
         this->reset_npu_state(true);
+        if (!this->fused) {
+            this->npu_faulted = true;
+            return false;
+        }
+        this->fused->load_state(this->model);
+        this->on_device = true;
+        if (this->v8) this->v8->mirror_ok = false;
+        this->npu_faulted = false;
+#if defined(FLM_USE_HRX)
+        header_print_r("FLM", "inkling2: recovered NPU HRX context (attempt " +
+                                 std::to_string(this->hrx_recoveries) + "/2) [" + log_timestamp() + "]");
+#endif
+        return true;
     } catch (const std::exception& e) {
         header_print_r("FLM", std::string("inkling2: NPU context recreate failed (") + e.what() + ")");
         this->reset_npu_state(false);
         this->npu_faulted = true;
-        return;
-    }
-    if (!this->fused) {
+        return false;
+    } catch (...) {
+        this->reset_npu_state(false);
         this->npu_faulted = true;
-        return;
+        return false;
     }
-    this->fused->load_state(this->model);
-    this->on_device = true;
-    this->npu_faulted = false;
-    if (this->v8) this->v8->mirror_ok = false;
 }
 
 void inkling2_npu::Impl::make_v8() {
@@ -403,6 +456,7 @@ void inkling2_npu::Impl::make_v8() {
     }
     try {
         this->v8 = std::make_unique<inkling2_verify8>(this->npu, xb, *this->fused);
+        this->v8_created = true;
         this->v8->sync_full = false;
         // the host expert share per machine, from its physical cores (logical / 2, as the pool): 16 cores (Halo) keep
         // c 16 r 2; fewer (HX 370: 12 cores, ~40 GB/s on the host, ~25 while the NPU rounds stream) take c 8 r 3,
@@ -465,6 +519,15 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     ok = ok && this->v8->run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z);
     this->v8->chain = false;
     if (!ok) {
+#if defined(FLM_USE_HRX)
+        // Hard HRX error: recreate the HRX context and retry this verify; only fall back to the host when the
+        // recovery failed or its budget is exhausted.
+        header_print_r("FLM", "inkling2: an NPU verify run did not complete; recreating the NPU HRX context");
+        if (this->recover_npu()) return this->verify_npu(ids, logits, retry);
+        header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
+        this->npu_faulted = true;
+        return false;
+#else
         // the device is suspect: replay the device's tokens on the host, tear the contexts down and leave the NPU
         // off until the next request reinitializes it; verify and decode continue on the host
         header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
@@ -472,6 +535,7 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
         this->reset_npu_state(false);
         this->npu_faulted = true;
         return false;
+#endif
     }
     const auto T2 = now();
     const auto Tc0 = now();
@@ -511,8 +575,9 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     if (sick_output((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, logits, VOCAB_PAD, 16)) {
         if (!retry) {
             header_print_r("FLM", "inkling2: an NPU verify came out non-finite; the weights are bound again and it reruns");
-            this->recover_npu();
-            return this->verify_npu(ids, logits, true);
+            if (this->recover_npu()) return this->verify_npu(ids, logits, true);
+            this->npu_faulted = true;
+            return false;
         }
         // still sick: the host (caught up by recover_npu) verifies; decode stays on the host until a new request
         header_print_r("FLM", "inkling2: the NPU verify is still non-finite after a recovery; verify and decode continue on the host");
@@ -1297,6 +1362,8 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
     Impl* d = this->_impl;
     d->verify_base = -1;
     d->spec_prime_pending = true;
+    // a new request gets a fresh HRX recovery budget
+    d->hrx_recoveries = 0;
     d->sg.probe_tokens = Impl::probe_tokens_base();
     d->sg.probe_good = 0;
     try {
@@ -1307,11 +1374,18 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
             if (d->npu_faulted) {
                 // a new request: try to bring the NPU back with fresh contexts
                 try {
+                    d->reset_npu_state(false);
+#if defined(FLM_USE_HRX)
+                    const hrx::shutdown_status ss = hrx::Runtime::get().shutdown();
+                    if (ss != hrx::shutdown_status::released && ss != hrx::shutdown_status::not_open)
+                        header_print_r("FLM", std::string("inkling2: HRX Runtime::shutdown returned ") + hrx::shutdown_status_name(ss));
+#endif
                     if (d->prefill) d->prefill->rebind_weights();
                     d->reset_npu_state(true);
                     d->npu_faulted = d->fused == nullptr;
                 } catch (const std::exception& e) {
                     header_print_r("FLM", std::string("inkling2: NPU reinitialize failed (") + e.what() + ")");
+                    d->reset_npu_state(false);
                     d->npu_faulted = true;
                 }
             }
