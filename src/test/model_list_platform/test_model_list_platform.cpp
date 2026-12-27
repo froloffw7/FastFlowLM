@@ -1038,13 +1038,23 @@ void test_every_shipped_entry_has_a_capability_record() {
                 }
             }
 
-            if (kind == "embed-gemma") {
+            if (kind == "embed-gemma" || entry.value("model_kind", "") == "embedding") {
                 TEST_REQUIRE(record.embedding && !record.completion);
                 TEST_REQUIRE(words == std::vector<std::string>{"embedding"});
                 continue;
             }
+            if (flm::catalog::is_rerank_model(entry)) {
+                TEST_REQUIRE(record.rerank && !record.completion);
+                TEST_REQUIRE(words == std::vector<std::string>{"rerank"});
+                continue;
+            }
             if (flm::is_transcription_only_family(kind)) {
                 TEST_REQUIRE(record.audio && !record.completion && !record.tools);
+                continue;
+            }
+            if (flm::is_tts_family(kind)) {
+                TEST_REQUIRE(record.tts && !record.completion && !record.tools);
+                TEST_REQUIRE(words == std::vector<std::string>{"tts"});
                 continue;
             }
             if (kind == "d3" || kind == "d1") {

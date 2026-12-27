@@ -1,6 +1,7 @@
 /// \file test_chat_tools.cpp
 /// \brief Tool calling without a model: the output parser on what models write, the decoding grammar
 ///        against the calls the chat templates render, and the constraint a request gets. No NPU needed.
+#include "AutoModel/muse_glimmer_media.hpp"
 #include "AutoModel/reasoning_effort_levels.hpp"
 #include "chat/chat_constraint.hpp"
 #include "chat/chat_format.hpp"
@@ -12,6 +13,7 @@
 #include "minja/minja.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -296,8 +298,15 @@ void test_qwen_xml_grammar_takes_template_calls() {
     // nor hold the call's own end, or a second function
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "x</function>\n</tool_call>\ny"}})}))));
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "x</function>\n<function=ping>"}})}))));
+    // nor a parameter written without its "=" (minicpm-ocr:1.0 put a second city there)
+    CHECK(!grammar.takes(one_call, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis</parameter>\n"
+                                   "<parameter>city>Tokyo\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(grammar.takes(one_call, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                                  "</function>\n</tool_call>"));
     // indented XML is fine
     CHECK(grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "<a>\n  <b>1</parameter>\n  <c/>\n</a>"}})}))));
+    CHECK(grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"},
+        {"content", "<a>\n  <parameter>1</parameter>\n  <parameter>2</parameter>\n</a>"}})}))));
 
     // the value cannot swallow the end of its own call
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
@@ -347,6 +356,14 @@ void test_stray_reasoning_end() {
     CHECK_EQ(parse(QWEN_XML, "<think>x</think>```\nre.sub('</think>', '', s)\n```").content,
              "```\nre.sub('</think>', '', s)\n```");
     check_prefix_stable(QWEN_XML, "The tag </think> closes it. A.</think>B", "kept close");
+    // a close standing alone on its own line is a stray marker (#1379, #1658, #1659)
+    msg = parse(QWEN_XML, "<think>plan</think>Final answer: 42\n</think>\nThe sum is 42.");
+    CHECK_EQ(msg.reasoning, "plan");
+    CHECK_EQ(msg.content, "Final answer: 42\n\nThe sum is 42.");
+    check_prefix_stable(QWEN_XML, "<think>plan</think>Final answer: 42\n</think>\nThe sum is 42.", "bare line close");
+    // a wrapped prose mention keeps the tag
+    CHECK_EQ(parse(QWEN_XML, "The tag\n</think> closes it.").content, "The tag\n</think> closes it.");
+    CHECK_EQ(parse(QWEN_XML, "The tag </think>\ncloses it.").content, "The tag </think>\ncloses it.");
 }
 
 void test_tool_tag_in_prose() {
@@ -1008,6 +1025,43 @@ void test_gemma4_nested_objects() {
     CHECK(grammar.takes(request, call("extra:{anything:1,more:" + Q + "x" + Q + "},spec:{caption:" + Q + "c" + Q + "}")));
 }
 
+void test_lfm2_nested_objects() {
+    std::printf("lfm2 grammar holds nested objects to their declared properties\n");
+    grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
+    const json caption = {{"type", "string"}, {"minLength", 1}, {"maxLength", 512}, {"pattern", "\\S"}};
+    const json point = {{"type", "object"}, {"required", {"x"}}, {"additionalProperties", false},
+                        {"properties", {{"x", {{"type", "number"}}}, {"label", {{"type", "string"}}}}}};
+    // test_tool_calls.py function_nested_long_bounded_pattern (#1514), plus a list of objects and an open object
+    static const json tools = json::array({tool(
+        "draw_chart", object_schema({{"spec", {{"type", "object"}, {"required", {"caption"}}, {"additionalProperties", false},
+                                               {"properties", {{"caption", caption},
+                                                               {"points", {{"type", "array"}, {"items", point}}}}}}},
+                                     {"extra", {{"type", "object"}}}},
+                                    {"spec"}))});
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::FUNCTION;
+    request.function_name = "draw_chart";
+    request.allow_reasoning = false;
+    auto call = [](const std::string& args) { return "<|tool_call_start|>[draw_chart(" + args + ")]<|tool_call_end|>"; };
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"Monthly sales\"}")));
+    CHECK(grammar.takes(request, call("spec={'caption':'Monthly sales'}")));
+    // a key the nested object does not declare, before or after the declared one
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"x\", \"type\": \"bar\"}")));
+    CHECK(!grammar.takes(request, call("spec={\"type\": \"bar\", \"caption\": \"x\"}")));
+    // a bare key is the argument list's form, not a dict's
+    CHECK(!grammar.takes(request, call("spec={caption=\"x\"}")));
+    // a required nested property, and its minLength, which stays when maxLength is past the repeat limit
+    CHECK(!grammar.takes(request, call("spec={}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"\"}")));
+    // objects in a list keep their properties too, in declaration order
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"x\": 1, \"label\": \"a\"}, {\"x\": 2.5}]}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"x\": 1, \"y\": 2}]}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"label\": \"a\"}]}")));
+    // an object that does not close its properties takes any keys
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"c\"}, extra={\"anything\": 1, \"more\": \"x\"}")));
+}
+
 void test_lfm2_string_length() {
     std::printf("lfm2 grammar holds a string to its minLength/maxLength\n");
     grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
@@ -1448,6 +1502,109 @@ void test_glm_template_capabilities() {
                               "{%- endfor %}\n</tools>{%- endif %}{%- for m in messages %}{{ m.content }}{%- endfor %}",
                               "", "");
     CHECK(step.original_caps().supports_tools);
+}
+
+// Flint 1.1's chat_template.jinja, verbatim
+const std::string FLINT_TEMPLATE = R"JINJA({%- macro flint_text(t) -%}
+{%- if t is string -%}
+{{- t | replace("\x00", "") | replace("<think>", "") | replace("</think>", "") | replace("<|begin_of_text|>", "&lt;|begin_of_text|&gt;") | replace("<|end_of_text|>", "&lt;|end_of_text|&gt;") | replace("<|system|>", "&lt;|system|&gt;") | replace("<|developer|>", "&lt;|developer|&gt;") | replace("<|user|>", "&lt;|user|&gt;") | replace("<|assistant|>", "&lt;|assistant|&gt;") | replace("<|observation|>", "&lt;|observation|&gt;") -}}
+{%- else -%}
+{{- t -}}
+{%- endif -%}
+{%- endmacro -%}
+{%- set tool_preamble -%}
+{%- if tools %}<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{%- for tool in tools %}
+{%- set fn = tool.function if tool.function is defined else tool %}
+{{ fn | tojson(ensure_ascii=False) }}
+{%- endfor %}
+</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>
+{% endif -%}
+{%- endset -%}
+{%- set ns = namespace(tools_pending=true) -%}
+{%- for m in messages -%}
+{%- if ns.tools_pending and m.role != 'system' -%}
+{{ tool_preamble }}
+{%- set ns.tools_pending = false -%}
+{%- endif -%}
+{%- if m.role == 'system' -%}
+<|system|>{{ flint_text(m.content) }}
+{%- elif m.role == 'developer' -%}
+<|developer|>{{ flint_text(m.content) }}
+{%- elif m.role == 'user' -%}
+<|user|>{{ flint_text(m.content) }}
+{%- elif m.role == 'assistant' -%}
+<|assistant|>
+{%- if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif -%}
+{%- if m.content %}{{ m.content }}{% endif -%}
+{%- if m.tool_calls -%}
+{%- for tc in m.tool_calls -%}
+{%- set fn = tc.function if tc.function is defined else tc -%}
+<tool_call>{{ fn.name }}
+{%- for k, v in fn.arguments.items() -%}
+<arg_key>{{ k }}</arg_key><arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>
+{%- endfor -%}
+</tool_call>
+{%- endfor -%}
+{%- endif -%}
+{%- elif m.role == 'tool' -%}
+<|observation|><tool_response>{{ flint_text(m.content) }}</tool_response>
+{%- endif -%}
+{%- endfor -%}
+{%- if ns.tools_pending -%}
+{{ tool_preamble }}
+{%- endif -%}
+{%- if add_generation_prompt -%}
+<|assistant|>
+{%- endif -%}
+)JINJA";
+
+void test_flint_template() {
+    std::printf("Flint's template renders string arguments as GLM XML and lists its tools after the system turns\n");
+    auto no_token = [](const std::string&) { return false; };
+    CHECK_EQ(chat_format_name(chat_format_detect(FLINT_TEMPLATE, no_token).kind), "glm_xml");
+    minja::chat_template flint(FLINT_TEMPLATE, "", "");
+    const minja::chat_template_caps& caps = flint.original_caps();
+    CHECK(caps.supports_tools);
+    CHECK(caps.supports_tool_calls);
+    CHECK(caps.requires_object_arguments);
+    CHECK(caps.supports_tool_responses);
+    minja::chat_template_inputs inputs;
+    // as an OpenAI client sends it back: the arguments are a JSON string
+    inputs.messages = json::array({
+        {{"role", "system"}, {"content", "Be brief."}},
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({call("get_weather", "{\"city\": \"Paris\", \"days\": 3}")})}},
+        {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "18 C"}},
+    });
+    inputs.tools = TOOLS;
+    minja::chat_template_options opt;
+    opt.polyfill_tool_responses = false;
+    const std::string prompt = flint.apply(inputs, opt);
+    CHECK(prompt.rfind("<|system|>Be brief.<|system|>\n# Tools\n", 0) == 0);
+    CHECK(prompt.find("</tools>\n\nFor each function call") != std::string::npos);
+    CHECK(prompt.find("</tool_call>\n<|user|>Weather in Paris?<|assistant|><tool_call>get_weather"
+                      "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+                      "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>"
+                      "<|observation|><tool_response>18 C</tool_response><|assistant|>") != std::string::npos);
+    CHECK(prompt.find("\"tool_calls\"") == std::string::npos);
+
+    // flint_text drops NULs and <think> markers from what users write and escapes the turn tokens,
+    // which takes minja's replace filter and its "\x00"
+    minja::chat_template_inputs typed;
+    typed.messages = json::array({{{"role", "user"}, {"content", std::string("a<think>b\0x00</think><|user|>c", 30)}}});
+    typed.add_generation_prompt = false;
+    CHECK_EQ(flint.apply(typed, opt), "<|user|>abx00&lt;|user|&gt;c");
 }
 
 void test_minja_template_exception() {
@@ -1917,6 +2074,674 @@ void test_inkling() {
     CHECK(!grammar.takes(schema, think + "<|message_model|><|content_text|>x<|end_message|>"));
 }
 
+// ---------------------------------------------------------------- muse
+
+// Muse Glimmer 1.5's chat_template.jinja, verbatim. Two literals: MSVC caps one at 16 KB
+const std::string MUSE_TEMPLATE = R"JINJA({%- set tools = tools | default(none) -%}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set cutoff_date = cutoff_date | default('2026-02-28') -%}
+{%- set current_date = current_date | default(strftime_now('%Y-%m-%d') if strftime_now is defined else none) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
+{%- endif -%}
+{%- set deferred_render_mode = deferred_render_mode | default('tool_name_and_description') -%}
+
+{#- Neutralise control sequences in caller-supplied text so it cannot be
+    tokenized as structure. "<|" is broken because every special token has the
+    form "<|...|>"; the bare media placeholders are broken because the
+    multimodal processor rewrites them positionally and a literal one in text
+    would desynchronise placeholders from the attached media. -#}
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}
+{%- endmacro -%}
+
+{%- macro esc_header(value) -%}
+    {{- esc(value) | replace('\r', ' ') | replace('\n', ' ') -}}
+{%- endmacro -%}
+
+{%- macro esc_attr(value) -%}
+    {{- esc_header(value)
+        | replace('&', '&amp;')
+        | replace('"', '&quot;')
+        | replace("'", '&#39;')
+        | replace('<', '&lt;')
+        | replace('>', '&gt;') -}}
+{%- endmacro -%}
+
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- esc(content) -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- esc(part.get('text', '')) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_atem(tc) -%}
+    {%- set args = tc.function.arguments -%}
+    {%- if args is not mapping -%}
+        {{- raise_exception('This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja sandbox has no JSON parser, so deserialize the arguments string before calling apply_chat_template.') -}}
+    {%- endif -%}
+    {{- '<atem:function_calls>\n<atem:invoke name="' -}}{{- esc_attr(tc.function.name) -}}{{- '">\n' -}}
+    {%- for k, v in args.items() -%}
+        {{- '<atem:parameter name="' -}}{{- esc_attr(k) -}}{{- '">' -}}
+        {%- if v is boolean -%}
+            {%- if v -%}
+                true
+            {%- else -%}
+                false
+            {%- endif -%}
+        {%- elif v is none -%}
+            null
+        {%- elif v is mapping or (v is iterable and v is not string) -%}
+            {{- esc(v | tojson) -}}
+        {%- else -%}
+            {{- esc(v) -}}
+        {%- endif -%}
+        {{- '</atem:parameter>\n' -}}
+    {%- endfor -%}
+    {{- '</atem:invoke>\n</atem:function_calls>' -}}
+{%- endmacro -%}
+
+{#- One function line, as the training renderer prints it. Deferred: name plus description and annotation
+    (tool_name_and_description) or annotation only (tool_name_only). Full: "additionalProperties": false is added
+    when the schema lacks it, and empty parameters become an empty object schema. -#}
+{%- macro fn_line(name, fn, deferred) -%}
+    {%- set desc = fn.description if fn.description is defined and fn.description else '' -%}
+    {%- set p = fn.parameters if fn.parameters is defined and fn.parameters else {} -%}
+    {%- if deferred -%}
+        {%- set desc = ('' if deferred_render_mode == 'tool_name_only' else desc ~ ' ') ~ '[deferred: use tool_search to load full schema]' -%}
+        {{- '\n{"name": ' ~ esc(name | tojson) ~ ', "description": ' ~ esc(desc | tojson) ~ ', "defer_loading": true}' -}}
+    {%- else -%}
+        {%- if p is mapping and p | length == 0 -%}
+            {%- set p = '{"type": "object", "properties": {}, "additionalProperties": false}' -%}
+        {%- elif p is mapping and 'additionalProperties' not in p -%}
+            {%- set p = (p | tojson)[:-1] ~ ', "additionalProperties": false}' -%}
+        {%- else -%}
+            {%- set p = p | tojson -%}
+        {%- endif -%}
+        {{- '\n{"name": ' ~ esc(name | tojson) ~ ', "description": ' ~ esc(desc | tojson) ~ ', "parameters": ' ~ esc(p) ~ '}' -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{#- tools: OpenAI function tools, plus namespace tools {"type": "namespace", "name", "description", "defer_loading",
+    "tools": [function, ...]}. In a deferred namespace, functions without their own flag inherit the deferral; only
+    when some are true and some explicitly false do the explicitly eager ones keep their full schema. -#}
+{%- macro render_tool_defs(tools) -%}
+    {{- 'In this environment you have access to a set of tools you can use to answer the user\'s question.\n\n' -}}
+    {{- 'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n' -}}
+    {{- '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n' -}}
+    {{- 'String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n' -}}
+    {{- 'Here are the functions available in JSONSchema format:\n' -}}
+    {%- set td = namespace(meta='', fns='', loose=false) -%}
+    {%- for tool in tools -%}
+        {%- if tool.type is defined and tool.type == 'namespace' -%}
+            {%- set ns_deferred = tool.defer_loading is defined and tool.defer_loading -%}
+            {%- set ns_desc = tool.description if tool.description is defined and tool.description else '' -%}
+            {%- set members = tool.tools if tool.tools is defined and tool.tools else [] -%}
+            {%- set flags = namespace(t=false, f=false) -%}
+            {%- for m in members -%}
+                {%- set d = (m.function if m.function is defined else m).defer_loading -%}
+                {%- set flags.t = flags.t or d is not sameas false -%}
+                {%- set flags.f = flags.f or d is sameas false -%}
+            {%- endfor -%}
+            {%- if ns_deferred -%}
+                {%- set ns_desc = '[deferred: use tool_search to load descriptions and schemas]' if deferred_render_mode == 'tool_name_only' else (ns_desc ~ ' ' if ns_desc else '') ~ '[deferred: use tool_search to discover functions]' -%}
+            {%- endif -%}
+            {%- set td.meta = td.meta ~ '\n{"name": ' ~ esc(tool.name | tojson) ~ ', "description": ' ~ esc(ns_desc | tojson) ~ (', "has_deferred_functions": true}' if ns_deferred else '}') -%}
+            {%- for m in members -%}
+                {%- set mfn = m.function if m.function is defined else m -%}
+                {%- set eager = flags.t and flags.f and mfn.defer_loading is defined and mfn.defer_loading is sameas false -%}
+                {%- if not ns_deferred or eager or deferred_render_mode == 'tool_name_only' -%}
+                    {%- set td.fns = td.fns ~ fn_line(tool.name ~ '.' ~ mfn.name, mfn, (not eager) if ns_deferred else (mfn.defer_loading is defined and mfn.defer_loading)) -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- else -%}
+            {%- set fn = tool.function if tool.function is defined else tool -%}
+            {%- set td.meta = td.meta ~ ('' if td.loose else '\n{"name": "", "description": ""}') -%}
+            {%- set td.loose = true -%}
+            {%- set td.fns = td.fns ~ fn_line(fn.name, fn, fn.defer_loading is defined and fn.defer_loading) -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- '// Tool metadata' ~ td.meta ~ '\n// Function schemas' ~ td.fns -}}
+    {{- '\n\n' -}}
+    {{- 'Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n' -}}
+    {{- '(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n' -}}
+    {{- 'to=example_tool_name_1.example_function_name_1\n\n' -}}
+    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.example_function_name_1">\n' -}}
+)JINJA"
+                                  R"JINJA(    {{- '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n' -}}
+    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
+    {{- 'to=example_tool_name_2.example_function_name_2\n\n' -}}
+    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.example_function_name_2">\n' -}}
+    {{- '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n"multiple" lines\n</atem:parameter>\n' -}}
+    {{- '<atem:parameter name="example_parameter_3">value_3</atem:parameter>\n' -}}
+    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
+    {{- 'Tool Use Constraints:\n' -}}
+    {{- 'You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.' -}}
+{%- endmacro -%}
+
+{%- macro render_valid_recipients(tools) -%}
+    {%- set rns = namespace(recipients=[]) -%}
+    {{- 'Use the appropriate recipient for each message:\n\n' -}}
+    {%- set rns.recipients = rns.recipients + ['"self"'] -%}
+    {{- '- "self": private reasoning and tool planning.\n' -}}
+    {%- set rns.recipients = rns.recipients + ['"commentary"'] -%}
+    {{- '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n' -}}
+    {%- if tools -%}
+        {%- set rt = namespace(first=none, names=[]) -%}
+        {%- for tool in tools -%}
+            {%- if tool.type is defined and tool.type == 'namespace' -%}
+                {%- set rt.names = rt.names + [tool.name ~ '.*'] -%}
+            {%- elif rt.first is none -%}
+                {%- set rt.first = (tool.function if tool.function is defined else tool).name -%}
+                {%- set rt.names = rt.names + ['[func_name] (e.g., ' ~ rt.first ~ ')'] -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {#- Sorted by code point, as the training renderer does. -#}
+        {%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}
+            {%- set rns.recipients = rns.recipients + ['"' ~ esc_header(name) ~ '"'] -%}
+        {%- endfor -%}
+        {{- '- "tool" or "[tool name]": the name of the tool to call.\n' -}}
+    {%- endif -%}
+    {%- set rns.recipients = rns.recipients + ['"user"'] -%}
+    {{- '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n' -}}
+    {{- '\n# Valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(instructions=none, rest=messages) -%}
+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+    {%- set ns.instructions = render_content(messages[0]['content'])
+          | replace('Reasoning effort', 'Reasoning strength')
+          | replace('Reasoning Effort', 'Reasoning Strength')
+          | replace('reasoning effort', 'reasoning strength')
+          | replace('REASONING EFFORT', 'REASONING STRENGTH') -%}
+    {%- set ns.rest = messages[1:] -%}
+{%- endif -%}
+{%- set sys = namespace(parts=['You are an open source large language model trained by Meta Superintelligence Labs', 'Knowledge cutoff: ' ~ cutoff_date ~ '.']) -%}
+{%- if current_date -%}
+    {%- set sys.parts = sys.parts + ['Current date: ' ~ current_date ~ '.'] -%}
+{%- endif -%}
+{%- if ns.instructions -%}
+    {%- set sys.parts = sys.parts + [ns.instructions] -%}
+{%- endif -%}
+{%- if tools -%}
+    {%- set sys.parts = sys.parts + [render_tool_defs(tools) | trim] -%}
+{%- endif -%}
+{%- if response_format is defined and response_format is mapping and response_format.get('type') == 'json_schema' and response_format.get('json_schema') is mapping and response_format.json_schema.get('schema') is mapping -%}
+    {%- set sys.parts = sys.parts + ["In your final response to the user's latest message the output must adhere to the following json schema: " ~ esc(response_format.json_schema.schema | tojson)] -%}
+{%- endif -%}
+{%- if 'reasoning strength:' not in ((ns.instructions if ns.instructions else '') | lower) -%}
+    {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.'] -%}
+{%- endif -%}
+{%- set sys.parts = sys.parts + [render_valid_recipients(tools) | trim] -%}
+{{- '<|start|>system<|message|>' ~ sys.parts | join('\n\n') ~ '<|eot|>' -}}
+{%- for message in ns.rest -%}
+    {%- set role = message['role'] -%}
+    {%- set end_token = '<|eom|>' if (not loop.last and ns.rest[loop.index0 + 1]['role'] == role) else '<|eot|>' -%}
+    {%- if role in ['system', 'developer'] -%}
+        {{- '<|start|>' + role + '<|message|>' -}}
+        {{- render_content(message['content']) -}}
+        {{- '<|eot|>' -}}
+    {%- elif role == 'user' -%}
+        {{- '<|start|>user<|message|>' -}}
+        {%- if message.get('render_timestamp') and message.get('timestamp') -%}
+            {%- set ts = message['timestamp'] -%}
+            {%- if ts is string -%}
+                {{- '[' ~ esc_header(ts) ~ '] ' -}}
+            {%- elif ts.strftime is defined -%}
+                {{- '[' ~ (ts.strftime('%a %Y-%m-%d %H:%M %Z') | trim) ~ '] ' -}}
+            {%- endif -%}
+        {%- endif -%}
+        {{- render_content(message['content']) -}}
+        {{- '<|eot|>' -}}
+    {%- elif role == 'tool' -%}
+        {%- set tname = message.get('name') -%}
+        {%- if not tname -%}
+            {%- set tcid = message.get('tool_call_id') -%}
+            {%- set tns = namespace(name=tcid if tcid else '') -%}
+            {%- for m in messages -%}
+                {%- if m.get('tool_calls') -%}
+                    {%- for tc in m['tool_calls'] -%}
+                        {%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
+                            {%- set tns.name = tc.function.name -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set tname = tns.name -%}
+        {%- endif -%}
+        {%- if not tname -%}
+            {{- raise_exception('tool message has no name and no matching tool_call_id') -}}
+        {%- endif -%}
+        {{- '<|start|>tool ' -}}{{- esc_header(tname) -}}{{- '<|message|><tool_output name="' -}}{{- esc_attr(tname) -}}{{- '">\n' -}}
+        {{- render_content(message['content']) -}}
+        {{- '\n</tool_output><|eot|>' -}}
+    {%- elif role == 'assistant' -%}
+        {%- generation %}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
+        {%- if reasoning -%}
+            {{- '<|start|>assistant to=self<|message|>' -}}{{- esc(reasoning) -}}{{- '<|eom|>' -}}
+        {%- endif -%}
+        {%- set body = render_content(message.get('content')) -%}
+        {%- if message.get('tool_calls') -%}
+            {%- if body -%}
+                {{- '<|start|>assistant to=commentary<|message|>' + body + '<|eom|>' -}}
+            {%- endif -%}
+            {%- for tc in message['tool_calls'] -%}
+                {{- '<|start|>assistant to=' -}}{{- esc_header(tc.function.name) -}}{{- '<|message|>' -}}
+                {{- render_atem(tc) -}}
+                {{- (end_token if loop.last else '<|eom|>') -}}
+            {%- endfor -%}
+        {%- elif body or not reasoning -%}
+            {%- set recipient = message.get('recipient') or 'user' -%}
+            {%- if recipient == 'user' -%}
+                {%- set end_turn = true -%}
+            {%- elif recipient in ['self', 'commentary'] -%}
+                {%- set end_turn = false -%}
+            {%- elif message.get('end_turn') is not none -%}
+                {%- set end_turn = message.get('end_turn') -%}
+            {%- else -%}
+                {%- set end_turn = false -%}
+            {%- endif -%}
+            {{- '<|start|>assistant to=' -}}{{- esc_header(recipient) -}}{{- '<|message|>' -}}
+            {{- body -}}
+            {{- ('<|eot|>' if end_turn else '<|eom|>') -}}
+        {%- endif -%}
+        {%- endgeneration %}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}
+)JINJA";
+
+void test_minja_jinja_tests_and_filters() {
+    std::printf("minja: `is sameas`, sort and unique(case_sensitive) as Jinja has them\n");
+    auto render = [](const std::string& src, const json& context) {
+        auto tmpl = minja::Parser::parse(src, {true, true, false});
+        return tmpl->render(minja::Context::make(minja::Value(context)));
+    };
+    const std::string same = "{{ 'y' if x is sameas false else 'n' }}{{ 'y' if x is not sameas false else 'n' }}";
+    CHECK_EQ(render(same, {{"x", false}}), "yn");
+    CHECK_EQ(render(same, {{"x", 0}}), "ny");
+    CHECK_EQ(render(same, {{"x", nullptr}}), "ny");
+    CHECK_EQ(render(same, json::object()), "ny");
+    CHECK_EQ(render("{{ 'y' if x is sameas none else 'n' }}", {{"x", nullptr}}), "y");
+    CHECK_EQ(render("{{ 'y' if x is sameas 1 else 'n' }}", {{"x", 1}}), "y");
+    CHECK_EQ(render("{{ 'y' if x is sameas 1 else 'n' }}", {{"x", "1"}}), "n");
+    const json words = {{"w", {"b", "B", "a", "C", "A"}}};
+    CHECK_EQ(render("{{ w | sort | join(',') }}", words), "a,A,b,B,C");
+    CHECK_EQ(render("{{ w | sort(case_sensitive=true) | join(',') }}", words), "A,B,C,a,b");
+    CHECK_EQ(render("{{ w | sort(reverse=true) | join(',') }}", words), "C,b,B,a,A");
+    CHECK_EQ(render("{{ w | unique | join(',') }}", words), "b,a,C");
+    CHECK_EQ(render("{{ w | unique(case_sensitive=true) | join(',') }}", words), "b,B,a,C,A");
+}
+
+void test_muse_template() {
+    std::printf("minja renders Muse Glimmer's template as HF transformers does\n");
+    minja::chat_template muse(MUSE_TEMPLATE, "<|begin_of_text|>", "<|eot|>");
+    const minja::chat_template_caps& caps = muse.original_caps();
+    CHECK(caps.supports_tools);
+    CHECK(caps.supports_tool_calls);
+    CHECK(caps.requires_object_arguments);
+    minja::chat_template_options options;
+    options.polyfill_tool_responses = false;
+    minja::chat_template_inputs inputs;
+    inputs.messages = json::array({
+        {{"role", "user"}, {"content", "Hi"}},
+        {{"role", "assistant"}, {"content", "Hello!"}, {"reasoning_content", "Greet back."}},
+        {{"role", "user"}, {"content", "Again"}},
+    });
+    inputs.extra_context = {{"current_date", "2026-12-18"}};
+    // expected: transformers' apply_chat_template on the same messages
+    CHECK_EQ(muse.apply(inputs, options),
+             "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superin"
+             "telligence Labs\n"
+             "\n"
+             "Knowledge cutoff: 2026-02-28.\n"
+             "\n"
+             "Current date: 2026-12-18.\n"
+             "\n"
+             "Reasoning strength: 512.\n"
+             "\n"
+             "Use the appropriate recipient for each message:\n"
+             "\n"
+             "- \"self\": private reasoning and tool planning.\n"
+             "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messa"
+             "ges sent to the user before or between tool calls.\n"
+             "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that "
+             "waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
+             "\n"
+             "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assist"
+             "ant to=self<|message|>Greet back.<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|><|start|>user<|messa"
+             "ge|>Again<|eot|><|start|>assistant");
+
+    // as an OpenAI client sends it back: the arguments are a JSON string, which the template
+    // would refuse; minja hands it the object
+    inputs.messages = json::array({
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({{{"id", "call_1"}, {"type", "function"},
+                                      {"function", {{"name", "get_weather"}, {"arguments", "{\"city\": \"Paris\"}"}}}}})}},
+        {{"role", "tool"}, {"tool_call_id", "call_1"}, {"name", "get_weather"}, {"content", "18C"}},
+        {{"role", "assistant"}, {"content", "It is 18C in Paris."}},
+        {{"role", "user"}, {"content", "Thanks"}},
+    });
+    json weather = tool("get_weather", object_schema({{"city", {{"type", "string"}}}}, {"city"}));
+    weather["function"]["description"] = "Get the weather for a city";
+    inputs.tools = json::array({weather});
+    CHECK_EQ(muse.apply(inputs, options),
+             "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superin"
+             "telligence Labs\n"
+             "\n"
+             "Knowledge cutoff: 2026-02-28.\n"
+             "\n"
+             "Current date: 2026-12-18.\n"
+             "\n"
+             "In this environment you have access to a set of tools you can use to answer the user's question.\n"
+             "\n"
+             "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+             "<atem:function_calls>\n"
+             "<atem:invoke name=\"$FUNCTION_NAME\">\n"
+             "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+             "...\n"
+             "</atem:invoke>\n"
+             "</atem:function_calls>\n"
+             "\n"
+             "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note t"
+             "hat spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with r"
+             "egular expressions.\n"
+             "Here are the functions available in JSONSchema format:\n"
+             "// Tool metadata\n"
+             "{\"name\": \"\", \"description\": \"\"}\n"
+             "// Function schemas\n"
+             "{\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"obje"
+             "ct\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"], \"additionalProperties\": "
+             "false}}\n"
+             "\n"
+             "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its"
+             " own message (one tool call per message) in consecutive messages, as shown below:\n"
+             "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than"
+             " `example_tool_name_1.example_function_name_1`)\n"
+             "\n"
+             "to=example_tool_name_1.example_function_name_1\n"
+             "\n"
+             "<atem:function_calls>\n"
+             "<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+             "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+             "</atem:invoke>\n"
+             "</atem:function_calls>\n"
+             "\n"
+             "to=example_tool_name_2.example_function_name_2\n"
+             "\n"
+             "<atem:function_calls>\n"
+             "<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+             "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n"
+             "that can span\n"
+             "\"multiple\" lines\n"
+             "</atem:parameter>\n"
+             "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+             "</atem:invoke>\n"
+             "</atem:function_calls>\n"
+             "\n"
+             "Tool Use Constraints:\n"
+             "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across "
+             "separate messages in the same assistant turn, one per message.\n"
+             "\n"
+             "Reasoning strength: 512.\n"
+             "\n"
+             "Use the appropriate recipient for each message:\n"
+             "\n"
+             "- \"self\": private reasoning and tool planning.\n"
+             "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messa"
+             "ges sent to the user before or between tool calls.\n"
+             "- \"tool\" or \"[tool name]\": the name of the tool to call.\n"
+             "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that "
+             "waits for the user's reply; do not use for pre-tool updates or partial responses.\n"
+             "\n"
+             "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\".<|eot|><|start|>us"
+             "er<|message|>Weather in Paris?<|eot|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n"
+             "<atem:invoke name=\"get_weather\">\n"
+             "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+             "</atem:invoke>\n"
+             "</atem:function_calls><|eot|><|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n"
+             "18C\n"
+             "</tool_output><|eot|><|start|>assistant to=user<|message|>It is 18C in Paris.<|eot|><|start|>user<|message|>Th"
+             "anks<|eot|><|start|>assistant");
+
+    inputs.extra_context["reasoning_effort"] = "low";
+    CHECK(muse.apply(inputs, options).find("Reasoning strength: 8.") != std::string::npos);
+}
+
+void test_muse() {
+    std::printf("muse: messages to a recipient, reasoning, answers and atem calls\n");
+    const chat_format_spec spec = chat_format_make(chat_format_kind::MUSE, false);
+    CHECK(chat_format_detect(MUSE_TEMPLATE, [](const std::string& t) {
+              return t == "<|eom|>" || t == "<|message|>" || t == "<|start|>";
+          }).kind == chat_format_kind::MUSE);
+    CHECK(!spec.has_reasoning());
+    CHECK_EQ(chat_format_prefill(spec, "Hi<|eot|><|start|>assistant"), "assistant");
+    // a continued message hands on its header; its text is the client's, not output
+    CHECK_EQ(chat_format_prefill(spec, "Hi<|eot|><|start|>assistant to=user<|message|>The capital is", true),
+             "assistant to=user<|message|>");
+
+    // as the model writes a turn after the prefill "assistant"; the end token is dropped before parsing, or kept
+    const std::string answer = "assistant to=self<|message|>What is 17*23?\n\n17*23 = 391.<|eom|>"
+                               "<|start|>assistant to=user<|message|>17 x 23 = **391**";
+    chat_msg msg = parse(spec, answer);
+    CHECK_EQ(msg.reasoning, "What is 17*23?\n\n17*23 = 391.");
+    CHECK_EQ(msg.content, "17 x 23 = **391**");
+    CHECK(msg.tool_calls.empty());
+    CHECK_EQ(parse(spec, answer + "<|eot|>").content, "17 x 23 = **391**");
+    check_prefix_stable(spec, answer, "muse answer");
+    // without the role, as a client's raw text may be
+    CHECK_EQ(parse(spec, " to=user<|message|>Hi").content, "Hi");
+
+    // parallel calls, one per message, typed by the tools' schemas
+    const std::string calls =
+        "assistant to=self<|message|>Need the weather.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+        "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+        "<atem:parameter name=\"city\">New York </atem:parameter>\n<atem:parameter name=\"unit\">celsius</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=set_flag<|message|><atem:function_calls>\n<atem:invoke name=\"set_flag\">\n"
+        "<atem:parameter name=\"on\">true</atem:parameter>\n<atem:parameter name=\"count\">3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    msg = parse(spec, calls);
+    CHECK_EQ(msg.reasoning, "Need the weather.");
+    CHECK_EQ(msg.content, "Checking.");
+    CHECK(msg.tool_calls.size() == 2);
+    if (msg.tool_calls.size() == 2) {
+        CHECK_EQ(msg.tool_calls[0].name, "get_weather");
+        CHECK_EQ(msg.tool_calls[0].arguments, "{\"city\":\"New York \",\"unit\":\"celsius\"}");
+        CHECK_EQ(msg.tool_calls[1].name, "set_flag");
+        CHECK_EQ(msg.tool_calls[1].arguments, "{\"on\":true,\"count\":3}");
+    }
+    check_prefix_stable(spec, calls, "muse calls");
+    // tool calls not asked for are dropped, not shown as text
+    msg = parse(spec, calls, false, false);
+    CHECK(msg.tool_calls.empty());
+    CHECK_EQ(msg.content, "Checking.");
+    // a call with no arguments, a JSON object for its arguments, and an escaped name
+    msg = parse(spec, "assistant to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n"
+                      "</atem:function_calls>");
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].name == "ping" && msg.tool_calls[0].arguments == "{}");
+    msg = parse(spec, "assistant to=lookup<|message|>{\"zip\": \"90210\"}");
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"zip\": \"90210\"}");
+    msg = parse(spec, "assistant to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n"
+                      "<atem:parameter name=\"zip\">90210</atem:parameter>\n<atem:parameter name=\"filter\">{\"a\": 1}"
+                      "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    CHECK(msg.tool_calls.size() == 1 && msg.tool_calls[0].arguments == "{\"zip\":\"90210\",\"filter\":{\"a\":1}}");
+    // a stream stops at a half written marker
+    msg = parse(spec, "assistant to=user<|message|>Hi<|eo", true);
+    CHECK_EQ(msg.content, "Hi");
+
+    grammar_fixture grammar(spec);
+    const std::string think = " to=self<|message|>Let me see.<|eom|><|start|>assistant";
+    const std::string weather = " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                                "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                                "<atem:parameter name=\"unit\">celsius</atem:parameter>\n"
+                                "</atem:invoke>\n</atem:function_calls><|eot|>";
+    const std::string text = " to=user<|message|>Hi.<|eot|>";
+    CHECK(grammar.accepts(tools_request(), think + weather, "muse auto call"));
+    CHECK(grammar.accepts(tools_request(), think + text, "muse auto text"));
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::REQUIRED), think + weather, "muse required"));
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"), weather, "muse function"));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::REQUIRED), think + text));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "ping"), weather));
+    // a forced call is the whole reply: one reasoning message may come first, no commentary
+    const std::string commentary = " to=commentary<|message|>Checking.<|eom|><|start|>assistant";
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::FUNCTION, "get_weather"), think + weather,
+                          "muse function after reasoning"));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "get_weather"), commentary + weather));
+    CHECK(!grammar.takes(tools_request(chat_tool_choice::FUNCTION, "get_weather"), think + think + weather));
+    CHECK(grammar.accepts(tools_request(chat_tool_choice::REQUIRED), think + commentary + weather,
+                          "muse required after commentary"));
+    // a string keeps its minLength/maxLength
+    auto note = [](const std::string& text) {
+        return " to=save_note<|message|><atem:function_calls>\n<atem:invoke name=\"save_note\">\n"
+               "<atem:parameter name=\"text\">" + text + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    };
+    CHECK(grammar.accepts(note_request(), note("ab"), "muse note min"));
+    CHECK(grammar.accepts(note_request(), note("a<b>ef"), "muse note max"));
+    CHECK(!grammar.takes(note_request(), note("a")));
+    CHECK(!grammar.takes(note_request(), note("abcdefg")));
+    CHECK(!grammar.takes(note_request(), note("a</b")));
+    // city is required
+    CHECK(!grammar.takes(tools_request(), " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                                          "<atem:parameter name=\"unit\">celsius</atem:parameter>\n"));
+    // a typed value is JSON
+    const std::string flag = " to=set_flag<|message|><atem:function_calls>\n<atem:invoke name=\"set_flag\">\n"
+                             "<atem:parameter name=\"on\">";
+    CHECK(grammar.accepts(tools_request(), flag + "true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+                          "muse boolean"));
+    CHECK(!grammar.takes(tools_request(), flag + "yes</atem:parameter>"));
+    // parallel calls: one per message, each but the last ending with <|eom|>
+    chat_constraint_request parallel = tools_request();
+    parallel.parallel_tool_calls = true;
+    std::string two = weather;
+    two.replace(two.size() - std::string("<|eot|>").size(), std::string::npos, "<|eom|><|start|>assistant");
+    CHECK(grammar.accepts(parallel, think + two + weather, "muse parallel"));
+    chat_constraint_request schema = string_schema_request({{"type", "string"}});
+    CHECK(grammar.accepts(schema, think + " to=user<|message|>{\"v\": \"x\"}<|eot|>", "muse schema"));
+    CHECK(!grammar.takes(schema, think + " to=user<|message|>x<|eot|>"));
+    // the grammar starts after the prefill's role
+    auto c = grammar.constraint(tools_request(chat_tool_choice::REQUIRED), "assistant");
+    CHECK(c && !c->failed());
+}
+
+/// \brief a clip of `frames` frames whose pixels all hold their frame number; `total` is what the container claims
+class FakeClip : public flm::d3::video::FrameReader {
+public:
+    FakeClip(int frames, long long total, double fps) : frames_(frames) {
+        info_.width = 2;
+        info_.height = 1;
+        info_.fps = fps;
+        info_.total = total;
+    }
+    const flm::d3::video::StreamInfo& info() const override { return info_; }
+    bool grab() override { return ++at_ < frames_; }
+    bool retrieve(std::vector<uint8_t>& rgb) override {
+        rgb.assign(6, static_cast<uint8_t>(at_));
+        return true;
+    }
+
+private:
+    flm::d3::video::StreamInfo info_;
+    int frames_;
+    int at_ = -1;
+};
+
+void test_muse_media() {
+    std::printf("muse: frames read from a video, the processor's markers and the placeholder expansion\n");
+    using namespace flm::muse_media;
+    // 2 frames per second of the source, an even count, spread by linspace truncation: 324 frames at 30 fps
+    // (10.8 s) give 20 frames, every 17th
+    std::vector<int> idx = video_sample_indices(324, 30.0);
+    CHECK(idx.size() == 20 && idx.front() == 0 && idx[1] == 17 && idx.back() == 323);
+    CHECK(video_sample_indices(324, 30.0, 8).size() == 8);
+    idx = video_sample_indices(3000, 30.0, kDefaultVideoMaxFrames);   // 100 s: capped
+    CHECK(idx.size() == 32 && idx[1] == 96 && idx.back() == 2999);
+    CHECK(video_sample_indices(1, 30.0).size() == 1);                 // padded to a pair by the reader
+    CHECK(video_sample_indices(0, 30.0).empty());
+    CHECK(video_sample_indices(48, 0.0).size() == 4);                 // unknown rate: 24 fps
+    const std::vector<double> times = pair_times(video_sample_indices(324, 30.0), 30.0);
+    CHECK(times.size() == 10);
+    CHECK_EQ(time_text(times[0]), "Time: 0.0s");
+    CHECK_EQ(time_text(times[1]), "Time: 1.1s");   // frame 34
+    CHECK_EQ(time_text(times[9]), "Time: 10.2s");  // frame 306
+
+    // the template renders one placeholder per part, and only parts make one: text that spells them is escaped
+    minja::chat_template muse(MUSE_TEMPLATE, "<|begin_of_text|>", "<|eot|>");
+    minja::chat_template_inputs inputs;
+    inputs.messages = json::array({{{"role", "user"},
+                                    {"content", json::array({{{"type", "image"}},
+                                                             {{"type", "video"}},
+                                                             {{"type", "text"}, {"text", "What <|patch|> <|video|>?"}}})}}});
+    inputs.extra_context = {{"current_date", "2026-12-18"}};
+    std::string rendered = muse.apply(inputs);
+    CHECK(rendered.find("<|start|>user<|message|><|patch|><|video|>What < |patch|> < |video|>?<|eot|>") != std::string::npos);
+    std::string error;
+    std::string wrong = rendered;
+    CHECK(!expand_markup(wrong, 2, {{0.0, 1.5}}, error) && !error.empty());
+    CHECK(wrong == rendered);   // left alone on a mismatch
+    CHECK(!expand_markup(wrong, 1, {}, error));
+    CHECK(expand_markup(rendered, 1, {{0.0, 1.5}}, error));
+    CHECK(rendered.find("<|message|><|image_start|><|patch|><|image_end|><|vid_start|>Time: 0.0s<|video|>"
+                        "<|vid_frame_separator|>Time: 1.5s<|video|><|vid_end|>What < |patch|> < |video|>?<|eot|>") !=
+          std::string::npos);
+
+    // each placeholder token becomes its cells: an image's, then one frame pair's each
+    constexpr int IMG = 200092, VID = 200091;
+    std::vector<int> out;
+    CHECK(expand_tokens({1, IMG, 2, VID, 3, VID, 4}, IMG, {3}, VID, {2, 2}, out, error));
+    CHECK(out == std::vector<int>({1, IMG, IMG, IMG, 2, VID, VID, 3, VID, VID, 4}));
+    CHECK(!expand_tokens({1, IMG, 2, VID, 3, VID, 4}, IMG, {3}, VID, {2}, out, error));
+    CHECK(!expand_tokens({1, IMG, IMG}, IMG, {3}, VID, {}, out, error));
+
+    // reading: the sampled frames in one pass
+    auto no_reopen = []() { return std::unique_ptr<flm::d3::video::FrameReader>(); };
+    sampled_video_t v;
+    FakeClip clip(10, 10, 2.0);   // 5 s at 2 fps, at most 4 frames: 0, 3, 6, 9
+    CHECK(read_video(clip, no_reopen, 4, 0, v, error));
+    CHECK(v.indices == std::vector<int>({0, 3, 6, 9}) && v.frames.size() == 4 && v.width == 2 && v.height == 1);
+    CHECK(v.frames.size() == 4 && v.frames[1] == std::vector<uint8_t>(6, 3) && v.frames[3][0] == 9);
+    CHECK(v.times() == std::vector<double>({0.0, 3.0}));
+    // a container that does not tell its frame count: count, then read again
+    FakeClip unknown(10, 0, 2.0);
+    int reopened = 0;
+    auto reopen = [&]() {
+        reopened++;
+        return std::unique_ptr<flm::d3::video::FrameReader>(new FakeClip(10, 0, 2.0));
+    };
+    CHECK(read_video(unknown, reopen, 4, 0, v, error) && reopened == 1 && v.indices == std::vector<int>({0, 3, 6, 9}));
+    // a clip shorter than its count keeps what it has, in pairs
+    FakeClip short_clip(5, 10, 2.0);
+    CHECK(read_video(short_clip, no_reopen, 4, 0, v, error) && v.indices == std::vector<int>({0, 3}));
+    FakeClip one(1, 1, 2.0);   // one frame: repeated to make a pair
+    CHECK(read_video(one, no_reopen, 32, 0, v, error) && v.indices == std::vector<int>({0, 0}) && v.frames.size() == 2);
+    FakeClip big(1, 1, 2.0);
+    CHECK(!read_video(big, no_reopen, 32, 1, v, error));   // 2 pixels over a 1-pixel limit
+    FakeClip empty(0, 0, 2.0);
+    CHECK(!read_video(empty, reopen, 32, 0, v, error));
+    CHECK(frame_list_indices(3, 32) == std::vector<int>({0, 2}));   // a frame list is a 2 fps clip
+}
+
 // ---------------------------------------------------------------- penalty-free spans
 
 /// \brief penalty_free() before each character of text is sampled, then after the last: '1' free, '0' penalised
@@ -2226,6 +3051,15 @@ void test_gemma4_tool_responses() {
     CHECK(merged.size() == 2);
     CHECK(merged[1]["tool_calls"][0]["function"]["arguments"] == "{\"a\":1}");
     CHECK(merged[1]["tool_responses"][0]["name"] == "f");
+    json image_turn = turn("{}", "Image returned");
+    image_turn[2]["images"] = json::array({"image-base64"});
+    CHECK(gemma4_tool_responses(image_turn) == image_turn);
+    json prior = turn("{}", R"({"count":7})");
+    json history = prior;
+    for (const auto& row : image_turn) history.push_back(row);
+    auto folded = gemma4_tool_responses(history);
+    CHECK(folded[1] == gemma4_tool_responses(prior)[1]);
+    CHECK(folded.back() == image_turn.back());
     // arguments that are a JSON string, even one holding an object, are not an object
     bool threw = false;
     try {
@@ -2238,6 +3072,59 @@ void test_gemma4_tool_responses() {
 
 
 // A tool turn whose text the template closes with no new model turn stays open for the model
+void test_gemma4_image_turn_boundaries() {
+    const json user = {{"role", "user"}, {"content", "Read the camera"}};
+    const json call = json::parse(R"({"role":"assistant","content":"checking","tool_calls":[{"id":"A","function":{"name":"camera","arguments":{}}}]})");
+    const json image = json::parse(R"({"role":"tool","tool_call_id":"A","content":[{"type":"image"}]})");
+    const json reply = {{"role", "assistant"}, {"content", "BLUE"}};
+    auto prepared = [](json ms) { gemma4_image_turn_boundaries(ms); return ms; };
+    const json history = json::array({user,call,image});
+    auto tail = prepared(history);
+    CHECK(tail.size() == 4 && tail[2] == image && tail[3]["role"] == "assistant");
+    json replay = history; replay.push_back(reply); replay.push_back(user);
+    auto past = prepared(replay);
+    CHECK(past.size() == 6 && past[2] == image && past[3]["role"] == "model" && past[4] == reply);
+    json chain = history; chain.push_back(call); chain.push_back(image);
+    auto twice = prepared(chain);
+    CHECK(twice.size() == 7 && twice[3]["role"] == "model" && twice[4] == call && twice[6]["role"] == "assistant");
+    const json plain = json::array({user,call,{{"role","tool"},{"content","{\"count\":7}"}}});
+    CHECK(prepared(plain) == plain);
+    // Run this contract against the actual installed package, without copying its template into the tree.
+    if (const char* path = std::getenv("FLM_TEST_GEMMA4_E2B_TEMPLATE")) {
+        std::ifstream f(path, std::ios::binary);
+        CHECK(f.good());
+        minja::chat_template tmpl({std::istreambuf_iterator<char>(f),{}},"<bos>","<eos>");
+        minja::chat_template_options opt;
+        opt.polyfill_tools = opt.polyfill_tool_calls = opt.polyfill_tool_responses = opt.polyfill_object_arguments = false;
+        auto render = [&](const json& ms) { minja::chat_template_inputs in; in.messages=prepared(ms); return tmpl.apply(in,opt); };
+        auto old_turn = gemma4_tool_responses(plain);
+        old_turn.push_back(reply);
+        old_turn.push_back(user);
+        const auto old_prompt = render(old_turn);
+        CHECK(old_prompt.find("response:camera{count:7}") != std::string::npos);
+        old_turn.push_back(call);
+        old_turn.push_back(image);
+        CHECK(render(old_turn).starts_with(old_prompt));
+        auto parallel = call;
+        parallel["tool_calls"].push_back({{"id","B"},{"function",{{"name","status"},{"arguments",json::object()}}}});
+        const json text = {{"role","tool"},{"tool_call_id","B"},{"content",R"({"n":7})"}};
+        json mixed = json::array({user, parallel, text, image});  // reverse arrival order
+        CHECK(!flm::chat::order_parallel_tool_results(mixed));
+        const auto mixed_prompt = render(mixed);
+        const auto slot = mixed_prompt.find("<|image|>");
+        const auto sibling = mixed_prompt.find(R"(response:status{value:<|"|>{"n":7}<|"|>})");
+        CHECK(slot != std::string::npos && sibling != std::string::npos && slot < sibling);
+        mixed.push_back(reply);
+        CHECK(render(mixed).starts_with(mixed_prompt + "BLUE"));
+        const auto prefix = render(history);
+        CHECK(prefix.ends_with("<|image|>checking<turn|>\n<|turn>model\n"));
+        CHECK(render(replay).starts_with(prefix + "BLUE"));
+        CHECK(render(chain).starts_with(prefix + "<|tool_call>"));
+        chain.push_back(reply);
+        CHECK(render(chain).find("<|turn>model\nBLUE") != std::string::npos);
+    }
+}
+
 void test_gemma4_continue_tool_turn() {
     std::printf("gemma4 prompt keeps a tool turn open after the assistant's text\n");
     const std::string head = "<|turn>user\nList the files.<turn|>\n<|turn>model\n<|tool_call>call:ls{p:<|\"|>.<|\"|>}<tool_call|>"
@@ -2275,6 +3162,7 @@ int main() {
     test_gemma4_nullable_types();
     test_gemma4_string_length();
     test_gemma4_nested_objects();
+    test_lfm2_nested_objects();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();
@@ -2286,14 +3174,20 @@ int main() {
     test_minja_tojson_ensure_ascii();
     test_minja_call_postfix();
     test_glm_template_capabilities();
+    test_flint_template();
     test_minja_template_exception();
     test_minicpm_detection();
     test_minicpm_parse();
     test_minicpm_grammar();
     test_minicpm_template();
     test_inkling();
+    test_minja_jinja_tests_and_filters();
+    test_muse_template();
+    test_muse();
+    test_muse_media();
     test_penalty_free_spans();
     test_gemma4_template_messages();
+    test_gemma4_image_turn_boundaries();
     test_gemma4_continue_tool_turn();
     test_gemma4_tool_responses();
     if (failures) {

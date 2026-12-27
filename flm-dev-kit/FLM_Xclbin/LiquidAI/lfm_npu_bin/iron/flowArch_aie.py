@@ -34,7 +34,7 @@ def flow_arch(model_type: str = "LFM_2_6B"):
         num_attn_heads = 32
         num_kv_heads = 8
         HIDDEN_SIZE = 8192
-    elif model_type == "LFM_2_6B":
+    elif model_type in ("LFM_2_6B", "LFM_2_5_2_6B"):  # same layer shapes; the lm_head differs in the kernels
         D = 2048
         num_attn_heads = 32
         num_kv_heads = 8
@@ -52,7 +52,8 @@ def flow_arch(model_type: str = "LFM_2_6B"):
     k = 256
     GLU_SLICE = 1024
     dtype = np.dtype[bfloat16]
-    w_block_size = m * k * 5 // 8 // 2 
+    # one m x k weight block in bf16 words: Q4_K is 4.625 bits a weight, Q4_1 5 bits
+    w_block_size = 4736 // 2 if model_type == "LFM_2_5_2_6B" else m * k * 5 // 8 // 2
 
 
     with mlir_mod_ctx() as mctx:
@@ -244,7 +245,7 @@ def flow_arch(model_type: str = "LFM_2_6B"):
 if __name__ == "__main__":
     model_type = "LFM_2_6B"
     if len(sys.argv) != 2:
-        print("Usage: python flowArch_aie.py <model_type>, Options: LFM_1_2B, LFM_2_6B")
+        print("Usage: python flowArch_aie.py <model_type>, Options: LFM_1_2B, LFM_2_6B, LFM_2_5_2_6B")
         print("Use default model type: LFM_2_6B")
     else:
         model_type = sys.argv[1]

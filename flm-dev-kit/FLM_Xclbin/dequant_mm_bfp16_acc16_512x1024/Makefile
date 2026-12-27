@@ -19,6 +19,28 @@ endif
 ifeq ($(MODEL_TYPE),TEXT_W16)
 KERNEL_ARGS += -DACC16_WBFP=1 -DACC16_XBFP=1
 endif
+# SHARE: the text build with each Q4_K block dequantised once per column (cores split n)
+ifeq ($(MODEL_TYPE),SHARE)
+KERNEL_ARGS += -DACC16_SHARE=1
+# the act 6 history buffer takes the last free 768 B of each core's memory: no room for jump tables in .rodata
+ifneq ($(ENABLE_CHESSCC),1)
+KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
+endif
+endif
+# SHARE_Q4_0: SHARE build for Q4_0 blocks (5120 B: bf16 scale[8][32], bf16 min[8][32], signed int4 q[2][256][8])
+ifeq ($(MODEL_TYPE),SHARE_Q4_0)
+KERNEL_ARGS += -DACC16_SHARE=1 -DACC16_Q4_0=1
+ifneq ($(ENABLE_CHESSCC),1)
+KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
+endif
+endif
+# SHARE_Q8_0: SHARE build for Qwen4 decode Q8_0 units (2 x 4736 B per core per k-slice: 16 rows x 256 k each)
+ifeq ($(MODEL_TYPE),SHARE_Q8_0)
+KERNEL_ARGS += -DACC16_SHARE=1 -DACC16_Q8_0=1
+ifneq ($(ENABLE_CHESSCC),1)
+KERNEL_ARGS += -fno-jump-tables -mllvm --aie-force-postpipeliner
+endif
+endif
 
 ITERATION ?= 1
 

@@ -6,6 +6,7 @@
 ///        the cores count on exactly these sizes.
 
 #include "inkling2_lm_head.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -161,6 +162,9 @@ bool inkling2_lm_head::run(const uint16_t* xv, float* logits) {
         // XRT: a stalled array: keep the context past the driver's job timeout before anything tears it down
         std::fprintf(stderr, "inkling2 lm_head: RUN DID NOT COMPLETE (state %d): holding the context 90 s\n", (int)st);
         std::this_thread::sleep_for(std::chrono::seconds(90));
+        // freeing a run still in progress aborts the process (XRT): give it up and build a new one
+        flm::npu::release_failed_run(this->run_);
+        this->run_ = this->app.create_run(this->y, this->wb, this->x);
 #else
         // HRX: the wait already returned the driver's DEADLINE_EXCEEDED; holding the context does not recover it,
         // so fall back to the host lm_head immediately

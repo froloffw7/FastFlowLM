@@ -253,8 +253,8 @@ class model_list {
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
                 if (flm::is_whisper_family(model_type)) continue;
-                else if (model_type == "embed-gemma") continue;
-                else if (model_type == "d3" || model_type == "d1-omni") continue;   // decision models answer /v1/systemone only
+                else if (model_type == "embed-gemma" || model_type == "embed-gemma2") continue;
+                else if (model_type == "d3" || model_type == "d1-omni" || model_type == "d1") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, model_info] : model_subset.items()) {
                     nlohmann::json model_entry = {
                         {"name", model_type + ":" + size},
@@ -283,6 +283,8 @@ class model_list {
             bool audio = false;        ///< takes audio
             bool thinking = false;     ///< can reason before it answers
             bool embedding = false;    ///< returns embeddings
+            bool rerank = false;       ///< scores documents against a query
+            bool tts = false;          ///< turns text into speech (POST /v1/audio/speech)
             long long context_length = 0;   ///< tokens; 0 when the entry names none
 
             /// \brief the capabilities in Ollama's words, completion first
@@ -294,6 +296,8 @@ class model_list {
                 if (audio) out.push_back("audio");
                 if (thinking) out.push_back("thinking");
                 if (embedding) out.push_back("embedding");
+                if (rerank) out.push_back("rerank");
+                if (tts) out.push_back("tts");
                 return out;
             }
         };
@@ -328,8 +332,16 @@ class model_list {
                 record.embedding = true;
                 return record;
             }
+            if (kind == flm::catalog::kRerankModelKind) {
+                record.rerank = true;
+                return record;
+            }
             if (flm::is_transcription_only_family(family)) {
                 record.audio = true;
+                return record;
+            }
+            if (flm::is_tts_family(family)) {
+                record.tts = true;
                 return record;
             }
             if (family == "d3" || family == "d1") return record;   // decision models answer /v1/systemone only
@@ -354,12 +366,14 @@ class model_list {
                 entry["context_length"] = record.context_length;
             }
             nlohmann::json input = nlohmann::json::array();
-            if (record.completion || record.embedding) input.push_back("text");
+            if (record.completion || record.embedding || record.rerank || record.tts) input.push_back("text");
             if (record.vision) input.push_back("image");
             if (record.audio) input.push_back("audio");
             nlohmann::json output = nlohmann::json::array();
             if (record.embedding) output.push_back("embeddings");
+            else if (record.rerank) output.push_back("scores");
             else if (record.completion || record.audio) output.push_back("text");
+            else if (record.tts) output.push_back("audio");
             entry["architecture"] = {{"input_modalities", input}, {"output_modalities", output}};
             nlohmann::json parameters = nlohmann::json::array();
             if (record.tools) {
@@ -385,8 +399,8 @@ class model_list {
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
                 if (flm::is_whisper_family(model_type)) continue;
-                else if (model_type == "embed-gemma") continue;
-                else if (model_type == "d3" || model_type == "d1-omni") continue;   // decision models answer /v1/systemone only
+                else if (model_type == "embed-gemma" || model_type == "embed-gemma2") continue;
+                else if (model_type == "d3" || model_type == "d1-omni" || model_type == "d1") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, catalog_entry] : model_subset.items()) {
                     // the entry as get_model_info resolves it, so the listing
                     // describes the source the loader will use
@@ -827,7 +841,8 @@ class model_list {
             const auto details = model_info.find("details");
             const bool has_family = details != model_info.end() && details->is_object() &&
                                     details->contains("family") && details->at("family").is_string();
-            if (has_family && flm::is_transcription_only_family(details->at("family").get<std::string>())) {
+            const std::string family = has_family ? details->at("family").get<std::string>() : std::string();
+            if (flm::is_transcription_only_family(family) || flm::is_tts_family(family)) {
                 this->audio_models_left_out_.insert(tag);
                 this->audio_models_left_out_.insert(model_type);
                 return true;

@@ -2802,6 +2802,74 @@ void TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum() {
     TEST_REQUIRE(fixture.downloads == 3);
 }
 
+void TestDiscoveryPassesOverASkippedHipEpUnlessAModelAsksForIt() {
+    RuntimeInstallFixture fixture;
+    const auto skipped = fixture.local.path / "hip-ep" / "2.0";
+    const auto older = fixture.local.path / "hip-ep" / "1.0";
+    MakePackage(skipped);
+    MakePackage(older);
+    std::filesystem::copy_file("C:\\Windows\\System32\\version.dll", skipped / "bin" / "hipgpu.dll",
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto version = flm::oga::ReadFileVersion(skipped / "bin" / "hipgpu.dll");
+    TEST_REQUIRE(version.has_value());
+    fixture.release.skipped_ep_versions = {*version};
+
+    // 2.0 is tried first, as the newer folder, but its hip-ep is skipped.
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), fixture.Hooks()).bin == older / "bin");
+    // A model whose minimum is that very version still gets it.
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), fixture.Hooks(), *version).bin ==
+                 skipped / "bin");
+    TEST_REQUIRE(fixture.downloads == 0);
+
+    // With nothing else installed, the release is installed next to it rather than the skipped one used.
+    std::filesystem::remove_all(older);
+    const auto installed = flm::oga::EnsureHipEpPackageForTest(fixture.environment(), fixture.Hooks());
+    TEST_REQUIRE(installed.bin == fixture.final_dir());
+    TEST_REQUIRE(fixture.downloads == 1);
+}
+
+void TestAFailedDownloadFallsBackToASkippedHipEpOnlyWhenNoOtherQualifies() {
+    RuntimeInstallFixture fixture;
+    const auto skipped = fixture.local.path / "hip-ep" / "2.0";
+    const auto older = fixture.local.path / "hip-ep" / "1.0";
+    MakePackage(skipped);
+    MakePackage(older);
+    std::filesystem::copy_file("C:\\Windows\\System32\\version.dll", skipped / "bin" / "hipgpu.dll",
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto version = flm::oga::ReadFileVersion(skipped / "bin" / "hipgpu.dll");
+    TEST_REQUIRE(version.has_value());
+    // The other package needs a file version of its own, so that only 2.0 is on the list.
+    bool distinct = false;
+    for (const char* file : {"kernel32.dll", "ntdll.dll", "msvcp140.dll"}) {
+        std::error_code error;
+        std::filesystem::copy_file(std::filesystem::path("C:\\Windows\\System32") / file, older / "bin" / "hipgpu.dll",
+                                   std::filesystem::copy_options::overwrite_existing, error);
+        if (error) continue;
+        const auto other = flm::oga::ReadFileVersion(older / "bin" / "hipgpu.dll");
+        distinct = other && !(flm::oga::AtLeast(*other, *version) && flm::oga::AtLeast(*version, *other));
+        if (distinct) break;
+    }
+    TEST_REQUIRE(distinct);
+
+    fixture.release.minimum_ep_version = flm::oga::FileVersion{99, 0, 0, 0};
+    fixture.release.skipped_ep_versions = {*version};
+    auto hooks = fixture.Hooks();
+    hooks.download = [&](const download_utils::DownloadRequest&, std::function<void(double)>) {
+        ++fixture.downloads;
+        return false;
+    };
+
+    // Neither package meets the release's minimum, and the download fails: 2.0 is the newer
+    // folder, but its hip-ep is passed over while 1.0 qualifies.
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks).bin == older / "bin");
+    TEST_REQUIRE(fixture.downloads == 1);
+
+    // With nothing else installed, the passed-over package is used rather than none.
+    std::filesystem::remove_all(older);
+    TEST_REQUIRE(flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks).bin == skipped / "bin");
+    TEST_REQUIRE(fixture.downloads == 2);
+}
+
 void TestAutoInstallRejectsAnArchiveWithTheWrongHash() {
     RuntimeInstallFixture fixture;
     auto hooks = fixture.Hooks();
@@ -3811,6 +3879,24 @@ int main(int argc, char** argv) {
     }
 #define RUN(name) RunTest(&name, #name)
     RUN(TestConstructionDoesNotRunInference);
+    RunTest([] {
+        g_fake = {};
+        flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
+        flm::oga::OgaSlotLimits limits;
+        limits.count = 4;
+        flm::oga::OgaEngine engine(FakeApi(), std::move(model), "MultiAgentSlots", 64, 64, 64,
+                                   std::nullopt, false, limits, false);
+        TEST_REQUIRE(engine.max_cached_context_tokens() == 0);
+        // Agent A fills slot 0 with 20 tokens.
+        std::vector<int> agent_a(20, 3);
+        (void)engine.prefill(agent_a);
+        TEST_REQUIRE(engine.max_cached_context_tokens() == 20);
+        // Subagent B runs a short 4-token prompt in slot 1: max_cached_context_tokens must still reflect Agent A (20).
+        engine.clear_context();
+        std::vector<int> subagent_b{1, 2, 3, 4};
+        (void)engine.prefill(subagent_b);
+        TEST_REQUIRE(engine.max_cached_context_tokens() == 20);
+    }, "OgaEngine::max_cached_context_tokens preserves parent slot length across short subagent turns");
     RUN(TestBackendCapacityTracksContextUpdates);
     RUN(TestPrefillThenForwardAppendsOnlyTheNewToken);
     RUN(TestAFirstRunWithoutLogitsRunsAgainWithTheFirstTokenOnItsOwn);
@@ -3909,6 +3995,8 @@ int main(int argc, char** argv) {
     RUN(TestAutoInstallFailsWhenTheDownloaderNeedsAnAliasThatDoesNotExist);
     RUN(TestAutoInstallStopsWhenDownloadReturnsFalse);
     RUN(TestDownloadFailureFallsBackOnlyForModelsWithoutAHigherMinimum);
+    RUN(TestDiscoveryPassesOverASkippedHipEpUnlessAModelAsksForIt);
+    RUN(TestAFailedDownloadFallsBackToASkippedHipEpOnlyWhenNoOtherQualifies);
     RUN(TestAutoInstallRejectsAnArchiveWithTheWrongHash);
     RUN(TestAutoInstallCleansFailedExtractionAndCanRetry);
     RUN(TestAutoInstallRejectsAnInvalidExtractedLayoutWithoutPromotingIt);

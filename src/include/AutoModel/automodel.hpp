@@ -102,6 +102,10 @@ struct chat_meta_info_t {
 	/// \brief Decoded tail of the prompt as fed to the model; the output parser
 	///        reads it to tell whether generation starts inside a reasoning block
 	std::string prompt_tail;
+	/// \brief The prompt ends with a reasoning block the template closed empty
+	///        (chat_format_reasoning_closed): thinking is off this turn, so the
+	///        sampler takes the block's opener out of the allowed tokens
+	bool reasoning_closed = false;
 	/// \brief How many alternatives the request wants per token; -1 when it wants no logprobs
 	int logprobs_top_n = -1;
 	/// \brief One entry per sampled token that reaches the output, in order
@@ -116,11 +120,19 @@ struct chat_meta_info_t {
 	///       prompt, and the turn starts right after the message's text: insert()
 	///       trims no prompt tokens and generate() feeds no preamble of its own.
 	bool continue_final_message = false;
+	// Raw text and assistant continuations both keep the entire prefix and
+	// start with the prefill sample. Only the latter renders chat messages.
+	bool text_completion = false;
+	bool preserve_prompt_tokens() const { return text_completion || continue_final_message; }
 	/// \brief Why insert() returned false, for the reply to the client; empty when it did not say
 	/// \note A cancelled prefill leaves it empty: stop_reason (CANCEL_DETECTED) tells that case.
 	std::string error_message;
 	/// \brief HTTP status that goes with error_message: 0 when unspecified (400 if error_message is set, 500 if empty), else explicit 4xx/5xx
 	int error_code = 0;
+	/// \brief Requested output token budget propagated centrally from server routes so frontends cannot bypass capacity validation
+	std::optional<int> requested_max_new_tokens;
+	/// \brief Server-requested prompt-cache miss clear deferred until after capacity validation passes
+	bool clear_context_on_miss = false;
 
 	chat_meta_info_t() : max_prefill_len(0), prompt_tokens(0), cached_prompt_tokens(0), generated_tokens(0), total_duration(0), load_duration(0), prefill_duration(0), decoding_duration(0), stop_reason(EOT_DETECTED), restore_allowed(false) {}
 };
@@ -168,6 +180,12 @@ protected:
 	std::unique_ptr<flm::backend::ModelBackend> backend_ = nullptr;
 	/// \brief implementation selected for backend_
 	std::string backend_provider_;
+	/// \brief registered traits and structured capabilities of the active backend
+	flm::backend::BackendTraits backend_traits_;
+	/// \brief effective context ceiling enforced at load time and by set_max_length()
+	std::uint32_t effective_context_limit_ = 0;
+	/// \brief deferred _prefix_legacy_path() forget_all() executed only after capacity validation passes
+	bool pending_prefix_forget_ = false;
 	/// \brief a non-owning view of backend_'s engine, or null when none is loaded
 	causal_lm* lm_engine = nullptr;
 	std::unique_ptr<Tokenizer> tokenizer = nullptr;
@@ -222,6 +240,9 @@ protected:
     std::string eos_token;
     std::string boi_token;
     std::string eoi_token;
+    bool add_completion_bos_ = false;
+    std::vector<int> _encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                    const std::string& rendered);
     bool has_bos_token;
     int bos_token_id;
     std::vector<int> eos_token_ids;
@@ -364,6 +385,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	int prefix_min_boundary_arg_ = -1; // --prefix-min-boundary, -1 = default (512), 0 = a head of any length
 	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
@@ -388,14 +410,18 @@ protected:
 	/// \brief empty the engine and the token history (not the slots)
 	void _clear_live_context();
 
-	/// \brief Reject a request that cannot fit in the backend's decode limit
+	/// \brief Reject a request that cannot fit in the backend's context/output ceiling
 	/// \param rendered_tokens the length of the rendered prompt
 	/// \param requested the caller's max_new_tokens, if any
-	/// \note Only backends that declare a hard decode limit of their own are
-	///       checked; the FastFlowLM engines are bounded by MAX_L alone and keep
-	///       their existing behaviour of truncating rather than refusing.
+	/// \param trim_tokens trailing generation-prompt tokens omitted from prefill
+	/// \param engine_lead extra tokens generated internally before assistant output
 	/// \throws ModelRequestError 400 when prompt plus output cannot fit
-	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested) const;
+	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested,
+	                               std::size_t trim_tokens = 0, std::size_t engine_lead = 0) const;
+	/// \brief Validate full rendered prompt + output budget BEFORE mutating KV or prefix slots
+	void _validate_prompt_capacity(const chat_meta_info_t& meta_info, std::size_t rendered_tokens,
+	                               std::size_t trim_tokens = 0,
+	                               std::optional<int> requested = std::nullopt) const;
 	buffer<bf16> _chunked_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled = [] { return false; }, void* payload = nullptr, int first_len_run = 0);
 	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; });
 	/// \brief Use the normal streaming loop with an optional batched decoder.
@@ -416,10 +442,12 @@ protected:
 	/// \param continue_final_message render no generation prompt and stop right
 	///        after the final message's text (see chat_continue.hpp)
 	/// \param options minja's render options, for templates that need polyfills turned off
+	/// \param prepare_messages optional model adapter applied to each individual render, including prefill probes
 	/// \throws ModelRequestError 400 when the final message cannot be continued
 	///         because the template rewrote it
 	std::string _render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-	                                  const minja::chat_template_options& options = minja::chat_template_options());
+	                                  const minja::chat_template_options& options = minja::chat_template_options(),
+	                                  void (*prepare_messages)(nlohmann::ordered_json&) = nullptr);
 	/// \brief The continued assistant turn of the last prompt rendered with continue_final_message:
 	///        the template's opening of the turn and the message's text
 	/// \note _begin_turn() hands it to the output parser for such a request, which renders it just before.
@@ -486,6 +514,12 @@ protected:
 	/// \brief Grammar compiler over this model's vocabulary, built on first use
 	std::unique_ptr<chat_grammar_engine> grammar_engine_;
 	std::string grammar_engine_path_;
+	/// \brief The token that opens a reasoning block (chat_format.reasoning_start), looked
+	///        up when that marker changes: -1 when it is not a single token
+	int reasoning_open_id_ = -1;
+	std::string reasoning_open_for_;
+	bool reasoning_open_known_ = false;
+	int reasoning_open_id();
 
 public:
 	//************ Shared by all models *************/
@@ -550,6 +584,66 @@ public:
 	/// \brief Get the max length
 	/// \return the max length
 	unsigned int get_max_length() const { return MAX_L; }
+
+	/// \brief Effective decode token ceiling (MAX_L, or lower backend-enforced limit)
+	uint32_t get_decode_cap() const { return this->decode_cap(); }
+
+	/// \brief Largest cached context (in tokens) held across live history, prefix slots, and backend slots
+	std::size_t hot_context_tokens() const {
+		std::size_t best = static_cast<std::size_t>(total_tokens);
+		if (token_history.size() > best) best = token_history.size();
+		const std::size_t slots_max = prefix_cache_.max_cached_tokens();
+		if (slots_max > best) best = slots_max;
+		if (backend_) {
+			const std::size_t backend_max = backend_->cached_context_tokens();
+			if (backend_max > best) best = backend_max;
+		}
+		return best;
+	}
+
+	/// \brief Whether this model's runtime engine can spill its prefix cache to disk (flm_state_api v2)
+	bool can_spill_prefix_cache() const {
+		return prefix_cache_.enabled() && prefix_cache_.can_spill();
+	}
+
+	/// \brief Largest prompt/backend cached context (in tokens) that must be covered by spill snapshots
+	///        before eviction is treated as spill-safe (excludes freshly decoded output tokens in total_tokens)
+	std::size_t spill_required_tokens() const {
+		std::size_t best = prefix_cache_.max_cached_tokens();
+		if (backend_) {
+			const std::size_t backend_max = backend_->cached_context_tokens();
+			if (backend_max > best) best = backend_max;
+		}
+		return best;
+	}
+
+	/// \brief Tail tolerance (tokens) below which PrefixSlotCache intentionally skips saving an end snapshot
+	std::size_t spill_tail_tolerance_tokens() const {
+		return prefix_cache_.min_end_gain;
+	}
+
+	/// \brief Longest saved prefix snapshot (in tokens) that spill() would actually write within max_bytes
+	std::size_t spillable_context_tokens(std::size_t max_bytes) const {
+		return prefix_cache_.max_spillable_tokens(max_bytes);
+	}
+
+	/// \brief Generation-prefix tokens trimmed from the rendered prompt before prefill
+	virtual size_t prompt_trim_tokens(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Extra tokens generate() runs ahead of prefill total_tokens inside MAX_L
+	virtual size_t generate_engine_lead(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Whether a text-only encoded prompt passes this frontend's token admission rules
+	virtual bool validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+		(void)tokens;
+		return true;
+	}
 
 	/// \brief Show the model info
 	/// \return the model info
@@ -755,12 +849,22 @@ public:
 		return false;
 	}
 
-	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain (-1 = the default, 0 slots = off); call before load_model
-	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1) {
+	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary (-1 = the default, 0 slots = off);
+	///        call before load_model
+	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1, int min_boundary = -1) {
 		this->prefix_cache_mb_arg_ = cache_mb;
 		this->prefix_slots_arg_ = slots;
 		this->prefix_min_gain_arg_ = min_gain;
-		this->prefix_cache_.configure(cache_mb, slots, min_gain);
+		this->prefix_min_boundary_arg_ = min_boundary;
+		this->prefix_cache_.configure(cache_mb, slots, min_gain, min_boundary);
+	}
+	/// \brief write the saved prompt snapshots to a file before the model is unloaded (serve --kv-spill-dir); see PrefixSlotCache::spill
+	PrefixSlotCache::spill_t prefix_spill(const std::string& path, const std::string& identity, size_t max_bytes) const {
+		return this->prefix_cache_.spill(path, identity, max_bytes);
+	}
+	/// \brief after load_model: read back what prefix_spill() wrote, and delete the file; see PrefixSlotCache::restore
+	PrefixSlotCache::spill_t prefix_restore(const std::string& path, const std::string& identity) {
+		return this->prefix_cache_.restore(path, identity);
 	}
 	/// \brief Whether the chat template is rendered with thinking on
 	/// \note Only models with a thinking switch override this; the rest reason or

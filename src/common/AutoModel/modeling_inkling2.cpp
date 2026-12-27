@@ -267,7 +267,7 @@ bool Inkling2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
         input.messages = messages;
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else {                           // plain text, usually from the cli
+    else if (!meta_info.text_completion) {                           // plain text, usually from the cli
         nlohmann::ordered_json content = nlohmann::ordered_json::array();
         for (const auto& source : input.images) {
             if (stage(source, false)) content.push_back({ {"type", "image"} });
@@ -282,7 +282,7 @@ bool Inkling2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
         }
         templated_text = this->apply_chat_template(messages);
     }
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // The template emits ONE placeholder per image; the model wants one per cell. Expand in place.
     constexpr int image_id = inkling2_npu::image_token_id;
@@ -319,6 +319,7 @@ bool Inkling2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
     // Prefix slots. The prompt ends with the user's <|end_message|>, which is also how the next
     // turn renders it, so the whole prompt is saved (trim 0). The tool declaration and the effort
     // line come before the first <|message_user|>: that head gets its own snapshot.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

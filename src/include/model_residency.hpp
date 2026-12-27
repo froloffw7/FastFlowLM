@@ -7,8 +7,66 @@
 #include <string_view>
 
 namespace flm::residency {
+struct SettingsEligibility {
+    int max_loaded_models = 1;
+    bool builtin_frontend = false;
+    bool builtin_backend = false;
+    bool has_device = false;
+    long long effective_ctx = 0;
+    long long default_ctx = 0;
+    int prefix_slots = -1;
+    int prefix_cache_mb = -1;
+    int prefix_min_gain = -1;
+    int prefix_min_boundary = -1;
+    int prefill_chunk_len_arg = -1;
+};
+
+constexpr bool settings_calibrated(const SettingsEligibility& s) {
+    return s.max_loaded_models == 2 && s.builtin_frontend && s.builtin_backend && s.has_device &&
+           s.effective_ctx > 0 && s.default_ctx > 0 && s.effective_ctx <= s.default_ctx &&
+           s.prefix_slots == -1 && s.prefix_cache_mb == -1 && s.prefix_min_gain == -1 &&
+           s.prefix_min_boundary == -1 &&
+           s.prefill_chunk_len_arg == -1;
+}
+
+// Keep co-residency restricted to verified pairs: empty group matches WP-42 Qwen3.5 pairs;
+// named groups (e.g. "gemma3") prevent unverified cross-family combinations.
+constexpr bool peers_compatible(std::string_view incoming_group, std::string_view peer_group) {
+    return (incoming_group.empty() && peer_group.empty()) || incoming_group == peer_group;
+}
+
 constexpr std::size_t slot_for(int limit, std::string_view device) {
     return limit == 2 && device == "gpu" ? 1 : 0;
+}
+
+// Linux host memory, from the text of /proc/meminfo. MemAvailable is the kernel's estimate
+// of what can be handed out without swapping. Swap is left out on purpose: Windows pairs
+// physical memory with the commit limit, but Linux has no limit the kernel enforces that way,
+// and a small or absent swap file would otherwise cap or zero the reading.
+// Returns 0 (no measurement) if the field is missing or malformed.
+constexpr std::uint64_t mem_available_mib(std::string_view meminfo) {
+    constexpr std::string_view key = "MemAvailable:";
+    while (!meminfo.empty()) {
+        const auto eol = meminfo.find('\n');
+        const auto line = meminfo.substr(0, eol);
+        meminfo = eol == std::string_view::npos ? std::string_view{} : meminfo.substr(eol + 1);
+        if (line.substr(0, key.size()) != key) continue;
+        auto rest = line.substr(key.size());
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        std::uint64_t kib = 0;
+        std::size_t digits = 0;
+        while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') {
+            const auto digit = static_cast<std::uint64_t>(rest[digits] - '0');
+            if (kib > (UINT64_MAX - digit) / 10) return 0;
+            kib = kib * 10 + digit;
+            ++digits;
+        }
+        rest.remove_prefix(digits);
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        if (!digits || rest != "kB") return 0;
+        return kib >> 10;
+    }
+    return 0;
 }
 
 // An unknown device/provider has no calibrated peak and must load alone.
@@ -22,13 +80,114 @@ constexpr const char* fallback_reason(std::uint64_t available_mib, std::uint64_t
     return nullptr;
 }
 
-// Only a typed allocation failure justifies evicting a healthy peer. The failing
-// attempt's local frontend has already unwound before we enter the handler.
+enum class EvictionAction : std::uint8_t {
+    AllowDirect = 0,
+    AllowWithSpill,
+    Block,
+};
+
+enum class EvictionBlockReason : std::uint8_t {
+    None = 0,
+    HotContext,
+};
+
+struct EvictionPolicy {
+    std::size_t hot_context_protect_tokens = 32768;
+    std::uint64_t hot_context_idle_ttl_s = 3600;
+    bool allow_spill = true; // a resident whose cache can be saved may be unloaded while it is protected
+};
+
+struct ResidentState {
+    std::string_view tag;
+    std::size_t hot_context_tokens = 0;
+    std::uint64_t idle_seconds = 0;
+    bool can_spill = false;
+};
+
+struct EvictionDecision {
+    EvictionAction action = EvictionAction::AllowDirect;
+    EvictionBlockReason reason = EvictionBlockReason::None;
+    std::uint64_t retry_after_s = 0;
+};
+
+constexpr EvictionDecision evaluate_eviction(const ResidentState& r,
+                                             const EvictionPolicy& p) noexcept {
+    if (p.hot_context_protect_tokens == 0 ||
+        r.hot_context_tokens < p.hot_context_protect_tokens) {
+        return {EvictionAction::AllowDirect, EvictionBlockReason::None, 0};
+    }
+    if (r.idle_seconds >= p.hot_context_idle_ttl_s) {
+        return {EvictionAction::AllowDirect, EvictionBlockReason::None, 0};
+    }
+    if (r.can_spill && p.allow_spill) {
+        return {EvictionAction::AllowWithSpill, EvictionBlockReason::None, 0};
+    }
+    return {EvictionAction::Block, EvictionBlockReason::HotContext,
+            p.hot_context_idle_ttl_s - r.idle_seconds};
+}
+
+struct SlotSnapshot {
+    bool occupied = false;
+    ResidentState resident{};
+    bool calibrated = false;
+    std::string_view residency_group{};
+    std::uint64_t peak_mib = 0;
+};
+
+struct LoadEvictionPlan {
+    bool blocked = false;
+    bool blocked_by_peer = false;
+    bool evict_peer = false;
+    EvictionDecision decision{};
+};
+
+// Unified non-destructive eviction planner shared by ensure_model_loaded() and
+// collect_route_snapshot(): evaluates both target and peer before any slot is evicted.
+constexpr LoadEvictionPlan plan_load_eviction(const SlotSnapshot& target,
+                                              const SlotSnapshot& peer,
+                                              std::string_view incoming_group,
+                                              std::uint64_t incoming_peak_mib,
+                                              std::uint64_t available_mib,
+                                              const EvictionPolicy& policy) noexcept {
+    LoadEvictionPlan plan{};
+    if (target.occupied) {
+        const auto target_decision = evaluate_eviction(target.resident, policy);
+        if (target_decision.action == EvictionAction::Block) {
+            plan.blocked = true;
+            plan.blocked_by_peer = false;
+            plan.decision = target_decision;
+            return plan;
+        }
+    }
+    if (peer.occupied) {
+        const bool peer_ok = peer.calibrated && peers_compatible(incoming_group, peer.residency_group);
+        std::uint64_t effective_available = available_mib;
+        if (target.occupied && effective_available > 0) {
+            effective_available = (effective_available > UINT64_MAX - target.peak_mib)
+                ? UINT64_MAX
+                : (effective_available + target.peak_mib);
+        }
+        if (fallback_reason(effective_available, incoming_peak_mib, peer_ok) != nullptr) {
+            plan.evict_peer = true;
+            const auto peer_decision = evaluate_eviction(peer.resident, policy);
+            if (peer_decision.action == EvictionAction::Block) {
+                plan.blocked = true;
+                plan.blocked_by_peer = true;
+                plan.decision = peer_decision;
+                return plan;
+            }
+        }
+    }
+    return plan;
+}
+
+// Only a typed allocation failure justifies evicting a healthy, evictable peer.
+// Callers pass has_evictable_peer = (peer != nullptr && peer is not eviction-blocked).
 template<class Load, class Evict>
-auto load_with_peer_retry(Load load, bool has_peer, Evict evict) {
+auto load_with_peer_retry(Load load, bool has_evictable_peer, Evict evict) {
     try { return load(); }
     catch (const std::bad_alloc&) {
-        if (!has_peer) throw;
+        if (!has_evictable_peer) throw;
     }
     evict();
     return load();

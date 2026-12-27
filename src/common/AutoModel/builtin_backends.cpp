@@ -10,6 +10,7 @@
 #include "AutoModel/model_backend.hpp"
 #include "models/gemma/flm/aie2p/gemma_npu.hpp"
 #include "models/gemma4_12b/flm/aie2p/gemma4_12b_npu.hpp"
+#include "models/gemma4_moe/flm/aie2p/gemma4_moe_npu.hpp"
 #include "models/gemma4e/flm/aie2p/gemma4e_npu.hpp"
 #include "models/gemma4e_dflash/flm/aie2p/gemma4e_dflash.hpp"
 #include "models/gemma4e_dflash_flash/flm/aie2p/gemma4e_dflash_flash.hpp"
@@ -17,6 +18,8 @@
 #include "models/gemma_text/flm/aie2p/gemma_text_npu.hpp"
 #include "models/gpt_oss/flm/aie2p/gpt_oss_npu.hpp"
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
+#include "models/flint/flm/aie2p/flint_npu.hpp"
+#include "models/muse_glimmer/flm/aie2p/muse_glimmer_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
 #include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
 #include "models/lfm2/flm/aie2p/lfm2_npu.hpp"
@@ -29,10 +32,12 @@
 #include "models/minicpm_v_4_7_bf16/flm/aie2p/minicpm_v_4_7_bf16_npu.hpp"
 #include "models/minicpm_v_4_7_q80/flm/aie2p/minicpm_v_4_7_q80_npu.hpp"
 #include "models/nanbeige/flm/aie2p/nanbeige_npu.hpp"
+#include "models/bonsai/flm/aie2p/bonsai_npu.hpp"
 #include "models/phi4/flm/aie2p/phi4_npu.hpp"
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
 #include "models/qwen3/flm/aie2p/qwen3_npu.hpp"
+#include "models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp"
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
 #include "models/qwen3_6_moe/flm/aie2p/qwen3_6_moe_npu.hpp"
 #include "models/qwen3_8mtp/flm/aie2p/qwen3_8mtp_npu.hpp"
@@ -42,12 +47,14 @@
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 #include "models/qwen3vl_flash/flm/aie2p/qwen3vl_flash.hpp"
 #include "models/qwen4_moe/flm/aie2p/qwen4_moe_npu.hpp"
+#include "models/sweep_next_edit/flm/aie2p/sweep_next_edit_npu.hpp"
 
 #if defined(FLM_MINICPM_V_FAKE_ENGINE)
 #include "AutoModel/minicpm_v_q80_fake_engine.hpp"
 #endif
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/hunyuan/core/dev04/hunyuan_core_backend.hpp"
 #include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
 #include "models/llama/core/dev04/llama_core_backend.hpp"
 #include "models/phi4/core/dev04/phi4_core_backend.hpp"
@@ -64,14 +71,17 @@
 namespace flm::backend {
 namespace {
 
+constexpr std::uint32_t kQwen38MtpContextLimit = 16377;
+
 /// \brief register the flm backend for one family
 /// \tparam Engine the concrete engine type
 /// \param registry the registry to populate
 /// \param family the family name, as in details.family
 template <class Engine>
 void RegisterFlm(BackendRegistry& registry, const char* family) {
-    registry.register_backend(family, kFlmBackendId,
-                              flm_factory<Engine>());
+    registry.register_backend(
+        family, kFlmBackendId, flm_factory<Engine>(),
+        make_flm_traits());
 }
 
 }  // namespace
@@ -85,10 +95,13 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_npu>(registry, "qwen3");
     RegisterFlm<qwen3_npu>(registry, "qwen3-it");
     RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
+    RegisterFlm<qwen3_rerank_npu>(registry, "qwen3-reranker");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
+    RegisterFlm<qwen3_5vl_npu>(registry, "ornith1.5");         // Qwen3.5-9B architecture, its own weights
+    RegisterFlm<qwen3_5vl_npu>(registry, "ornith1.5-dflash");  // the same engine; the draft package turns the DFlash drafter on
     RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
@@ -101,10 +114,15 @@ void register_builtin_backends(BackendRegistry& registry) {
     }
 #endif
     RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe");
-    RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
-    RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
+    registry.register_backend("qwen3.8-mtp", kFlmBackendId,
+                              flm_factory<qwen3_8mtp_npu>(),
+                              make_flm_traits(kQwen38MtpContextLimit));
+    registry.register_backend("qwen3.8-dflash2", kFlmBackendId,
+                              flm_factory<qwen3_8mtp_npu>(),
+                              make_flm_traits(kQwen38MtpContextLimit));   // the same engine; the draft package turns the DFlash2 drafter on
 #ifndef FLM_NO_AUDIO
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");
+    RegisterFlm<qwen3_asr_npu>(registry, "qwen3-asr");   // the same engine and kernels: Qwen3-ASR-1.7B, of which r2t2 is a fine-tune
 #endif
     RegisterFlm<gemma_npu>(registry, "gemma3");
     RegisterFlm<gemma_text_npu>(registry, "gemma3-text");
@@ -113,6 +131,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<gemma4e_dflash>(registry, "gemma4e-dflash");
     RegisterFlm<gemma4e_dflash_flash>(registry, "gemma4e-dflash-flash");
     RegisterFlm<gemma4_12b_npu>(registry, "gemma4-12b");
+    RegisterFlm<gemma4_moe_npu>(registry, "gemma4-moe");
     RegisterFlm<hunyuan_npu>(registry, "hunyuan");
     RegisterFlm<hy_mem_npu>(registry, "hy-memory");
     RegisterFlm<inkling2_npu>(registry, "inkling-2");
@@ -123,10 +142,15 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm3_npu>(registry, "lfm3");
     RegisterFlm<lfm3_npu>(registry, "lfm3-dspark");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
+    RegisterFlm<flint_npu>(registry, "flint1.1");
+    RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5");
+    RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
+    RegisterFlm<bonsai_npu>(registry, "bonsai");
     RegisterFlm<phi4_npu>(registry, "phi4");
+    RegisterFlm<sweep_next_edit_npu>(registry, "sweep-next-edit");
 
 #if defined(FLM_ENABLE_CORE)
     registry.register_backend("gemma4e", flm::backend::kCoreBackendId,
@@ -156,6 +180,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("lfm2", flm::backend::kCoreBackendId,
                               flm::lfm2::core_factory(),
                               flm::lfm2::core_traits());
+    registry.register_backend("hunyuan", flm::backend::kCoreBackendId,
+                              flm::hunyuan::core_factory(),
+                              flm::hunyuan::core_traits());
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
     registry.register_backend("qwen3.5", flm::backend::kOgaHipepBackendId,

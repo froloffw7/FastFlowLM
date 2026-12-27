@@ -132,9 +132,10 @@ public:
     unsigned short listening_port() const { return port; }
     void set_io_threads(size_t num_threads) { io_thread_count_ = num_threads; }
     void set_npu_queue_length(size_t q_len) { npu_request_coordinator_.set_capacity(q_len); }
-    void set_chat_classifier(std::function<AcceleratorRequestCoordinator::Target(const json&)> classify) {
-        classify_chat_ = std::move(classify);
-    }
+    /// The device a chat request (Chat Completions, Messages or Responses) may take on its own.
+    /// `backend_field`: whether its protocol has the `backend` field; the other two ignore or refuse it.
+    using ChatClassifier = std::function<AcceleratorRequestCoordinator::Target(const json& body, bool backend_field)>;
+    void set_chat_classifier(ChatClassifier classify) { classify_chat_ = std::move(classify); }
     /// \brief FLM_MINICPM_V_BATCH: chats that may share the NPU with each other (a batch) get a shared lease and run
     ///        on their own pool of `threads`, which holds `slots` requests at once; the rest keep exclusive turns
     void set_chat_batch(std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> classify,
@@ -152,8 +153,16 @@ public:
         bool batched = false;  ///< holds a shared lease (set_chat_batch)
         bool auto_routed = false;
         bool preflighted = false;
+        std::string route_path;
         std::string routed_rule;
+        std::string warning_header;
         std::string effort_param;
+        int thinking_budget = 0;
+        bool show_local_thinking = true;
+        bool wire_stream = false;
+        /// An auto request only: run again on an exclusive turn, it replaces the choice made before the wait when
+        /// that model is not loaded. Returns the refusal to send when no model is left to choose.
+        std::function<std::optional<json>()> choose_again;
     };
     // Prepare a chat request before admission. Invokes `done(early_error, is_async)` either
     // synchronously (is_async=false, returns false) or asynchronously on turn_workers_
@@ -243,7 +252,7 @@ private:
     std::map<HttpSession*, std::weak_ptr<HttpSession>> sessions_;
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
-    std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
+    ChatClassifier classify_chat_;
     std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> batch_chat_;
     ChatPrepare prepare_chat_;
     // Friend declaration for HttpSession to access private members
@@ -263,6 +272,17 @@ public:
     void set_cancellation_token(std::shared_ptr<CancellationToken> token);
     /// Request-local routing rule header (`x-flm-route`), emitted on HTTP 200 non-preflight /v1 replies only.
     void set_route_header(std::string rule) { route_header_ = std::move(rule); }
+    /// Request-local soft-degradation warning header (`x-flm-warning`), sanitized and emitted on HTTP 200 non-preflight /v1 replies only.
+    void set_warning_header(std::string warning) {
+        std::string clean;
+        clean.reserve(std::min<size_t>(warning.size(), 256));
+        for (unsigned char ch : warning) {
+            if (clean.size() >= 256) break;
+            if (ch >= 0x20 && ch <= 0x7E) clean.push_back(static_cast<char>(ch));
+            else if (ch == '\t') clean.push_back(' ');
+        }
+        warning_header_ = std::move(clean);
+    }
     using ChatRequest = WebServer::ChatRequestState;
     ChatRequest chat_request;
     bool is_streaming() const noexcept { return is_streaming_.load(); }
@@ -320,8 +340,10 @@ private:
     std::shared_ptr<CancellationToken> cancellation_token_;
     ///@brief whether this session's slot in active_connections_ was already released
     std::atomic<bool> connection_released_{false};
-    ///@brief request-local x-flm-route value for routed Chat Completions success
+    ///@brief request-local x-flm-route value for routed /v1 success
     std::string route_header_;
+    ///@brief request-local x-flm-warning value for Tier-1 soft degradation on routed /v1 success
+    std::string warning_header_;
     /// Whether the current request may leave the connection open; only ever cleared while it runs.
     std::atomic<bool> keep_alive_{false};
     unsigned requests_ = 0;  // read on this connection; strand-only, stable while a handler runs

@@ -187,10 +187,15 @@ void inkling2_prefill::prewarm(int T) {
 
 void inkling2_prefill::reserve(buffer<bf16>& b, size_t n) {
     if (b.size() >= n) return;
-    // HRX buffer allocation/release is stream-ordered on the shared runtime stream; serialize it with the NPU
-    // runs (the split halves pack and resize their lane buffers while the other half runs attention).
+#if defined(FLM_USE_HRX)
+    // HRX allocates every BO on the process-wide stream (hrx_buffer_allocate(rt().stream, ...)) that also
+    // dispatches and waits for the NPU runs; serialize against the other lane's runs so the two threads do not
+    // race on the stream's timeline semaphore (#1692).
     std::lock_guard<inkling2_npu_mutex> npu_lock(this->npu_mu);
     std::lock_guard<std::mutex> lock(this->alloc_mu);
+#else
+    std::lock_guard<std::mutex> lock(this->alloc_mu);
+#endif
     if (b.size() >= n) return;
     b = this->npu->create_bo_buffer<bf16>(n);
 }

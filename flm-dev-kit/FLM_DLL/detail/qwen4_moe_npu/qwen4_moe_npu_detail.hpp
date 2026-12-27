@@ -16,6 +16,7 @@
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_image.hpp"
+#include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_prefill.hpp"
 #include "qwen4_moe_verify.hpp"
 #include "speculate/dflash2_draft.hpp"
@@ -54,6 +55,7 @@ public:
 
 private:
     void loop() {
+        pin_part(0);   // part 0 of the pool's jobs is this thread's (qwen4_moe_pool.hpp)
         std::unique_lock<std::mutex> l(this->m);
         for (;;) {
             this->cv.wait(l, [this] { return this->quit || this->job; });
@@ -110,6 +112,9 @@ struct qwen4_moe_npu::Impl {
     std::unique_ptr<q4m::npu_prefill> pre;
     // the verify of a speculative block (8 rows) on verify.xclbin: built with the drafter, on the decode's buffers
     std::unique_ptr<q4m::npu_verify8> ver;
+    // the times the backends may still be made again after an NPU run that did not complete (Q4M_NPU_REBUILDS,
+    // default 2, in a row: a pass that completes on the NPU gives them all back; -1: not read yet)
+    int rebuilds_left = -1;
     // the vision tower (null: a text-only package); the image rows of the whole sequence, for a host replay
     std::unique_ptr<Qwen4_MOEVLImageEncoder> vision;
     std::vector<q4m::u16> seq_rows;   // [image tokens so far][D] bf16
@@ -160,8 +165,11 @@ struct qwen4_moe_npu::Impl {
     void make_backends();
     /// \brief the host takes every product from now on
     void drop_backends(const std::string& why);
-    /// \brief model.run() of n tokens into logits_f32 on the compute thread. An NPU run that does not complete moves
-    ///        the engine to the host, which replays the context and runs the tokens again.
+    /// \brief an NPU run did not complete (why): the backends (and the verify) are made again on new hw contexts while
+    ///        rebuilds are left; false: they could not be, and the host takes every product from now on
+    bool rebuild_backends(const std::string& why);
+    /// \brief model.run() of n tokens into logits_f32 on the compute thread. An NPU run that does not complete makes
+    ///        the backends again (the host takes over when it cannot), which replay the context and run the tokens again.
     /// \param pos null (text positions) or [n][3] M-RoPE positions; rows: the image tokens' rows, appended to seq_rows;
     ///        next: the next text position after these tokens (-1: the last one's + 1)
     void run(const int* ids, int n, const int* pos = nullptr, const std::vector<q4m::u16>& rows = {}, int next = -1);

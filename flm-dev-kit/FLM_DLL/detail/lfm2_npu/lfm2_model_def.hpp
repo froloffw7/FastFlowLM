@@ -9,6 +9,7 @@
 #include "weight_desc.hpp"
 #include "modules/mha.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
+#include "lfm2_acc16.hpp"
 
 /// @brief Weight descriptors of one lfm2 block.
 /// @note  lfm2 interleaves two kinds of block: attention blocks and short
@@ -101,10 +102,21 @@ struct lfm2_desc {
     uint32_t num_kv_heads = 0;
     uint32_t intermediate_size = 0;
     uint32_t vocab_size = 0;
+    /// @brief the lm_head kernel writes whole D-wide rounds, so its matrix and
+    ///        logits are padded to a multiple of D.
+    uint32_t vocab_padded = 0;
+    /// @brief the 128000-word lm_head is a true Q4_1 (w = u * scale + min); the
+    ///        65536-word ones have no min. Matches the kernel's LM_HEAD_HAS_MIN.
+    bool lm_head_has_min = false;
+    /// @brief layer weights and lm_head are held as Q4_K blocks, one copy for decode and prefill:
+    ///        LFM2.5-2.6B, whose layer.xclbin (MODEL_TYPE LFM_2_5_2_6B) reads them.
+    bool q4k = false;
 
-    /// @brief RoPE table, attention-layer positions and the minimum context,
-    ///        all picked by intermediate size.
+    /// @brief RoPE table, attention-layer positions and the minimum context.
+    ///        The last two are picked by intermediate size.
     const f32* inv_freq = nullptr;
+    /// @brief holds the RoPE table of a checkpoint whose theta is not 1e6.
+    std::vector<f32> inv_freq_custom;
     const int* attn_layer_idxs = nullptr;
     int total_attn_layers = 0;
     mha_type_t mha_type = mha_d64_q4;
@@ -164,10 +176,14 @@ struct lfm2_desc {
         DV = DH * num_kv_heads;
         intermediate_size = config.get("intermediate_size");
         vocab_size = config.get("vocab_size");
+        vocab_padded = (vocab_size + D - 1) / D * D;
+        lm_head_has_min = vocab_size == 128000;
+        q4k = lm_head_has_min && intermediate_size == 10752;
+        const flm_dtype_t qtype = q4k ? flm_q4k : flm_q41;
 
-        // The RoPE table, the attention-layer positions and the minimum context
-        // are all keyed off the intermediate size, which is what distinguishes
-        // the 1.2B and 2.6B checkpoints from each other.
+        // The attention-layer positions and the minimum context are keyed off
+        // the intermediate size, which is what distinguishes the 1.2B and 2.6B
+        // checkpoints from each other.
         if (intermediate_size == 8192) {
             inv_freq = inv_freq_1_2b;
             attn_layer_idxs = lfm2_1_2b_attn_layer_idxs;
@@ -182,6 +198,16 @@ struct lfm2_desc {
         }
         else {
             throw std::runtime_error("Unsupported intermediate size: " + std::to_string(intermediate_size));
+        }
+
+        // The tables above are for theta = 1e6; LFM2.5-2.6B uses 1e7.
+        const f32 rope_theta = config.get<f32>("rope_theta", 1e6f);
+        if (rope_theta != 1e6f) {
+            inv_freq_custom.resize(DH / 2);
+            for (uint32_t j = 0; j < DH / 2; j++) {
+                inv_freq_custom[j] = (f32)std::pow((double)rope_theta, -2.0 * j / DH);
+            }
+            inv_freq = inv_freq_custom.data();
         }
 
         // o_proj and shortconv.out_proj must be the same shape for them to share
@@ -205,7 +231,7 @@ struct lfm2_desc {
         std::cout << "==============================================" << std::endl;
         )
 
-        lm_head = weight_desc_t(flm_q41, {D, vocab_size}, "lm_head.weight");
+        lm_head = weight_desc_t(qtype, {D, vocab_padded}, "lm_head.weight");
         final_norm = weight_desc_t(flm_bf16, {D}, "model.norm.weight");
         // both own their buffer outright, so their offset is trivially 0
         lm_head.indp();
@@ -215,8 +241,8 @@ struct lfm2_desc {
 
         // Slot 0 and slot 1 of the shared layout. They are not weights of their
         // own; they only reserve the space that the two layer kinds overlay.
-        weight_desc_t slot0(flm_q41, {D, (int64_t)get_slot0_out_dim()}, "<slot0>");
-        weight_desc_t slot1(flm_q41, {D, D}, "<slot1>");
+        weight_desc_t slot0(qtype, {D, (int64_t)get_slot0_out_dim()}, "<slot0>");
+        weight_desc_t slot1(qtype, {D, D}, "<slot1>");
 
         weight_container proj_weights_helper;
         weight_container rms_weights_helper;
@@ -227,15 +253,15 @@ struct lfm2_desc {
             auto layer = std::make_unique<lfm2_layer_weight_def>();
             layer->is_attn = is_attn_layer(i);
 
-            layer->attn_q = weight_desc_t(flm_q41, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
-            layer->attn_k = weight_desc_t(flm_q41, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
-            layer->attn_v = weight_desc_t(flm_q41, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
-            layer->conv_in = weight_desc_t(flm_q41, {D, (int64_t)get_slot0_out_dim()}, "model.layers.%d.shortconv.in_proj.weight");
-            layer->attn_output = weight_desc_t(flm_q41, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
-            layer->conv_out = weight_desc_t(flm_q41, {D, D}, "model.layers.%d.shortconv.out_proj.weight");
-            layer->ffn_up = weight_desc_t(flm_q41, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
-            layer->ffn_gate = weight_desc_t(flm_q41, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
-            layer->ffn_down = weight_desc_t(flm_q41, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
+            layer->attn_q = weight_desc_t(qtype, {D, DQ}, "model.layers.%d.self_attn.q_proj.weight");
+            layer->attn_k = weight_desc_t(qtype, {D, DK}, "model.layers.%d.self_attn.k_proj.weight");
+            layer->attn_v = weight_desc_t(qtype, {D, DV}, "model.layers.%d.self_attn.v_proj.weight");
+            layer->conv_in = weight_desc_t(qtype, {D, (int64_t)get_slot0_out_dim()}, "model.layers.%d.shortconv.in_proj.weight");
+            layer->attn_output = weight_desc_t(qtype, {DQ, D}, "model.layers.%d.self_attn.o_proj.weight");
+            layer->conv_out = weight_desc_t(qtype, {D, D}, "model.layers.%d.shortconv.out_proj.weight");
+            layer->ffn_up = weight_desc_t(qtype, {D, intermediate_size}, "model.layers.%d.mlp.up_proj.weight");
+            layer->ffn_gate = weight_desc_t(qtype, {D, intermediate_size}, "model.layers.%d.mlp.gate_proj.weight");
+            layer->ffn_down = weight_desc_t(qtype, {intermediate_size, D}, "model.layers.%d.mlp.down_proj.weight");
             layer->input_layer_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.input_layernorm.weight");
             layer->post_attntion_norm = weight_desc_t(flm_bf16, {D}, "model.layers.%d.post_attention_layernorm.weight");
             layer->rope_table = weight_desc_t(flm_bf16, {DH}, "<rope>");
@@ -332,6 +358,23 @@ struct lfm2_desc {
         }
     }
 
+    /// @brief One quantized tensor of the file, in the blocks the kernels read: as it is (Q4_1),
+    ///        or for a q4k model converted to Q4_K block for block.
+    void load_quantized(Q4NX& q4nx, const std::string& name, buffer<u8>& out,
+                        bool (*convert)(const uint8_t*, uint8_t*) = lfm2_acc16::repack_block) {
+        if (!q4k) {
+            q4nx.load_weights(out, name);
+            return;
+        }
+        buffer<u8> file;
+        q4nx.load_weights(file, name);
+        const size_t blocks = file.size() / lfm2_acc16::Q41_BLOCK_BYTES;
+        out.resize(blocks * lfm2_acc16::Q4K_BLOCK_BYTES);
+        if (!lfm2_acc16::to_q4k(file.data(), out.data(), blocks, convert)) {
+            throw std::runtime_error(name + ": its zero points do not fit the Q4_K blocks of this model's kernels");
+        }
+    }
+
     /// @brief Loads the up/gate band, interleaved one UP_GATE_OUTDIM_REORDER
     ///        slice at a time, and then the down projection.
     void load_mlp_weights(int layer_idx, Q4NX& q4nx, u8* w_ptr_begin, buffer<u8>& proj_weights) {
@@ -343,8 +386,8 @@ struct lfm2_desc {
             u8* w_ptr = w_ptr_begin + desc_up.offset;
             buffer<u8> w_up;
             buffer<u8> w_gate;
-            q4nx.load_weights(w_up, desc_up.format_name(layer_idx));
-            q4nx.load_weights(w_gate, desc_gate.format_name(layer_idx));
+            load_quantized(q4nx, desc_up.format_name(layer_idx), w_up);
+            load_quantized(q4nx, desc_gate.format_name(layer_idx), w_gate);
 
             assert(desc_up.shape[1] % UP_GATE_OUTDIM_REORDER == 0);
             assert(desc_gate.shape[1] % UP_GATE_OUTDIM_REORDER == 0);
@@ -367,7 +410,7 @@ struct lfm2_desc {
             weight_desc_t& desc = _weight_desc.ffn_down;
             u8* w_ptr = w_ptr_begin + desc.offset;
             buffer<u8> w_down;
-            q4nx.load_weights(w_down, desc.format_name(layer_idx));
+            load_quantized(q4nx, desc.format_name(layer_idx), w_down);
             assert(w_ptr + desc.get_size() <= proj_weights.end());
             reorder_cpy(w_ptr, w_down, intermediate_size, desc.dtype);
             desc.load();
@@ -386,9 +429,9 @@ struct lfm2_desc {
             buffer<u8> w_q;
             buffer<u8> w_k;
             buffer<u8> w_v;
-            q4nx.load_weights(w_q, desc_q.format_name(layer_idx));
-            q4nx.load_weights(w_k, desc_k.format_name(layer_idx));
-            q4nx.load_weights(w_v, desc_v.format_name(layer_idx));
+            load_quantized(q4nx, desc_q.format_name(layer_idx), w_q);
+            load_quantized(q4nx, desc_k.format_name(layer_idx), w_k);
+            load_quantized(q4nx, desc_v.format_name(layer_idx), w_v);
             LOG_VERBOSE(1, "Copying qkv weights to buffer");
             reorder_cpy(w_ptr_begin + desc_q.offset, w_q, D, desc_q.dtype);
             reorder_cpy(w_ptr_begin + desc_k.offset, w_k, D, desc_k.dtype);
@@ -401,7 +444,7 @@ struct lfm2_desc {
             LOG_VERBOSE(1, "Loading o weights");
             weight_desc_t& desc = _weight_desc.attn_output;
             buffer<u8> w_o;
-            q4nx.load_weights(w_o, desc.format_name(layer_idx));
+            load_quantized(q4nx, desc.format_name(layer_idx), w_o);
             reorder_cpy(w_ptr_begin + desc.offset, w_o, D, desc.dtype);
             desc.load();
         }
@@ -419,8 +462,8 @@ struct lfm2_desc {
             weight_desc_t& desc_out = _weight_desc.conv_out;
             buffer<u8> w_in;
             buffer<u8> w_out;
-            q4nx.load_weights(w_in, desc_in.format_name(layer_idx));
-            q4nx.load_weights(w_out, desc_out.format_name(layer_idx));
+            load_quantized(q4nx, desc_in.format_name(layer_idx), w_in);
+            load_quantized(q4nx, desc_out.format_name(layer_idx), w_out);
             reorder_cpy(w_ptr_begin + desc_in.offset, w_in, D, desc_in.dtype);
             reorder_cpy(w_ptr_begin + desc_out.offset, w_out, D, desc_out.dtype);
             desc_in.load();
@@ -517,6 +560,30 @@ struct lfm2_desc {
         }
     }
 
+    /// @brief Rewrites a true Q4_1 lm_head for the matvec kernel, which reads
+    ///        signed nibbles s = u - 8 and adds min' * sum(x) per 32-column
+    ///        group, so min' = min + 8 * scale. `dst` is zero-filled and padded,
+    ///        and the padded rows stay zero.
+    void lm_head_to_signed(buffer<u8>& dst, const buffer<u8>& src) {
+        constexpr int GROUPS = 8 * 32;  // 32 rows x 8 column groups per block
+        constexpr size_t BF16_BYTES = GROUPS * sizeof(bf16);
+        const size_t block_bytes = get_quantization_byte_size(QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, lm_head.dtype);
+        assert(src.size() <= dst.size());
+        memcpy(dst.data(), src.data(), src.size());
+
+        for (size_t offset = 0; offset < src.size(); offset += block_bytes) {
+            u8* block = dst.data() + offset;
+            bf16* scales = (bf16*)block;
+            bf16* mins = (bf16*)(block + BF16_BYTES);
+            for (int i = 0; i < GROUPS; i++) {
+                mins[i] = (bf16)((f32)mins[i] + 8.0f * (f32)scales[i]);
+            }
+            for (size_t i = 2 * BF16_BYTES; i < block_bytes; i++) {
+                block[i] ^= 0x88;  // flip the top bit of both nibbles: u -> u - 8
+            }
+        }
+    }
+
     /// @brief Loads the output projection and the final norm.
     void load_head_weights(Q4NX& q4nx, buffer<u8>& lm_head_weights, buffer<bf16>& final_rms_weight) {
         {
@@ -530,8 +597,18 @@ struct lfm2_desc {
         {
             LOG_VERBOSE(1, "Loading lm_head weights");
             buffer<u8> w_lm_head;
-            q4nx.load_weights(w_lm_head, lm_head.name);
-            reorder_cpy(lm_head_weights.data(), w_lm_head, D, lm_head.dtype);
+            load_quantized(q4nx, lm_head.name, w_lm_head, lfm2_acc16::requantize_block);
+            if (q4k) {
+                memset(lm_head_weights.data(), 0, lm_head_weights.size());   // the padded rows
+            }
+            if (lm_head_has_min && !q4k) {
+                buffer<u8> w_signed(lm_head.get_size());
+                lm_head_to_signed(w_signed, w_lm_head);
+                reorder_cpy(lm_head_weights.data(), w_signed, D, lm_head.dtype);
+            }
+            else {
+                reorder_cpy(lm_head_weights.data(), w_lm_head, D, lm_head.dtype);
+            }
             lm_head_weights.sync_to_device();
             lm_head.load();
         }

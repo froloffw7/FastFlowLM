@@ -9,20 +9,26 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <mutex>
+#include "model_residency.hpp"
 
 #include "AutoModel/all_models.hpp"
 #ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
 #include "cohere_asr/modeling_cohere_asr.hpp"
+#include "parakeet_tdt/modeling_parakeet_tdt.hpp"
+#include "qwen3_tts/modeling_qwen3_tts.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
+class Qwen3_Reranker;
 #include "model_list.hpp"
 #include "chat/chat_parser.hpp"
 #include "chat/chat_stream.hpp"
 #include "program_args.hpp"
+#include "model_residency.hpp"
 
 
 #include "model_downloader.hpp"
@@ -32,6 +38,7 @@
 #include <functional>
 #include "prompt_cache.hpp"
 #include "accelerator_queue.hpp"
+#include "kv_spill.hpp"
 #include "route/auto_route.hpp"
 
 using json = nlohmann::ordered_json;
@@ -69,6 +76,10 @@ public:
                           std::function<void(const json&)> send_response,
                           EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
+
+    void handle_rerank(const json& request,
+                       std::function<void(const json&)> send_response,
+                       std::function<bool()> cancelled = [] { return false; });
     
 
     void handle_models(const json& request,
@@ -120,17 +131,38 @@ public:
     static std::vector<std::string> validate_auto_model_config(const model_list& models,
                                                                const program_args_t& args,
                                                                int effective_ctx_length);
-    /// Pre-admission auto-routing hook for POST /v1/chat/completions (only active for exact model "auto").
-    /// Returns true if an optional d3 decision turn was posted asynchronously on turn_workers_.
-    bool prepare_auto_chat_route(json& body, bool& auto_routed, bool& preflighted,
-                                 std::string& routed_rule, std::string& effort_param,
-                                 const std::shared_ptr<CancellationToken>& cancellation_token,
-                                 std::function<void(std::optional<json>, bool)> done);
+    /// What the first auto choice learned from the decision model, kept for a second choice.
+    struct AutoDecision {
+        std::optional<flm::route::DecisionAnswer> answer;
+        std::string fallback_reason;
+    };
+    /// Pre-admission auto-routing hook for POST /v1/chat/completions, /v1/messages, and /v1/responses
+    /// (only active for exact model "auto"). Returns true if an optional d3 decision turn was posted
+    /// asynchronously on turn_workers_.
+    struct AutoPrepareState {
+        json& body;
+        const std::string& route_path;
+        bool& auto_routed;
+        bool& preflighted;
+        std::string& routed_rule;
+        std::string& warning_header;
+        std::string& effort_param;
+        bool& wire_stream;
+        bool& show_local_thinking;
+        int& thinking_budget;
+        std::function<std::optional<json>()>& choose_again;
+    };
+    /// \param earlier set for a second choice (state.choose_again), which does not ask the decision model again
+    bool prepare_auto_request(AutoPrepareState state,
+                              const std::shared_ptr<CancellationToken>& cancellation_token,
+                              std::function<void(std::optional<json>, bool)> done,
+                              const AutoDecision* earlier = nullptr);
     /// POST /v1/route: side-effect-free routing preview (no chat lease, load, or generation).
     void handle_openai_route(const json& request, std::function<void(const json&)> send_response,
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
     /// Called under admission, outside an exclusive turn. Inspects published records only.
-    Target warm_chat_target(const json& request);
+    /// `backend_field`: whether the request's protocol has the `backend` field; if not, it must not choose the device.
+    Target warm_chat_target(const json& request, bool backend_field);
     /// \brief FLM_MINICPM_V_BATCH: slots asked for (>= 2 turns the batch path on)
     static int minicpm_v_batch_slots();
     /// \brief FLM_MINICPM_V_BATCH: the device a chat may share with other batched chats, or none (it then takes an
@@ -144,22 +176,37 @@ public:
                                       bool auto_routed = false,
                                       bool preflighted = false,
                                       const std::string& preflight_effort_param = "",
-                                      const std::string& routed_rule = "",
-                                      std::function<void(const std::string&)> set_route_header = nullptr,
+                                      std::function<void()> on_before_begin = nullptr,
                                       bool batched = false);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
-                                   std::shared_ptr<CancellationToken> cancellation_token);
+                                   std::shared_ptr<CancellationToken> cancellation_token,
+                                   Target target = Target::exclusive,
+                                   bool auto_routed = false,
+                                   std::function<void()> on_before_begin = nullptr,
+                                   bool wire_stream = false,
+                                   bool show_local_thinking = true,
+                                   int thinking_budget = 0);
     void handle_openai_responses(const json& request, std::function<void(const json&)> send_response,
                                 StreamResponseCallback send_streaming_response,
-                                std::shared_ptr<CancellationToken> cancellation_token);
+                                std::shared_ptr<CancellationToken> cancellation_token,
+                                Target target = Target::exclusive,
+                                bool auto_routed = false,
+                                std::function<void()> on_before_begin = nullptr);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+    /// \brief POST /v1/audio/speech on the served text-to-speech model (speech_handler.cpp)
+    void handle_openai_audio_speech(const json& request, std::function<void(const json&)> send_response,
+                                    StreamResponseCallback send_streaming_response,
+                                    std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 #ifndef FLM_NO_AUDIO
-    /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
-    void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2/v3:...):
+    ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
+    template <class Asr>
+    void handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
+                                     const std::string& response_format, bool stream,
                                      std::function<void(const json&)> send_response,
                                      StreamResponseCallback send_streaming_response,
                                      std::shared_ptr<CancellationToken> cancellation_token);
@@ -182,7 +229,14 @@ private:
         std::mutex mutex; // the private tokenizer and template have mutable working storage
         std::unique_ptr<AutoModel> renderer;
         std::unique_ptr<Tokenizer> tokenizer;
-        bool default_think;
+        bool default_think = false;
+        bool public_diagnostics = false;
+        bool positional_tool_results = false;
+        bool active_tool_reasoning = false;
+        std::string backend_id;
+        long long max_length = 0;
+        long long decode_cap = 0;
+        bool has_backend_decode_cap = false;
     };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
@@ -194,6 +248,14 @@ private:
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
         bool calibrated = false;
+        std::string residency_group;
+        std::uint64_t peak_mib = 0;
+        std::string device_class;
+        std::atomic<std::size_t> hot_context_tokens{0};
+        std::atomic<bool> can_spill{false};
+        std::atomic<std::int64_t> last_used_ns{0};
+        /// \brief --kv-spill-dir: what the model's spill file is for (tag, backend, context length, FLM version); empty = no spill
+        std::string spill_identity;
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
@@ -201,21 +263,59 @@ private:
         std::mutex batch_mutex;
         std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
     };
+    /// \param allow_pull false only for an auto-routed request, which also follows auto_eviction_policy_
+    /// \param keep_peer fail instead of unloading the other device's model to make room (`flm serve A B`)
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
                              bool allow_pull = true, int* refusal_status = nullptr,
-                             bool promote_default = true);
+                             bool promote_default = true, bool keep_peer = false);
+    /// \brief `flm serve A B`: load both, or throw the reason one of them cannot stay loaded
+    void load_both_models(const std::string& default_tag, const std::string& second_tag);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
-    std::optional<json> generation_model_error(const std::string& model_tag);
-    std::optional<json> chat_model_error(const std::string& model_tag);
+    struct ResidencyStatsGuard {
+        RestHandler* self = nullptr;
+        ChatModel* chat = nullptr;
+        bool touched = false;
+        bool skip_engine_read = false;
+        ~ResidencyStatsGuard() {
+            if (self && chat) self->refresh_residency_stats(*chat, touched, skip_engine_read);
+        }
+    };
+    void refresh_residency_stats(ChatModel& chat, bool touch_activity = true,
+                                 bool skip_engine_read = false);
+    flm::residency::SlotSnapshot make_slot_snapshot(const ChatModel* chat,
+                                                    std::chrono::steady_clock::time_point now) const;
+    std::uint64_t calibrated_peak_mib(const json& info, const std::string& family,
+                                      const flm::backend::BackendSelection& sel,
+                                      std::string_view device_class,
+                                      long long effective_ctx) const;
+    flm::residency::EvictionDecision check_slot_eviction(const ChatModel& chat,
+                                                         std::chrono::steady_clock::time_point now,
+                                                         const flm::residency::EvictionPolicy& policy) const;
+    /// \brief whether a slot holds the model (and backend) this chat body names
+    /// \param backend_field whether this route reads the body's `backend` (only Chat Completions does)
+    bool chat_is_loaded(const json& body, bool backend_field);
+    static std::string format_eviction_refusal(std::string_view resident_tag,
+                                               std::size_t resident_tokens,
+                                               std::string_view requested_tag,
+                                               const flm::residency::EvictionDecision& decision,
+                                               const flm::residency::EvictionPolicy& policy);
+    std::optional<json> generation_model_error(const std::string& model_tag, bool supports_auto_hint = false);
+    std::optional<json> chat_model_error(const std::string& model_tag, bool supports_auto_hint = true);
     nlohmann::json build_auto_model_inventory_row();
-    void collect_device_state(flm::route::DeviceState& device_state,
-                              std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+    void collect_device_state(flm::route::DeviceState& device_state);
     void collect_route_snapshot(const std::string& request_backend,
                                 std::vector<flm::route::Candidate>& candidates,
                                 flm::route::DeviceState& device_state,
-                                std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+                                std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out = nullptr,
+                                std::vector<std::string>* excluded_tags_out = nullptr);
+    flm::route::CandidateContextFit evaluate_candidate_context_fit(
+        const std::shared_ptr<DiagnosticFrontend>& diag,
+        const json& request,
+        const json& effective_tools,
+        bool continue_final,
+        const flm::route::RequestSignals& signals) const;
     struct AutoRouteOutcome {
         std::optional<json> error_json;
         flm::route::RequestSignals signals;
@@ -228,11 +328,16 @@ private:
     /// Evaluates auto routing; invokes `on_complete(outcome, is_async)` either synchronously
     /// (returning false) or on turn_workers_ after an exclusive d3 turn (returning true).
     bool evaluate_auto_route(const json& request, const json& effective_tools,
+                             bool continue_final,
                              const std::string& effort_param,
                              const std::shared_ptr<CancellationToken>& cancellation_token,
-                             std::function<void(AutoRouteOutcome, bool)> on_complete);
+                             std::function<void(AutoRouteOutcome, bool)> on_complete,
+                             bool needs_manual_thinking_budget = false,
+                             const AutoDecision* earlier = nullptr);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
+    void ensure_rerank_model_loaded(const std::string& model_tag);
+    void ensure_tts_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
@@ -264,6 +369,7 @@ private:
     std::array<std::unique_ptr<ChatModel>, 2> chat_models;
     std::size_t last_chat = 0;
     int max_loaded_models = 1;
+    flm::residency::SettingsEligibility residency_settings_;
     std::unique_ptr<AutoDecisionModel> decision_engine;
 #ifndef FLM_NO_AUDIO
     std::unique_ptr<Whisper> whisper_engine;
@@ -276,11 +382,24 @@ private:
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;
+    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:... or parakeet-tdt-v3:...): answers every transcription
+    std::unique_ptr<ParakeetASR> parakeet_asr_engine;
+    std::string parakeet_asr_tag;
+    /// \brief the text-to-speech model (flm serve <tts tag>, or --tts <tag> beside the chat model)
+    std::unique_ptr<Qwen3TTS> tts_engine;
 #endif
+    std::string tts_tag;
+    std::mutex tts_mutex;
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
     bool embeddings_enabled = false;
+    /// \brief the served reranking model (flm serve <rerank tag>); rerank_engine views rerank_frontend
+    flm::frontend::FrontendPtr rerank_frontend;
+    Qwen3_Reranker* rerank_engine = nullptr;
+    std::string current_rerank_tag;
+    std::mutex rerank_mutex;
+    bool reranking_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;
@@ -296,10 +415,16 @@ private:
     int chat_context_id;
     int ctx_length;
     int img_pre_resize;
-    /// \brief the --prefix-cache-mb / --prefix-slots / --prefix-min-gain values, -1 when each model's own default is used
+    /// \brief the --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary values, -1 when each model's own default is used
     int prefix_cache_mb = -1;
     int prefix_slots = -1;
     int prefix_min_gain = -1;
+    int prefix_min_boundary = -1;
+    /// \brief --kv-spill-dir / --kv-spill-max-gb: where an unloaded model's prompt snapshots wait for its reload
+    flm::kv_spill::SpillDir kv_spill_;
+    flm::residency::EvictionPolicy eviction_policy_{};
+    /// \brief what an auto-routed request may unload: less than a request that names its model
+    flm::residency::EvictionPolicy auto_eviction_policy_{};
     std::string last_question;
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given

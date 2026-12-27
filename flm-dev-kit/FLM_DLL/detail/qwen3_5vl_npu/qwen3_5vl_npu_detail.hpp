@@ -13,7 +13,7 @@
 #include "utils/avx512_util.hpp"
 #include "embedding_q8_0.hpp"
 
-struct qwen3_5vl_npu::Impl{
+struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     /// @brief constexprs
     static constexpr f32 inv_freq[32] = {
         1.000000000e+00, 6.042963862e-01, 3.651741445e-01, 2.206733972e-01, 1.333521456e-01, 8.058421314e-02, 4.869675264e-02, 2.942727320e-02,
@@ -62,6 +62,8 @@ struct qwen3_5vl_npu::Impl{
     std::vector<buffer<bf16>> beta_proj_cpu;
 
     buffer<bf16> x;
+    /// @brief grow-only host buffer for prefill hidden states (avoids per-request 8+ MB alloc/zero-fault)
+    buffer<bf16> hidden_states_buf;
     /// @brief bf16 token embedding table, used when the checkpoint carries
     ///        model.embed_tokens.weight. Exactly one of these two is non-null.
     std::unique_ptr<Embedding> embedding;
@@ -94,6 +96,14 @@ struct qwen3_5vl_npu::Impl{
 
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
+    npu_app prefill_lm_head;
+#if !defined(FLM_USE_HRX)
+    xrt::runlist prefill_lm_head_window;
+    xrt::runlist prefill_mm_to_lm;
+    xrt::run prefill_lm_run;
+    xrt::runlist prefill_lm_restore;
+    bool prefill_lm_pending = false;
+#endif
     /// @brief decode control-packet switches (FLM_Xclbin/Qwen3_5/decode_switches): the q4_k lm_head runs as a guest
     ///        of the layer hardware context, one window cold_layer -> layer_then_lm -> lm_head -> lm_then_layer
     qwen3_5vl_launch dll{{"cold_layer", "layer_then_lm", "lm_then_layer"}, "QWEN35_DECODE"};
@@ -149,11 +159,22 @@ struct qwen3_5vl_npu::Impl{
     void spec_load(buffer<u8>& lm_head_q80);
     bool spec_make_verify();
     void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    void spec_taps_finish(int layer_idx, int L_in, int pos0);
+    std::function<void(int, int, bool)> spec_tap_chunk_fn(int layer_idx, const bf16* hs, int L_in, int pos0, bool& tap_done);
+    /// the drafter reads this layer's prefill output (spec_taps)
+    bool spec_tapped(int layer_idx);
+    void spec_prime(int L_in, int pos0, bool defer_sync = false);
+    void spec_prime_sync();
     void spec_forget(int L, bool reset);
     /// waits for the commit job and brings the decode sequence up to the context length:
     /// call before anything reads or writes the cache BOs or runs the decode layers
     void spec_settle(bool sequence = true);
-    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
+    /// forced: no draft, the block is these tokens (1 .. R), all committed
+    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out, const std::vector<int>* forced = nullptr);
+    /// a prefill of n text tokens can run as one verify block (spec_force)
+    bool spec_force_fits(int n) const;
+    /// ids as one verify block, their last row's logits into logits_valid; false: the state is untouched, prefill them
+    bool spec_force(std::vector<int>& ids);
     std::string spec_stats_line() const;
     std::string spec_timing_block() const;
 };
