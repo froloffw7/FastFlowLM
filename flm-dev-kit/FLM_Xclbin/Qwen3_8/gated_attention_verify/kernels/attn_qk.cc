@@ -108,7 +108,9 @@ void attn_qk(
         // ordered against the DMA release.
         const aie::vector<bf16, 16> rms =
             tq4aie::rms16_plane4((const uint16_t*)rms_in);
-        tq4aie::expand_codes((const uint8_t*)codes, k_scratch);
+        tq4aie::expand_codes((const uint8_t*)codes, k_scratch,
+                             (const uint16_t*)lut_ab,
+                             (const uint16_t*)lut_cd);
 
         float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
         bool is_first = (j == 0);
