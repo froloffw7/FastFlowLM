@@ -15,6 +15,7 @@
 #define __QWEN3_8MTP_NPU_ATTN_LAYER_HPP__
 
 #include "common/layer.hpp"
+#include "common/cpu_ref_common.hpp"   // cpu_ref::release_qmat_pages
 #include "common/cpu_ref_attention_layer.hpp"   // FLM_PLANE4_DUMP_ROWS reference
 #include "common/cpu_simd.hpp"   // the vectorised fp32 -> bf16 marshalling
 #include "common/npu/decode_prof.hpp"   // DPROF_*, no-ops without DECODE_PROFILE=1
@@ -174,6 +175,17 @@ public:
         rms_.sync_to_device();
         rope_.sync_to_device();
         if (!t.plane4) cache_.sync_to_device();
+
+        // The q4_k projections now live in proj_ on the device; drop their
+        // clean model.q4nx mmap pages. rms_ and rope_ held only small bf16 norm
+        // gains, not quantised tensors.
+        const std::string p = "model.layers." + std::to_string(layer_) + ".";
+        for (const std::string& n : {
+                 p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
+                 p + "self_attn.v_proj.weight", p + "self_attn.o_proj.weight",
+                 p + "mlp.up_proj.weight", p + "mlp.gate_proj.weight",
+                 p + "mlp.down_proj.weight"})
+            cpu_ref::release_qmat_pages(q4nx, n);
     }
 
     // ---- decoder_layer -----------------------------------------------------

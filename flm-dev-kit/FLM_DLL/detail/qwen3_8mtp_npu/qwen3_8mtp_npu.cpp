@@ -192,6 +192,26 @@ void qwen3_8mtp_npu::Impl::_init_device() {
     //                          the only valid combination (plan §5)
     //   FLM_PLANE4_DUMP=1      the plane4 build with the rope tap; same layout
     //                          and prerequisite flags as FLM_TQ4_PLANE4=1
+    //
+    // FLM_TQ4_PLANE4=1 implies the three TQ4 flags when they are unset/empty;
+    // explicitly setting any of them to a false value (leading '0') is a
+    // conflict, reported by name below. FLM_PLANE4_DUMP=1 does not imply them.
+    if (qwen38::tq4::plane4()) {
+        std::string explicit_false;
+        for (const char* name : {"FLM_TQ4", "FLM_TQ4_VERIFY",
+                                 "FLM_TQ4_PREFILL_BF16"}) {
+            if (qwen38::tq4::env_flag_explicit_false(name)) {
+                if (!explicit_false.empty()) explicit_false += ", ";
+                explicit_false += std::string(name) + "=" + std::getenv(name);
+            }
+        }
+        if (!explicit_false.empty())
+            throw std::runtime_error(
+                "FLM_TQ4_PLANE4=1 conflicts with " + explicit_false +
+                " (explicitly 0): FLM_TQ4_PLANE4=1 implies FLM_TQ4=1, "
+                "FLM_TQ4_VERIFY=1 and FLM_TQ4_PREFILL_BF16=1; unset them or set "
+                "them to 1. See TQ4_4BIT_PLAN.md §5.");
+    }
     const bool plane4_build = qwen38::tq4::plane4() || qwen38::tq4::plane4_dump();
     if (plane4_build) {
         if (!qwen38::tq4::plane4() || !qwen38::tq4::enabled() ||
@@ -202,6 +222,23 @@ void qwen3_8mtp_npu::Impl::_init_device() {
                 "FLM_TQ4_PREFILL_BF16=1: the 4-bit plane is produced by the "
                 "host after a bf16 prefill and read by its own verify build. "
                 "See TQ4_4BIT_PLAN.md §5.");
+    }
+
+    if (qwen38::tq4::plane4()) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        const char* simd = "AVX-512";
+#else
+        const char* simd = "scalar";
+#endif
+        header_print("FLM", "TQ4 plane4 KV cache active (" +
+                                std::to_string(desc.num_attn_layers()) +
+                                " full-attn + " +
+                                std::to_string(desc.num_delta_layers()) +
+                                " GatedDeltaNet layers, decode_window=" +
+                                std::to_string(q38npu::attn_cache::decode_window()) +
+                                ", max_ctx=" +
+                                std::to_string(q38npu::attn_cache::max_context()) +
+                                ", " + simd + ")");
     }
 
     // Every design in this model builds to layer.xclbin and they all land in

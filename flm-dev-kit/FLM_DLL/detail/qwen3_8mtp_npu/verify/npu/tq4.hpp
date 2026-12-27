@@ -70,20 +70,25 @@ using ::flm::tq4::kv_layer_idx_of;
 
 /// FLM_TQ4_PLANE4=1: the KV plane is the true 4-bit one
 /// (`verify/npu/tq4_plane4.hpp`, 1056 B/key) instead of the 16-bit slot plane
-/// (`tq4_plane.hpp`, 4096 B/key).  The flag is independent of FLM_TQ4 so the
-/// two engines can be built and swapped without rebuilding the host: it only
-/// decides which *layout* the verify path and the sequence use.
+/// (`tq4_plane.hpp`, 4096 B/key).  It selects both the layout the verify path
+/// and the sequence use, and implies FLM_TQ4=1, FLM_TQ4_VERIFY=1 and
+/// FLM_TQ4_PREFILL_BF16=1 whenever those flags are unset or empty (see
+/// `tq4_plane.hpp`).  Explicitly setting any of them to a false value
+/// (leading '0') is a conflict rejected by qwen3_8mtp_npu.cpp::_init_device().
 ///
 /// It is a host-layout switch, not a bitstream switch: the xclbin it needs is
 /// a separate plane4 build (`-DPLANE4_KV`, staged as
-/// `attention_layer_plane4.xclbin`), and the engine refuses to run with this
-/// flag unless FLM_TQ4=1, FLM_TQ4_VERIFY=1 and FLM_TQ4_PREFILL_BF16=1 --
-/// see layer_stack::build and qwen3_8mtp_npu.cpp for why each is required.
+/// `attention_layer_plane4.xclbin`), and those three flags are required because
+/// the 4-bit plane is produced by the host after a bf16 prefill and read by its
+/// own verify build -- see layer_stack::build, qwen3_8mtp_npu.cpp and
+/// TQ4_4BIT_PLAN.md §5 for why each is required.
 /// Its RTP words are the locked constants in attn_rtp_addresses::plane4();
 /// FLM_Q38_PLANE4_RTP overrides them for a local build and logs a warning.
 /// FLM_PLANE4_DUMP=1: the verify bitstream is the debug build with the rope
 /// tap (-DPLANE4_DUMP), which copies the pass buffer's codes+rms to the x BO
 /// once per pass. The engine also loads attention_layer_planedump.xclbin.
+/// FLM_PLANE4_DUMP=1 does not imply the flags above by itself: it still needs
+/// FLM_TQ4_PLANE4=1, which supplies them.
 inline bool plane4_dump() {
     static const bool on = [] {
         const char* e = std::getenv("FLM_PLANE4_DUMP");

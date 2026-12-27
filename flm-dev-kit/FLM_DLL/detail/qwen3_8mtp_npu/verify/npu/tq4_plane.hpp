@@ -26,14 +26,27 @@
 
 namespace qwen38::tq4 {
 
+/// Read a FLM_* boolean flag: empty/unset falls back to `unset_value`, an
+/// explicit value starting with '0' is false, any other non-empty value true.
+inline bool env_flag(const char* name, bool unset_value = false) {
+    const char* e = std::getenv(name);
+    if (!e || !e[0]) return unset_value;
+    return e[0] != '0';
+}
+
+/// True when `name` is explicitly set to a false value (non-empty, leading '0').
+inline bool env_flag_explicit_false(const char* name) {
+    const char* e = std::getenv(name);
+    return e && e[0] == '0';
+}
+
 /// FLM_TQ4=1: the loaded attention_prefill.xclbin is the TQ4 build. The engine
 /// then packs K/V on write, rotates q before the dispatch, and repacks the
 /// cache to bf16 before any kernel that reads bf16 (verify/decode).
+/// FLM_TQ4_PLANE4=1 implies this flag when FLM_TQ4 is unset/empty; explicitly
+/// setting FLM_TQ4 to a false value is rejected in _init_device().
 inline bool enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("FLM_TQ4");
-        return e && e[0] && e[0] != '0';
-    }();
+    static const bool on = env_flag("FLM_TQ4", plane4());
     return on;
 }
 
@@ -41,22 +54,20 @@ inline bool enabled() {
 /// while still writing the TQ4 cache. The cache is packed once, lazily, before
 /// the first verify dispatch -- so prefill pays no per-tile dequant and its
 /// hidden states (the DFlash2 taps) are bit-identical to the base model.
+/// FLM_TQ4_PLANE4=1 implies this flag when FLM_TQ4_PREFILL_BF16 is unset/empty;
+/// explicitly setting it to a false value is rejected in _init_device().
 inline bool prefill_bf16() {
-    static const bool on = [] {
-        const char* e = std::getenv("FLM_TQ4_PREFILL_BF16");
-        return e && e[0] && e[0] != '0';
-    }();
+    static const bool on = env_flag("FLM_TQ4_PREFILL_BF16", plane4());
     return on;
 }
 
 /// FLM_TQ4_VERIFY=1: the attention_layer.xclbin is also the TQ4 build (both
 /// planes 4-bit), so the verify/decode path reads slots and the cache stays
 /// packed.  Without it the packed cache is repacked to bf16 before verify.
+/// FLM_TQ4_PLANE4=1 implies this flag when FLM_TQ4_VERIFY is unset/empty;
+/// explicitly setting it to a false value is rejected in _init_device().
 inline bool verify_tq4() {
-    static const bool on = [] {
-        const char* e = std::getenv("FLM_TQ4_VERIFY");
-        return e && e[0] && e[0] != '0';
-    }();
+    static const bool on = env_flag("FLM_TQ4_VERIFY", plane4());
     return on;
 }
 

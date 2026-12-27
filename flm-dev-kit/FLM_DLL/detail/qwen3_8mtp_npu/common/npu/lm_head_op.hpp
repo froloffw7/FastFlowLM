@@ -96,6 +96,7 @@ public:
 
         stage_lm_head_weights(weights_.data(), weights_.size(), q, padded_);
         weights_.sync_to_device();
+        cpu_ref::release_qmat_pages(q);
     }
 
     /// Real vocabulary; `run()` returns this many valid logits.

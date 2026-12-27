@@ -111,6 +111,7 @@ public:
         // designs share an array topology, so they share a weight layout.
         stage_lm_head_weights(weights_.data(), weights_.size(), q, padded_);
         weights_.sync_to_device();
+        cpu_ref::release_qmat_pages(q);
     }
 
     /// Token rows one dispatch projects. Fixed by the bitstream.

@@ -48,6 +48,7 @@
 #ifndef __QWEN3_8MTP_NPU_DELTA_PROJ_HPP__
 #define __QWEN3_8MTP_NPU_DELTA_PROJ_HPP__
 
+#include "common/cpu_ref_common.hpp"        // cpu_ref::release_qmat_pages
 #include "prefill/npu/delta_weights.hpp"    // q38npu::delta_layout
 #include "speculate/npu/proj_op.hpp"        // q38npu::dequant_mm_op
 #include "common/cpu_simd.hpp"              // the vectorised marshalling
@@ -100,6 +101,18 @@ public:
         proj_ = app.create_bo_buffer<u8>(t_.bo_bytes);
         stage_delta_proj_weights(proj_.data(), q4nx, t_, layer);
         proj_.sync_to_device();
+
+        // The five q4_k projections and the alpha|beta q8_0 tail now live in
+        // proj_ on the device; drop their clean model.q4nx mmap pages.
+        const std::string p = "model.layers." + std::to_string(layer_) + ".";
+        const std::string l = p + "linear_attn.";
+        for (const std::string& n : {
+                 p + "mlp.up_proj.weight", p + "mlp.gate_proj.weight",
+                 p + "mlp.down_proj.weight",
+                 l + "qkv_proj.weight", p + "self_attn.gate_proj.weight",
+                 l + "ssm_out_proj.weight",
+                 l + "ssm_alpha_proj.weight", l + "ssm_beta_proj.weight"})
+            cpu_ref::release_qmat_pages(q4nx, n);
     }
 
     buffer<u8>&         weights()       { return proj_; }

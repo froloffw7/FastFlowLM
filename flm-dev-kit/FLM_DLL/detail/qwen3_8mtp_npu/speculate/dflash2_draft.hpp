@@ -470,6 +470,24 @@ private:
         }
         wbo_.sync_to_device();
 
+        // The packed q4_k/q8_0 matrices now live in wbo_; drop their clean
+        // dflash_weight.q4nx mmap pages. Norms, conv taps and selector tables
+        // are left alone: host code still reads them via w_ and lw_.
+        auto release_packed = [&](const std::string& name) {
+            cpu_ref::release_qmat_pages(w_, "model." + name);
+        };
+        release_packed("fc.weight");
+        for (int l = 0; l < c_.layers; l++) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            release_packed(p + "self_attn.k_proj.weight");
+            release_packed(p + "self_attn.v_proj.weight");
+            release_packed(p + "self_attn.q_proj.weight");
+            release_packed(p + "self_attn.o_proj.weight");
+            release_packed(p + "mlp.up_proj.weight");
+            release_packed(p + "mlp.gate_proj.weight");
+            release_packed(p + "mlp.down_proj.weight");
+        }
+
         fc_ = std::make_unique<dequant_mm_op>(std::move(first), D, T * D, off_fc, dequant_mm_act_none, rtp, q8);
         kv_ = std::make_unique<dequant_mm_op>(mgr->create_app(), c_.layers * 2 * DKV(), D, off_kv, dequant_mm_act_none, rtp, q8);
         for (int l = 0; l < c_.layers; l++) {

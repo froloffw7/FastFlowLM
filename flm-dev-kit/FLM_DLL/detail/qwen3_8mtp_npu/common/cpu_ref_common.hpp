@@ -457,6 +457,35 @@ inline q4nx_tensor get_q4nx(const safetensors& f, const std::string& name) {
     return q;
 }
 
+/// Drop a weight tensor's clean file-backed mmap pages from this process's page
+/// tables once its bytes have been packed into NPU BOs. Pages faulted in from
+/// model.q4nx during packing stay in VmRSS until the kernel reclaims them under
+/// memory pressure; a later model reload then re-faults them, causing large RSS
+/// swings. madvise(MADV_DONTNEED) is safe on a read-only MAP_PRIVATE mapping:
+/// later reads simply fault the same bytes back from the file.
+inline void release_qmat_pages(const q4nx_tensor& q) {
+#ifndef _WIN32
+    if (!q.blocks || q.nrb <= 0 || q.ncb <= 0 || q.block_bytes <= 0) return;
+    const size_t bytes = static_cast<size_t>(q.nrb) * static_cast<size_t>(q.ncb) *
+                         static_cast<size_t>(q.block_bytes);
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    if (page == 0) return;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(q.blocks);
+    // Align inward so we never touch an adjacent small tensor sharing a page boundary.
+    const uintptr_t start = (p + page - 1) & ~(uintptr_t)(page - 1);
+    const uintptr_t end   = (p + bytes)    & ~(uintptr_t)(page - 1);
+    if (end > start)
+        madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
+#else
+    (void)q;
+#endif
+}
+
+/// Same, by tensor name in an open .q4nx mapping.
+inline void release_qmat_pages(const safetensors& f, const std::string& name) {
+    release_qmat_pages(get_q4nx(f, name));
+}
+
 /// out[l][m] = sum_c W[m][c] * x[l][c].   x: [L][W.cols], out: [L][W.rows].
 ///
 /// Streams the weights: one 32x256 chunk is dequantised into 32 KB at a time and
