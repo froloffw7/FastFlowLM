@@ -33,6 +33,18 @@ inline uint64_t _elapsed_us(time_utils::time_point t0) {
                time_utils::now() - t0).count();
 }
 
+/// A device dispatch/wait failure (including HRX timeout / ERT non-completed
+/// state) is worth recreating the HRX context for; ordinary input/geometry
+/// errors are not. The wait path names the ERT state and HRX reports include
+/// "hrx"/"HRX"; dispatch-state checks name the op's terminal state.
+inline bool _is_npu_failure(const std::string& what) {
+    return what.find("ERT command ended in state") != std::string::npos ||
+           what.find("dispatch state") != std::string::npos ||
+           what.find("HRX") != std::string::npos ||
+           what.find("hrx") != std::string::npos ||
+           what.find("run did not complete") != std::string::npos;
+}
+
 /// **The requested context turned into a KV cache buffer height.** The ONE
 /// place that happens, so that `Impl::MAX_L`, `attn_layout::MAX_L` and the rows
 /// actually allocated are all the same number -- the way `MAX_L` reads in
@@ -145,7 +157,13 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     (void)q4nx;
 
     weights = std::make_unique<cpu_ref::safetensors>(desc.q4nx_path);
+    _init_device();
+}
 
+/// Build every NPU object from `weights`. Runs once from load_weights() and
+/// again from recover_npu() after the old HRX context and all its BOs/apps have
+/// been released.
+void qwen3_8mtp_npu::Impl::_init_device() {
     // **This engine requires a device.** Every operation below runs on the NPU
     // and none of them has a host alternative any more, so a null manager is
     // refused here rather than discovered three constructors down as a stack
@@ -234,7 +252,8 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
     const std::string prefill_lq8_xclbin = utils::path_join(xclbin_dir,
                                                  "attention_prefill_lq8.xclbin");
     // The head-parallel core: 24 q heads over 24 CTs for the same 8-row
-    // verify batch. Optional, gated by FLM_Q38_HEADPAR.
+    // verify batch. Default for L <= 8 when the file exists; FLM_Q38_HEADPAR=0
+    // disables it and missing file falls back to lq8/lq16.
     const std::string prefill_headpar_xclbin = utils::path_join(xclbin_dir,
                                                  "attention_prefill_headpar.xclbin");
     const std::string proj_xclbin =
@@ -375,6 +394,11 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
                                                        embedding.get(), head.get(),
                                                        &final_norm_w,
                                                        lm_head8_npu.get());
+    // reset any cost-guard state that belonged to the old device context
+    sg = spec_guard_state{};
+    spec_guard_skips = 0;
+    spec_guard_skip_pending = false;
+    npu_faulted = false;
 
     // ---- the DFlash2 drafter ----------------------------------------------
     // A draft package (the catalog's draft_model_path, or $FLM_DFLASH_PATH for a dev run) replaces the MTP head below:
@@ -604,7 +628,212 @@ void qwen3_8mtp_npu::Impl::clear_context() {
     // The m-rope walk restarts with the conversation. Leaving it would resume
     // the next prompt at the old position and, worse, half-way into an image.
     mrope = qwen38::mrope_cursor{};
+    sg = spec_guard_state{};
+    sg.probe_tokens = probe_tokens_base();
+    spec_guard_skip_pending = false;
     set_context_length(0, 0);
+}
+
+// ===============================================
+// adaptive DFlash2 cost guard
+// ===============================================
+int qwen3_8mtp_npu::Impl::probe_tokens_base() {
+    static const int base = [] {
+        if (const char* e = std::getenv("FLM_DFLASH_PROBE_TOKENS")) {
+            if (e[0]) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && v > 0) return (int)std::min<long>(v, 1 << 20);
+            }
+        }
+        return (int)PROBE_TOKENS;
+    }();
+    return base;
+}
+
+void qwen3_8mtp_npu::Impl::note_plain_decode_us(uint64_t plain_us) {
+    const double v = (double)plain_us;
+    if (sg.plain_seen == 0 || sg.ema_plain_us <= 0)
+        sg.ema_plain_us = v;
+    else
+        sg.ema_plain_us += (v - sg.ema_plain_us) / 8;
+    sg.plain_seen++;
+    if (sg.bypass) sg.plain_since_probe++;
+}
+
+void qwen3_8mtp_npu::Impl::update_guard_cycle(
+        bool prime, bool probe_cycle, uint64_t cycle_us,
+        uint64_t verify_us, int commit) {
+    // A prime cycle absorbs the prompt; it is prefill-shaped work and must not
+    // contaminate the decode-cycle EMA.
+    if (prime) return;
+    const char* ge = std::getenv("FLM_DFLASH_GUARD");
+    const bool guard_off = ge && std::strcmp(ge, "0") == 0;
+    const double cyc = (double)cycle_us;
+    const double tok = (double)commit;
+
+    if (!probe_cycle) {
+        // Normal cycles only: probe cycles have their own EMA and never
+        // contaminate this one.
+        if (sg.seen == 0) {
+            sg.ema_cycle_us = cyc;
+            sg.ema_commit = tok;
+        } else {
+            sg.ema_cycle_us += (cyc - sg.ema_cycle_us) / 8;
+            sg.ema_commit += (tok - sg.ema_commit) / 8;
+        }
+        sg.seen++;
+        if (sg.plain_seen == 0) {
+            // A fully speculative reply never calls forward(), so bootstrap
+            // ema_plain_us from the measured verify time. Unlike Inkling2's
+            // fused decode, this engine's plain decode runs the 8-row verify
+            // core at L=1, whose cost is weight-stream-bound and almost the
+            // same as the 8-row verify pass (measured ~1.01 s vs ~1.03 s), so
+            // the factor is 1.0 -- forward() replaces it on the first sample.
+            sg.ema_plain_us = (double)verify_us;
+        }
+        if (!guard_off && sg.seen >= 4 && sg.ema_plain_us > 0 && sg.ema_commit > 0) {
+            const double plain_win = sg.ema_commit * sg.ema_plain_us;
+            if (sg.ema_cycle_us > 1.05 * plain_win) {
+                sg.bypass = true;
+                sg.plain_since_probe = 0;
+                sg.probe_tokens = probe_tokens_base();
+                sg.probe_seen = 0;
+                sg.probe_good = 0;
+                sg.probe_cycle_us = 0;
+                sg.probe_commit = 0;
+                DEBUG_BLOCK(1,
+                    header_print("FLM", "DFlash2 cost-guard: bypass on (ema cycle " +
+                                        std::to_string(sg.ema_cycle_us / 1e3) +
+                                        " ms > 1.05 * plain_win " +
+                                        std::to_string(plain_win / 1e3) + " ms)"););
+            }
+        }
+    } else {
+        if (sg.probe_seen == 0) {
+            sg.probe_cycle_us = cyc;
+            sg.probe_commit = tok;
+        } else {
+            sg.probe_cycle_us += (cyc - sg.probe_cycle_us) / 8;
+            sg.probe_commit += (tok - sg.probe_commit) / 8;
+        }
+        sg.probe_seen++;
+        if (!guard_off && sg.ema_plain_us > 0 && sg.probe_commit > 0) {
+            const double plain_win = sg.probe_commit * sg.ema_plain_us;
+            const bool good = sg.probe_cycle_us < 0.95 * plain_win;
+            bool leave = false;
+            if (good) {
+                leave = true;
+                sg.probe_good++;
+            } else {
+                sg.probe_good = 0;
+            }
+            if (leave) {
+                sg.bypass = false;
+                sg.plain_since_probe = 0;
+                sg.probe_tokens = probe_tokens_base();
+                sg.probe_seen = 0;
+                sg.probe_good = 0;
+                sg.probe_cycle_us = 0;
+                sg.probe_commit = 0;
+                sg.seen = 0;
+                sg.ema_cycle_us = 0;
+                sg.ema_commit = 0;
+                DEBUG_BLOCK(1,
+                    header_print("FLM", "DFlash2 cost-guard: bypass off (probe cycle " +
+                                        std::to_string(cyc / 1e3) + " ms < 0.95 * plain_win " +
+                                        std::to_string(plain_win / 1e3) + " ms)"););
+            } else {
+                // Unconfirmed / failed probe: back off 256 -> 512.
+                const int cap = std::max(512, probe_tokens_base());
+                sg.probe_tokens = std::min(cap, std::max(probe_tokens_base(),
+                                                         sg.probe_tokens * 2));
+            }
+        }
+        if (sg.bypass) sg.plain_since_probe = 0;
+    }
+}
+
+// ===============================================
+// HRX hard-error recovery
+// ===============================================
+void qwen3_8mtp_npu::Impl::release_npu_state() {
+    // Destroy modules before the layers/heads they borrow or dispatch.
+    df.reset();
+    df_weights.reset();
+    spec_mod.reset();
+    verify_mod.reset();
+    prefill_mod.reset();
+    image_mod.reset();
+    lm_head8_npu.reset();
+    lm_head_npu.reset();
+    stack.release();
+    embedding.reset();
+    head.reset();
+    taps = qwen38::tap_buffer{};
+    last_hidden = nullptr;
+    last_window_len = 0;
+    normed_states.clear();
+    image_rows.clear();
+    committed_ids.clear();
+    mtp_hist.clear();
+    mtp_hist_base = 0;
+    mtp_pos_base = 1;
+    spec_logit_rows = 0;
+    spec_logits_prefill = false;
+    spec_logits_host.clear();
+    spec_prime_pending = false;
+    spec_last_prime_us = 0;
+    spec_last_replay_us = 0;
+    spec_last_commit = 0;
+    spec_guard_skip_pending = false;
+    is_checkpoint_valid = false;
+    attn_dirty_rows = 0;
+    mrope = qwen38::mrope_cursor{};
+    set_context_length(0, 0);
+}
+
+bool qwen3_8mtp_npu::Impl::recover_npu() {
+    if (!weights || !npu) {
+        header_print_r("FLM", "qwen3_8mtp_npu: cannot recover NPU: weights/device missing");
+        npu_faulted = true;
+        return false;
+    }
+    if (hrx_recoveries >= MAX_HRX_RECOVERIES) {
+        header_print_r("FLM", "qwen3_8mtp_npu: NPU HRX recovery limit reached (" +
+                                  std::to_string(MAX_HRX_RECOVERIES) +
+                                  " attempts); failing closed until the next request");
+        npu_faulted = true;
+        return false;
+    }
+    hrx_recoveries++;
+    // Release every NPU object BEFORE shutting HRX down: their destructors
+    // must not touch a device/stream that is going away.
+    release_npu_state();
+    try {
+#if defined(FLM_USE_HRX)
+        const hrx::shutdown_status ss = hrx::Runtime::get().shutdown();
+        if (ss != hrx::shutdown_status::released && ss != hrx::shutdown_status::not_open)
+            header_print_r("FLM", std::string("qwen3_8mtp_npu: HRX Runtime::shutdown returned ") +
+                                      hrx::shutdown_status_name(ss));
+#endif
+        _init_device();
+        npu_faulted = false;
+        header_print_r("FLM", "qwen3_8mtp_npu: recovered NPU HRX context (attempt " +
+                                  std::to_string(hrx_recoveries) + "/" +
+                                  std::to_string(MAX_HRX_RECOVERIES) + ")");
+        return true;
+    } catch (const std::exception& e) {
+        header_print_r("FLM", std::string("qwen3_8mtp_npu: NPU context recreate failed (") +
+                                  e.what() + ")");
+        release_npu_state();
+        npu_faulted = true;
+        return false;
+    } catch (...) {
+        release_npu_state();
+        npu_faulted = true;
+        return false;
+    }
 }
 
 int qwen3_8mtp_npu::Impl::get_current_context_length() {
@@ -799,12 +1028,44 @@ buffer<bf16> qwen3_8mtp_npu::Impl::get_logits(const float* hidden_row) {
 // module 1: prefill
 // ===============================================
 buffer<bf16> qwen3_8mtp_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
+    // A new request gets a fresh HRX recovery budget and probe state.
+    hrx_recoveries = 0;
+    sg.probe_tokens = probe_tokens_base();
+    sg.probe_good = 0;
+    const int ctx_at_start = current_context_length;
+    if (npu_faulted) {
+        header_print_r("FLM", "qwen3_8mtp_npu: NPU HRX context is faulted; recreating it for the new request");
+        if (!recover_npu())
+            throw std::runtime_error("qwen3_8mtp_npu: cannot start request: NPU HRX recovery failed");
+    }
     // Arm the prime split. This entry, not _prefill_with_mm: forward() shares
     // that body at L = 1 and the rollback path calls it to recover from a bad
     // draft, and neither is prompt-phase work. Only a prompt arrives here, and
     // only after one does the head owe a wide catch-up.
     spec_prime_pending = true;
-    return this->_prefill_with_mm(ids, payload);
+    try {
+        return this->_prefill_with_mm(ids, payload);
+    } catch (const std::runtime_error& e) {
+        if (!_is_npu_failure(e.what())) throw;
+        header_print_r("FLM", std::string("qwen3_8mtp_npu: NPU prefill failed (") +
+                                  e.what() + "); recreating the NPU HRX context");
+        if (!recover_npu())
+            throw std::runtime_error(std::string("qwen3_8mtp_npu: prefill failed and HRX recovery failed: ") +
+                                     e.what());
+        if (ctx_at_start == 0) {
+            // Fresh request: the whole prompt can be replayed on the new stack.
+            spec_prime_pending = true;
+            try {
+                return this->_prefill_with_mm(ids, payload);
+            } catch (const std::runtime_error& e2) {
+                if (_is_npu_failure(e2.what())) npu_faulted = true;
+                throw;
+            }
+        }
+        throw std::runtime_error(
+            std::string("qwen3_8mtp_npu: NPU HRX context was recreated after a mid-prefill failure; "
+                        "the partial context was lost, retry the request (") + e.what() + ")");
+    }
 }
 
 buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
@@ -1467,9 +1728,24 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate(int last_token, int max_draft) 
             "cores read bf16 K/V, but the installed attention_layer.xclbin is "
             "the TQ4 one. Run with FLM_DISABLE_SPECULATION=1, or install the "
             "bf16 verify build, or set FLM_TQ4_VERIFY=1.");
-    std::vector<int> committed = speculate_inner(last_token, max_draft);
-    if (committed.empty()) spec_declines++;
-    return committed;
+    spec_guard_skip_pending = false;
+    try {
+        std::vector<int> committed = speculate_inner(last_token, max_draft);
+        if (committed.empty() && !spec_guard_skip_pending) spec_declines++;
+        spec_guard_skip_pending = false;
+        return committed;
+    } catch (const std::runtime_error& e) {
+        spec_guard_skip_pending = false;
+        if (!_is_npu_failure(e.what())) throw;
+        header_print_r("FLM", std::string("qwen3_8mtp_npu: NPU speculation failed (") +
+                                  e.what() + "); recreating the NPU HRX context");
+        if (!recover_npu())
+            throw std::runtime_error(std::string("qwen3_8mtp_npu: speculation failed and HRX recovery failed: ") +
+                                     e.what());
+        throw std::runtime_error(
+            std::string("qwen3_8mtp_npu: NPU HRX context was recreated after a speculation failure; "
+                        "the request context was lost, retry the request (") + e.what() + ")");
+    }
 }
 
 /// One cycle with the DFlash2 drafter: one block pass drafts up to 7 tokens after `last_token`, then the same verify,
@@ -1528,6 +1804,12 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_df(int last_token, int max_draf
     std::vector<int> committed(vargmax.begin(), vargmax.begin() + commit);
     spec_logit_rows = commit;
 
+    const uint64_t cycle_total_us = _elapsed_us(t_cycle0);
+    const char* ge = std::getenv("FLM_DFLASH_GUARD");
+    const bool guard_off = ge && std::strcmp(ge, "0") == 0;
+    const bool probe_cycle = !guard_off && sg.bypass;
+    update_guard_cycle(was_prime, probe_cycle, cycle_total_us, verify_us, commit);
+
     spec_cycles++;
     spec_accepted_total += (uint64_t)accepted;
     spec_drafted_total  += (uint64_t)k;
@@ -1535,7 +1817,7 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_df(int last_token, int max_draf
     spec_draft_us    += draft_us;
     spec_verify_us   += verify_us;
     spec_replay_us   += replay_us;
-    spec_cycle_us    += _elapsed_us(t_cycle0);
+    spec_cycle_us    += cycle_total_us;
     spec_draft_steps += 1;                       // one block pass, not k serial steps
     spec_verify_rows += (uint64_t)verify_ids.size();
     if (commit < k + 1) spec_replays++;
@@ -1575,6 +1857,13 @@ std::vector<int> qwen3_8mtp_npu::Impl::speculate_inner(int last_token,
         (int)MAX_L > (int)q38npu::attn_cache::replay_context();
     if (df) {
         if (verify_can_run) {
+            const char* ge = std::getenv("FLM_DFLASH_GUARD");
+            const bool guard_off = ge && std::strcmp(ge, "0") == 0;
+            if (!guard_off && sg.bypass && sg.plain_since_probe < sg.probe_tokens) {
+                spec_guard_skips++;
+                spec_guard_skip_pending = true;
+                return {};
+            }
             // **Combined drafter.** A strong lookup block (a >=6-token suffix
             // match with a full k continuation) is free and often beats DFlash2
             // on code that quotes the document. Anything weaker falls through to
@@ -1817,8 +2106,24 @@ buffer<bf16> qwen3_8mtp_npu::Impl::forward(int ids) {
         (verify_mod->long_context_attn() ||
          current_context_length + (int)q38npu::npu_lm_head_8::ROWS <=
              (int)q38npu::attn_cache::replay_capacity());
-    if (via_prefill || !verify_fits) return this->_prefill_with_mm(one, nullptr);
-    return _verify_window(one);
+    try {
+        const time_utils::time_point t_plain0 = time_utils::now();
+        buffer<bf16> y = (via_prefill || !verify_fits)
+            ? this->_prefill_with_mm(one, nullptr)
+            : _verify_window(one);
+        note_plain_decode_us(_elapsed_us(t_plain0));
+        return y;
+    } catch (const std::runtime_error& e) {
+        if (!_is_npu_failure(e.what())) throw;
+        header_print_r("FLM", std::string("qwen3_8mtp_npu: NPU decode failed (") +
+                                  e.what() + "); recreating the NPU HRX context");
+        if (!recover_npu())
+            throw std::runtime_error(std::string("qwen3_8mtp_npu: decode failed and HRX recovery failed: ") +
+                                     e.what());
+        throw std::runtime_error(
+            std::string("qwen3_8mtp_npu: NPU HRX context was recreated after a decode failure; "
+                        "the request context was lost, retry the request (") + e.what() + ")");
+    }
 }
 
 /// Up to L_TOKENS text tokens through the verify pass, committed in full: no
@@ -2164,6 +2469,8 @@ std::string qwen3_8mtp_npu::Impl::spec_stats_line() const {
     }
     if (spec_declines)
         s += ", " + std::to_string((unsigned long long)spec_declines) + " declined";
+    if (spec_guard_skips)
+        s += ", " + std::to_string((unsigned long long)spec_guard_skips) + " guard_skips";
     static const char* reason_names[] = {
         "max_draft", "df", "lookup_miss", "verify_window", "no_weights",
         "ctx0", "id_log", "headroom", "head_ahead", "no_hist",
@@ -2242,11 +2549,15 @@ std::string qwen3_8mtp_npu::Impl::spec_timing_block() const {
     // The payoff line: a verify row went through 64 layers and a draft step
     // through one, so this ratio is the batching win.
     if (ms_per_verify_row() > 0.0) {
-        std::snprintf(buf + n, sizeof buf - n,
+        n += std::snprintf(buf + n, sizeof buf - n,
             "      Amortised verify cost is %.2fx a draft step\n",
             ms_per_verify_row() / (ms_per_draft_step() > 0.0
                                  ? ms_per_draft_step() : 1.0));
     }
+    n += std::snprintf(buf + n, sizeof buf - n,
+        "      Guard: bypass %s, %llu skips, ema cycle %.1f ms, commit %.2f tok, plain %.1f ms/tok\n",
+        sg.bypass ? "on" : "off", (unsigned long long)spec_guard_skips,
+        sg.ema_cycle_us / 1e3, sg.ema_commit, sg.ema_plain_us / 1e3);
     return std::string(buf);
 }
 
@@ -2424,6 +2735,9 @@ void qwen3_8mtp_npu::reset_speculation_stats() {
     this->_impl->spec_prime_steps    = 0;
     this->_impl->spec_prime_rows     = 0;
     this->_impl->spec_last_prime_us  = 0;
+    this->_impl->spec_guard_skips    = 0;
+    this->_impl->sg                  = decltype(this->_impl->sg){};
+    this->_impl->spec_guard_skip_pending = false;
     // NOT spec_prime_pending: that is live state, not a statistic. A reset
     // between turns happens after the prefill has already armed it, and
     // clearing it here would charge that turn's catch-up to decode.

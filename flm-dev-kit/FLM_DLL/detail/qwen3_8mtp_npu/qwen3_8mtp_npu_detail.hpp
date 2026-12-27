@@ -53,6 +53,15 @@ struct qwen3_8mtp_npu::Impl {
 
     void set_context_length(int L, int new_general_token_idx);
     void load_weights(Q4NX& q4nx);
+    /// Build every NPU object (stack, heads, modules) from the loaded weights.
+    /// Called by load_weights() and again by recover_npu() after an HRX reset.
+    void _init_device();
+    /// Drop every NPU-owned object before shutting the HRX runtime down.
+    void release_npu_state();
+    /// Recreate the HRX context and the device objects after a failed/timed-out
+    /// NPU run. The KV caches and host context are reset; the caller decides
+    /// whether to retry a fresh request or fail the current one.
+    bool recover_npu();
     void update_max_length(uint32_t MAX_L);
     void clear_context();
 
@@ -380,6 +389,37 @@ struct qwen3_8mtp_npu::Impl {
     /// below ~0.7 makes speculation a slowdown -- with output still perfect,
     /// because verify overrides every rejected draft. A broken draft path is
     /// invisible except through these counters.
+    /// HRX hard-error recovery budget for the current request: a failed run may
+    /// recreate the HRX context at most this many times before failing closed.
+    static constexpr uint32_t MAX_HRX_RECOVERIES = 2;
+    uint32_t hrx_recoveries = 0;
+    bool     npu_faulted    = false;
+
+    /// Adaptive DFlash2 cost guard: EMA of a full non-probe cycle against the
+    /// same committed tokens decoded plainly (forward()). Ported from
+    /// tq4-inkling2 detail/inkling2_npu/inkling2_npu.cpp.
+    static constexpr int PROBE_TOKENS = 256;
+    static int probe_tokens_base();
+    struct spec_guard_state {
+        double ema_cycle_us = 0;   ///< EMA of a full non-probe cycle
+        double ema_commit = 0;     ///< EMA of committed tokens in non-probe cycles
+        double ema_plain_us = 0;   ///< EMA of one plain decode token, from forward()
+        double probe_cycle_us = 0; ///< EMA of probe cycles (bypass == true)
+        double probe_commit = 0;   ///< EMA of committed tokens in probe cycles
+        int seen = 0;              ///< non-probe cycles accounted in the cycle/commit EMA
+        int probe_seen = 0;        ///< probe cycles accounted in the probe EMA
+        int probe_good = 0;        ///< consecutive good probes
+        int plain_seen = 0;        ///< forward() calls observed
+        int plain_since_probe = 0; ///< plain tokens decoded since bypass began
+        int probe_tokens = 256;    ///< current probe interval (256 -> 512 backoff)
+        bool bypass = false;       ///< speculation is skipped until the next probe
+    } sg;
+    uint64_t spec_guard_skips = 0;
+    bool     spec_guard_skip_pending = false;
+    void note_plain_decode_us(uint64_t plain_us);
+    void update_guard_cycle(bool prime, bool probe_cycle, uint64_t cycle_us,
+                            uint64_t verify_us, int commit);
+
     uint64_t spec_cycles         = 0;
     /// drafts accepted, raw, as the verifier returned them. NOT clipped to
     /// what the caller ended up emitting: a stop token truncates the commit

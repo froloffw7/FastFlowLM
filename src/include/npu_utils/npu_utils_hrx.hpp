@@ -280,8 +280,13 @@ public:
             run.add_binding(bo_args[i]->bo());
         }
         run.start();
-        ert_cmd_state state =
-            flm::npu::wait_for_completion(run, "npu_app::operator()");
+        ert_cmd_state state;
+        try {
+            state = flm::npu::wait_for_completion(run, "npu_app::operator()");
+        } catch (...) {
+            flm::npu::release_failed_run(run);
+            throw;
+        }
         LOG_VERBOSE(2, "ending state: " << this->cmd_state_map[state]);
         return state;
     }
@@ -304,8 +309,13 @@ public:
             run.add_binding(bo_args[i]->bo());
         }
         run.start();
-        ert_cmd_state state =
-            flm::npu::wait_for_completion(run, "npu_app::safe_run");
+        ert_cmd_state state;
+        try {
+            state = flm::npu::wait_for_completion(run, "npu_app::safe_run");
+        } catch (...) {
+            flm::npu::release_failed_run(run);
+            throw;
+        }
         for (size_t i = 0; i < sizeof...(args); i++){
             bo_args[i]->sync_from_device();
         }

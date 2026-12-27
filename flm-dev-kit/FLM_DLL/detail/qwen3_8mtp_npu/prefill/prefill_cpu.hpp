@@ -112,13 +112,14 @@ struct prefill_attn_block {
             const char* e = std::getenv("FLM_Q38_LQ8");
             return e && e[0] && e[0] != '0';
         }();
+        // Head-parallel is the default for the L <= 8 verify batch whenever its
+        // bitstream was registered: same arithmetic as lq=8 split by q head.
+        // FLM_Q38_HEADPAR=0 is the explicit kill-switch back to lq=8/lq=16;
+        // a missing bitstream leaves `oph` null and falls back the same way.
         static const bool headpar_on = [] {
             const char* e = std::getenv("FLM_Q38_HEADPAR");
-            return e && e[0] && e[0] != '0';
+            return !e || !e[0] || e[0] != '0';
         }();
-        // The head-parallel core wins when both are set: it is the same lq=8
-        // arithmetic split by q head, so the drafter's acceptance is unchanged,
-        // and it is the one under test.
         if (headpar_on && oph != nullptr && L <= 8)
             oph->run(qh_.data(), L, base, dev->cache(), attn_.data());
         else if (lq8_on && op8 != nullptr && L <= 8)

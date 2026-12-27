@@ -343,7 +343,12 @@ public:
             run.add_binding(bo_args[i]->bo().handle(), bo_offs[i], bo_args[i]->bo().size() - bo_offs[i]);
         }
         run.start();
-        return run.wait();
+        try {
+            return run.wait();
+        } catch (...) {
+            flm::npu::release_failed_run(run);
+            throw;
+        }
     }
 
     ///@brief Operator() for running the kernel
@@ -379,8 +384,13 @@ public:
             run.add_binding(bo_args[i]->bo().handle(), bo_offs[i], bo_args[i]->bo().size() - bo_offs[i]);
         }
         run.start();
-        ert_cmd_state state =
-            flm::npu::wait_for_completion(run, this->completion_where("safe_run"));
+        ert_cmd_state state;
+        try {
+            state = flm::npu::wait_for_completion(run, this->completion_where("safe_run"));
+        } catch (...) {
+            flm::npu::release_failed_run(run);
+            throw;
+        }
         for (size_t i = 0; i < sizeof...(args); i++){
             bo_args[i]->sync_from_device();
         }
@@ -1098,7 +1108,12 @@ public:
         // cannot take it; create_run binds a sub-buffer for offset args.
         xrt::run run = this->create_run(std::forward<BoArgs>(args)...);
         run.start();
-        return run.wait();
+        try {
+            return run.wait();
+        } catch (...) {
+            flm::npu::release_failed_run(run);
+            throw;
+        }
     }
 
     ///@brief Operator() for running the kernel
@@ -1130,8 +1145,13 @@ public:
         // sub-buffers; plain bytes& args keep offset 0 (unchanged path).
         xrt::run run = this->create_run(std::forward<BoArgs>(args)...);
         run.start();
-        ert_cmd_state state =
-            flm::npu::wait_for_completion(run, this->completion_where("safe_run"));
+        ert_cmd_state state;
+        try {
+            state = flm::npu::wait_for_completion(run, this->completion_where("safe_run"));
+        } catch (...) {
+            flm::npu::release_failed_run(run);
+            throw;
+        }
         for (size_t i = 0; i < sizeof...(args); i++){
             bo_args[i]->sync_from_device();
         }

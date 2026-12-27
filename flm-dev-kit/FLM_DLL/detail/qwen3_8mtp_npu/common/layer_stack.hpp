@@ -31,7 +31,7 @@ public:
     /// engines its NPU layers point at. That is the wrong order for
     /// `npu_delta_layer`, whose destructor joins a state replay that reads its
     /// engine -- so retire the layers explicitly, first.
-    ~layer_stack() { layers_.clear(); }
+    ~layer_stack() { release(); }
 
     /// Builds all 64 layers on the device. **There is no host form of a layer
     /// any more**, so every path below is required and a missing file throws
@@ -73,13 +73,7 @@ public:
                const std::string& deltanet_xclbin_path,
                const std::string& conv_xclbin_path,
                const std::string& delta_verify_xclbin_path) {
-        layers_.clear();
-        npu_attn_.clear();
-        attn_halves_.clear();
-        delta_halves_.clear();
-        npu_delta_.clear();
-        delta_w_.clear();
-        delta_ssm_.clear();
+        this->release();
 
         if (!npu) throw std::runtime_error("layer_stack::build: no device");
         npu_app_manager* mgr = npu->register_xclbin(xclbin_path);
@@ -269,6 +263,31 @@ public:
     int attention_max_length() const { return attn_eng_ ? attn_eng_->t.MAX_L : 0; }
 
     void reset() { for (auto& l : layers_) l->reset(); }
+
+    /// Release every NPU-owned object (apps, BOs, engines, shared ops) in
+    /// dependency order. Used before Runtime::shutdown() and by build() so a
+    /// recovery rebuild starts from an empty stack instead of keeping stale
+    /// apps/BOs from the old HRX context alive.
+    void release() {
+        // Layers hold non-owning pointers into attn_eng_/delta_verify_eng_ and
+        // the weight BOs, so destroy them first.
+        layers_.clear();
+        npu_attn_.clear();
+        npu_delta_.clear();
+        attn_halves_.clear();
+        delta_halves_.clear();
+        dbg_attn_.reset();
+        prefill_op_.reset();
+        prefill8_op_.reset();
+        prefill_headpar_op_.reset();
+        prefill_proj_.reset();
+        delta_proj_.reset();
+        delta_net_.reset();
+        delta_verify_eng_.reset();
+        attn_eng_.reset();
+        delta_w_.clear();
+        delta_ssm_.clear();
+    }
     /// Grows every layer, then re-hands the grown layout to the prefill op.
     /// It owns no BO sized by MAX_L, but MAX_L *is* the plane pitch and so is
     /// where the v plane starts -- skipping this reads every v row out of the
@@ -372,8 +391,8 @@ private:
     }
 
     /// Register the lq=8 attention core (attention_prefill_lq8.xclbin). Optional
-    /// until the reference test passes; the M=512 path is untouched when the
-    /// file is absent or FLM_Q38_LQ8 is clear.
+    /// fallback when headpar is unavailable/disabled; M=512 is untouched when
+    /// the file is absent or FLM_Q38_LQ8 is clear.
     void _build_prefill8(npu_xclbin_manager* npu, const std::string& path) {
         static const bool on = [] {
             const char* e = std::getenv("FLM_Q38_LQ8");
@@ -397,15 +416,16 @@ private:
 
 
     /// Register the head-parallel attention core
-    /// (attention_prefill_headpar.xclbin). Optional on the same terms as lq=8;
-    /// gated by FLM_Q38_HEADPAR at the call site.
+    /// (attention_prefill_headpar.xclbin). Registered whenever the file is
+    /// present and FLM_Q38_HEADPAR is not 0: it is the default core for
+    /// L <= 8, with lq=8/lq=16 as the fallback when the file is missing.
     void _build_prefill_headpar(npu_xclbin_manager* npu, const std::string& path) {
-        static const bool on = [] {
-            const char* e = std::getenv("FLM_Q38_HEADPAR");
-            return e && e[0] && e[0] != '0';
-        }();
+        const char* e = std::getenv("FLM_Q38_HEADPAR");
+        const bool explicit_on  = e && e[0] && e[0] != '0';
+        const bool explicit_off = e && e[0] && e[0] == '0';
+        if (explicit_off) return;
         if (!std::filesystem::exists(path)) {
-            if (on)
+            if (explicit_on)
                 throw std::runtime_error("layer_stack: no attention_prefill_headpar.xclbin (" +
                                          path + ") but FLM_Q38_HEADPAR is set");
             return;
@@ -413,6 +433,10 @@ private:
         npu_app_manager* mgr = npu->register_xclbin(path);
         prefill_headpar_op_ = std::make_unique<q38npu::prefill_attn_op_headpar>(
             mgr->create_app(), attn_eng_->t, q38npu::headpar_attn::rtp_addresses{});
+        header_print("FLM", std::string(explicit_on
+            ? "prefill head-parallel attention core enabled (attention_prefill_headpar.xclbin, 24 heads)"
+            : "prefill head-parallel attention core by default for L <= 8 "
+              "(attention_prefill_headpar.xclbin, 24 heads; FLM_Q38_HEADPAR=0 disables)"));
         DEBUG_BLOCK(2,
             header_print("FLM", "head-parallel attention core "
                                 "(attention_prefill_headpar.xclbin, 24 heads)");
@@ -614,7 +638,8 @@ private:
     std::unique_ptr<q38npu::prefill_proj>       prefill_proj_;
     /// The lq=8 core for the L <= 8 window; optional.
     std::unique_ptr<q38npu::prefill_attn_op_lq8> prefill8_op_;
-    /// The head-parallel core for the same window; optional, FLM_Q38_HEADPAR.
+    /// The head-parallel core for the same window; optional, defaulted on for
+    /// L <= 8 when staged, FLM_Q38_HEADPAR=0 disables.
     std::unique_ptr<q38npu::prefill_attn_op_headpar> prefill_headpar_op_;
     /// Non-owning, parallel to layers_; null wherever the layer is not an NPU
     /// attention block.
