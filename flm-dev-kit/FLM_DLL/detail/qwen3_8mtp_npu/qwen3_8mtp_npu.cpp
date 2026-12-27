@@ -293,6 +293,11 @@ void qwen3_8mtp_npu::Impl::_init_device() {
     // disables it and missing file falls back to lq8/lq16.
     const std::string prefill_headpar_xclbin = utils::path_join(xclbin_dir,
                                                  "attention_prefill_headpar.xclbin");
+    // The plane4 head-parallel core: 24 q heads directly over the 4-bit plane
+    // for L <= 8. Silent fallback when the file is absent; FLM_Q38_HEADPAR=0
+    // and FLM_Q38_HEADPAR_PLANE4=0 disable it.
+    const std::string prefill_headpar_plane4_xclbin = utils::path_join(xclbin_dir,
+                                                 "attention_prefill_headpar_plane4.xclbin");
     const std::string proj_xclbin =
         utils::path_join(xclbin_dir, "dequant_mm.xclbin");
     // The q8nx build of the same design, used only by the DFlash2 drafter.
@@ -320,8 +325,9 @@ void qwen3_8mtp_npu::Impl::_init_device() {
 
     stack.build(*weights, desc, (int)MAX_L, npu, attn_xclbin,
                 prefill_attn_xclbin, prefill_lq8_xclbin,
-                prefill_headpar_xclbin, proj_xclbin,
-                deltanet_xclbin, conv_xclbin, delta_verify_xclbin);
+                prefill_headpar_xclbin, prefill_headpar_plane4_xclbin,
+                proj_xclbin, deltanet_xclbin, conv_xclbin,
+                delta_verify_xclbin);
 
     embedding = std::make_unique<cpu_ref::embedding_table>(*weights);
     // Kept for ONE caller: module 3's shape guard, for a verify batch wider
@@ -1211,11 +1217,20 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
     // about a second. It also makes prefill hidden states -- the DFlash2 taps
     // -- bit-identical to the base model.
     const bool tq4_bf16_prefill = tq4 && qwen38::tq4::prefill_bf16();
+    const bool direct_p4 =
+        qwen38::tq4::plane4() && stack.has_headpar_plane4();
     if (tq4) {
         if (tq4_bf16_prefill) {
-            // A previous decode left the cache packed; the base core needs
-            // bf16 rows, and appends in this phase stay bf16.
-            stack.to_bf16_attn_caches();
+            if (direct_p4 && L_in <= 8) {
+                // Direct plane4: a short window is appended straight into the
+                // 4-bit plane and served by headpar_plane4; never expand the
+                // bf16 staging on this path.
+                stack.to_packed_attn_caches();
+            } else {
+                // A previous decode left the cache packed; the base core needs
+                // bf16 rows, and appends in this phase stay bf16.
+                stack.to_bf16_attn_caches();
+            }
             stack.set_tq4_write(false);
         } else {
             // The prefill core reads packed slots. Repack anything a verify
@@ -1228,6 +1243,12 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_prefill_with_mm(std::vector<int>& ids,
     }
     prefill_mod->run(L_in);
     if (tq4 && !tq4_bf16_prefill) stack.set_tq4_write(false);
+    if (tq4 && tq4_bf16_prefill && direct_p4 && L_in > 8) {
+        // Long prefill used the temporary bf16 staging for the base core; pack
+        // it into the 4-bit plane now and release the staging BO so the KV
+        // footprint returns to the plane's 1056 B/key.
+        stack.to_packed_attn_caches();
+    }
     DEBUG_BLOCK(1,
         time_utils::time_with_unit d =
             time_utils::re_unit(time_utils::duration_us(start, time_utils::now()));
@@ -1387,7 +1408,10 @@ int qwen3_8mtp_npu::Impl::prefill_verify(const std::vector<int>& verify_ids,
                 throw std::runtime_error(
                     "hybrid attention above the decode window requires "
                     "FLM_TQ4_PREFILL_BF16=1");
-            stack.to_bf16_attn_caches();
+            if (L <= 8 && qwen38::tq4::plane4() && stack.has_headpar_plane4())
+                stack.to_packed_attn_caches();
+            else
+                stack.to_bf16_attn_caches();
         } else if (qwen38::tq4::verify_tq4()) {
             stack.to_packed_attn_caches();
         } else {
@@ -2210,7 +2234,10 @@ buffer<bf16> qwen3_8mtp_npu::Impl::_verify_window(std::vector<int>& ids) {
                 throw std::runtime_error(
                     "hybrid attention above the decode window requires "
                     "FLM_TQ4_PREFILL_BF16=1");
-            stack.to_bf16_attn_caches();
+            if (qwen38::tq4::plane4() && stack.has_headpar_plane4())
+                stack.to_packed_attn_caches();
+            else
+                stack.to_bf16_attn_caches();
         } else if (qwen38::tq4::verify_tq4()) {
             stack.to_packed_attn_caches();
         } else {

@@ -58,6 +58,10 @@ struct attn_engine {
     attn_rtp_addresses rtp;
     buffer<bf16>       x;      ///< arg 0: x in, o / down scratch, h2 out
     int                ctx = 0;
+    /// True when the plane4 head-parallel core is staged: the 4-bit plane is
+    /// the direct target for L <= 8 appends and decode/verify never expands the
+    /// bf16 staging. Set by layer_stack once the optional core is registered.
+    bool               direct_plane4 = false;
 
     attn_engine(npu_app a, const attn_layout& layout,
                 const attn_rtp_addresses& r = attn_rtp_addresses{})
@@ -590,51 +594,71 @@ public:
         const size_t rows = std::min(old_plane, new_plane);   // grow() never shrinks
         if (!t.plane4) {
             // Slot format: K rows then V rows in one bf16 BO. Each plane is
-            // carried separately because growing moves where V begins.
+            // carried separately because growing moves where V begins. Build
+            // and fill the new BO before the move assignment releases the old
+            // one (an XRT buffer copy is a non-owning view).
             cache_.sync_from_device();
-            buffer<bf16> old = cache_;
-            cache_ = eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
-            cache_.memset((bf16)0);
-            std::memcpy(cache_.data() + t.k_at(0),
-                        old.data() + 0, rows * DKV * sizeof(bf16));
-            std::memcpy(cache_.data() + t.v_at(0),
-                        old.data() + old_plane * DKV,
-                        rows * DKV * sizeof(bf16));
-            cache_.sync_to_device();
-            plane_rows_ = new_plane;
-            return;
-        }
-
-        // Plane4: carry whichever copy is the truth into a fresh bf16 staging
-        // BO at the new pitch, recreate the 4-bit plane at its new size, then
-        // restore the truth flag. A packed cache is repacked from the old
-        // plane (using the old pitch) and releases the staging again; a bf16
-        // staging cache keeps its rows as the truth so the next prefill append
-        // does not pay a quantisation round trip.
-        buffer<bf16> new_cache = eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
-        new_cache.memset((bf16)0);
-        if (was_packed) {
-            if (seen_ > 0) {
-                const qwen38::tq4::plane4_layout old_p4 =
-                    qwen38::tq4::plane4_layout::build(old_plane);
-                cache4_.sync_from_device();
-                const uint8_t* bo =
-                    reinterpret_cast<const uint8_t*>(cache4_.data());
-                qwen38::tq4::unpack_plane_bf16(
-                    old_p4, bo, seen_, tq4_cb,
-                    reinterpret_cast<uint16_t*>(new_cache.data() + t.k_at(0)));
-                qwen38::tq4::unpack_plane_v_bf16(
-                    old_p4, bo, seen_, tq4_cb,
-                    reinterpret_cast<uint16_t*>(new_cache.data() + t.v_at(0)));
-            }
-        } else {
-            cache_.sync_from_device();
+            buffer<bf16> new_cache =
+                eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
+            new_cache.memset((bf16)0);
             std::memcpy(new_cache.data() + t.k_at(0),
                         cache_.data() + 0, rows * DKV * sizeof(bf16));
             std::memcpy(new_cache.data() + t.v_at(0),
                         cache_.data() + old_plane * DKV,
                         rows * DKV * sizeof(bf16));
+            new_cache.sync_to_device();
+            cache_ = std::move(new_cache);
+            plane_rows_ = new_plane;
+            return;
         }
+
+        // Plane4: carry whichever copy is the truth into the layout at the new
+        // pitch. A packed cache is migrated plane-to-plane (copy each key's
+        // codes and RMS slot under the new v_plane pitch) with no bf16 staging
+        // round trip; a bf16 staging cache keeps its rows as the truth so the
+        // next prefill append does not pay a quantisation round trip.
+        if (was_packed) {
+            const qwen38::tq4::plane4_layout old_p4 =
+                qwen38::tq4::plane4_layout::build(old_plane);
+            buffer<bf16> new_plane =
+                eng_->app.create_bo_buffer<bf16>(t.plane4_words());
+            new_plane.memset((bf16)0);
+            if (rows > 0) {
+                cache4_.sync_from_device();
+                const uint8_t* old_bo =
+                    reinterpret_cast<const uint8_t*>(cache4_.data());
+                uint8_t* new_bo = reinterpret_cast<uint8_t*>(new_plane.data());
+                for (int r = 0; r < (int)rows; r++)
+                    for (int h = 0; h < qwen38::tq4::PLANE4_HEADS; h++) {
+                        std::memcpy(new_bo + t.p4.k_code_at(r, h),
+                                    old_bo + old_p4.k_code_at(r, h),
+                                    qwen38::tq4::PLANE4_CODE_BYTES);
+                        qwen38::tq4::store_rms16(
+                            new_bo + t.p4.k_rms_at(r, h),
+                            qwen38::tq4::load_rms16(old_bo + old_p4.k_rms_at(r, h)));
+                        std::memcpy(new_bo + t.p4.v_code_at(r, h),
+                                    old_bo + old_p4.v_code_at(r, h),
+                                    qwen38::tq4::PLANE4_CODE_BYTES);
+                        qwen38::tq4::store_rms16(
+                            new_bo + t.p4.v_rms_at(r, h),
+                            qwen38::tq4::load_rms16(old_bo + old_p4.v_rms_at(r, h)));
+                    }
+            }
+            new_plane.sync_to_device();
+            cache4_ = std::move(new_plane);
+            _release_staging();
+            plane_rows_ = t.plane_rows();
+            packed_ = true;
+            return;
+        }
+        buffer<bf16> new_cache = eng_->app.create_bo_buffer<bf16>(t.kv_cache_size);
+        new_cache.memset((bf16)0);
+        cache_.sync_from_device();
+        std::memcpy(new_cache.data() + t.k_at(0),
+                    cache_.data() + 0, rows * DKV * sizeof(bf16));
+        std::memcpy(new_cache.data() + t.v_at(0),
+                    cache_.data() + old_plane * DKV,
+                    rows * DKV * sizeof(bf16));
         cache_ = std::move(new_cache);
         cache_.sync_to_device();
         cache4_ = eng_->app.create_bo_buffer<bf16>(t.plane4_words());
@@ -642,15 +666,6 @@ public:
         cache4_.sync_to_device();
         plane_rows_ = new_plane;
         packed_ = false;
-        if (was_packed) {
-            if (seen_ > 0) {
-                to_packed();
-            } else {
-                // Empty cache: the freshly zeroed plane stays the truth.
-                packed_ = true;
-                _release_staging();
-            }
-        }
     }
 
     // ---- state -------------------------------------------------------------
@@ -852,6 +867,82 @@ public:
         seen_ = n;
     }
 
+    /// Incremental plane4 append: pack rows [seen_, seen_+n) straight into
+    /// `cache4_` at their group/chunk/row addresses, including a `seen_ % 16`
+    /// offset and a partial 16-key tail. Only the affected byte ranges are
+    /// synced, so rows the device wrote earlier are never overwritten from a
+    /// stale host copy. Leaves `packed_ == true`.
+    void append_rows_plane4(const float* k, const float* v, int n) {
+        const attn_layout& t = eng_->t;
+        if (!t.plane4)
+            throw std::runtime_error(
+                "npu_attn_layer::append_rows_plane4: the layout has no plane4");
+        if (n < 0 || seen_ + n > t.MAX_L)
+            throw std::runtime_error(
+                "npu_attn_layer::append_rows_plane4: " + std::to_string(n) +
+                " rows at cursor " + std::to_string(seen_) + " passes MAX_L " +
+                std::to_string(t.MAX_L));
+        if (cache4_.size() != t.plane4_words())
+            throw std::runtime_error(
+                "npu_attn_layer::append_rows_plane4: the 4-bit plane BO was not resized");
+        const int base_row = seen_;
+        if (n > 0) {
+            const size_t DKV = (size_t)t.DK;
+            const int H = (int)(DKV / (size_t)t.DH);
+            std::vector<std::pair<size_t, size_t>> ranges;
+            ranges.reserve((size_t)n * (size_t)H * 8);
+            auto add_range = [&ranges](size_t off, size_t len) {
+                ranges.emplace_back(off, off + len);
+            };
+            for (int r = 0; r < n; r++) {
+                const int tr = base_row + r;
+                for (int h = 0; h < H; h++) {
+                    add_range(t.p4.k_code_at(tr, h), qwen38::tq4::PLANE4_CODE_BYTES);
+                    add_range(t.p4.k_rms_at(tr, h), qwen38::tq4::PLANE4_RMS_KEY_STRIDE);
+                    add_range(t.p4.v_code_at(tr, h), qwen38::tq4::PLANE4_CODE_BYTES);
+                    add_range(t.p4.v_rms_at(tr, h), qwen38::tq4::PLANE4_RMS_KEY_STRIDE);
+                }
+            }
+            std::sort(ranges.begin(), ranges.end());
+            std::vector<std::pair<size_t, size_t>> merged;
+            for (const auto& iv : ranges) {
+                if (!merged.empty() && iv.first <= merged.back().second)
+                    merged.back().second = std::max(merged.back().second, iv.second);
+                else
+                    merged.push_back(iv);
+            }
+            // Bring the affected cache lines up to date first: a 4-byte RMS
+            // slot shares a line with neighbouring keys, so writing from a
+            // stale host mapping and flushing would clobber device rows.
+            for (const auto& iv : merged)
+                cache4_.sync_range_from_device_exact(iv.first, iv.second - iv.first);
+            uint8_t* bo = reinterpret_cast<uint8_t*>(cache4_.data());
+            for (int r = 0; r < n; r++) {
+                const int tr = base_row + r;
+                const float* kr = k + (size_t)r * DKV;
+                const float* vr = v + (size_t)r * DKV;
+                for (int h = 0; h < H; h++) {
+                    uint8_t* kc = bo + t.p4.k_code_at(tr, h);
+                    uint8_t* kb = bo + t.p4.k_rms_at(tr, h);
+                    uint8_t* vc = bo + t.p4.v_code_at(tr, h);
+                    uint8_t* vb = bo + t.p4.v_rms_at(tr, h);
+                    std::memset(kb, 0, qwen38::tq4::PLANE4_RMS_KEY_STRIDE);
+                    std::memset(vb, 0, qwen38::tq4::PLANE4_RMS_KEY_STRIDE);
+                    qwen38::tq4::pack_row_k4(
+                        kr + (size_t)h * t.DH, tq4_seed, tq4_cb, kc,
+                        reinterpret_cast<uint16_t*>(kb));
+                    qwen38::tq4::pack_row_v4(
+                        vr + (size_t)h * t.DH, tq4_seed, tq4_cb, vc,
+                        reinterpret_cast<uint16_t*>(vb));
+                }
+            }
+            for (const auto& iv : merged)
+                cache4_.sync_range_to_device_exact(iv.first, iv.second - iv.first);
+        }
+        packed_ = true;
+        seen_ = base_row + n;
+    }
+
     /// Append `n` CPU-computed k/v rows at the current cursor and advance it.
     ///
     /// `mirror_from_cpu` relative to the cursor rather than absolute, and it is
@@ -874,6 +965,14 @@ public:
                 "npu_attn_layer::append_rows: " + std::to_string(n) +
                 " rows at cursor " + std::to_string(seen_) + " passes MAX_L " +
                 std::to_string(t.MAX_L));
+        // Direct plane4: while the 4-bit plane is the truth, an append writes
+        // there and never materialises the 4x bf16 staging. The bf16 staging
+        // path below remains for the long-prefill core (L > 8), where
+        // _prefill_with_mm() deliberately makes the staging current first.
+        if (t.plane4 && eng_->direct_plane4 && packed_) {
+            append_rows_plane4(k, v, n);
+            return;
+        }
         const int base_row = seen_;
         // The prefill path calls this once per layer per window with n = L, so
         // it is 16 x L x 2048 conversions and wants the vectorised loop; the
@@ -947,8 +1046,20 @@ public:
 
     /// Repack the bf16 cache rows into TQ4 slots (before a prefill dispatch).
     void to_packed() {
-        if (!qwen38::tq4::enabled() || packed_ || seen_ == 0) return;
+        if (!qwen38::tq4::enabled() || packed_) return;
         const attn_layout& t = eng_->t;
+        if (seen_ == 0) {
+            if (t.plane4) {
+                // An empty staging still leaves the plane as the truth; zero
+                // any rows from a previous context so a later verify append
+                // cannot be mixed with stale plane data.
+                cache4_.memset((bf16)0);
+                cache4_.sync_to_device();
+                packed_ = true;
+                _release_staging();
+            }
+            return;
+        }
         const size_t DKV = (size_t)t.DK;
         const int H = (int)(DKV / (size_t)t.DH);
         if (t.plane4) {
@@ -1066,6 +1177,9 @@ public:
         static const int bits = qwen38::tq_sim::env_bits();
         if (bits <= 0 || n <= 0) return;
         const attn_layout& t = eng_->t;
+        // Direct plane4: the 4-bit plane is the truth and the decode/verify
+        // path must not expand the bf16 staging for a host probe.
+        if (t.plane4 && eng_->direct_plane4 && packed_) return;
         // Plane4: the probe lives on the bf16 staging plane; unpack if a
         // previous pass left the 4-bit plane current, and mark it stale so the
         // next dispatch re-packs from the quantized rows.
@@ -1115,6 +1229,9 @@ public:
     std::vector<float> read_v(int base, int n) { return _read_plane(1, base, n); }
 
     buffer<bf16>& cache() { return cache_; }
+    buffer<bf16>& cache4() { return cache4_; }
+    size_t plane4_words() const { return eng_->t.plane4_words(); }
+    bool packed() const { return packed_; }
 
     /// This layer's staged projections, for a second bitstream to read.
     ///

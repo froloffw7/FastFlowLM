@@ -9,6 +9,7 @@
 #include "prefill/npu/delta_proj.hpp"
 #include "prefill/npu/prefill_attn_op.hpp"
 #include "prefill/npu/prefill_attn_headpar_op.hpp"
+#include "prefill/npu/prefill_attn_headpar_plane4_op.hpp"
 #include "prefill/npu/prefill_proj.hpp"
 #include "qwen3_8mtp_model_def.hpp"
 #include "verify/npu/attn_layer.hpp"
@@ -69,6 +70,7 @@ public:
                const std::string& prefill_xclbin_path,
                const std::string& prefill8_xclbin_path,
                const std::string& prefill_headpar_xclbin_path,
+               const std::string& prefill_headpar_plane4_xclbin_path,
                const std::string& proj_xclbin_path,
                const std::string& deltanet_xclbin_path,
                const std::string& conv_xclbin_path,
@@ -158,6 +160,9 @@ public:
         }
         _build_prefill8(npu, prefill8_xclbin_path);
         _build_prefill_headpar(npu, prefill_headpar_xclbin_path);
+        const bool plane4_headpar =
+            _build_prefill_headpar_plane4(npu, prefill_headpar_plane4_xclbin_path);
+        if (attn_eng_) attn_eng_->direct_plane4 = plane4_headpar;
         _build_prefill_proj(npu, proj_xclbin_path);
         _build_delta_net(desc, npu, deltanet_xclbin_path, conv_xclbin_path);
     }
@@ -178,6 +183,14 @@ public:
     /// The head-parallel core (24 heads over 24 CTs, two q hubs). Null unless
     /// the bitstream is staged; `prefill_attn_block` gates on FLM_Q38_HEADPAR.
     q38npu::prefill_attn_op_headpar* prefill_headpar() { return prefill_headpar_op_.get(); }
+
+    /// The plane4 head-parallel core (L <= 8 directly over `cache4_`). Null
+    /// unless FLM_TQ4_PLANE4 is on, the xclbin is staged and neither
+    /// FLM_Q38_HEADPAR=0 nor FLM_Q38_HEADPAR_PLANE4=0 disables it.
+    q38npu::prefill_attn_op_headpar_plane4* prefill_headpar_plane4() {
+        return prefill_headpar_plane4_op_.get();
+    }
+    bool has_headpar_plane4() const { return prefill_headpar_plane4_op_ != nullptr; }
 
     /// The NPU attention layer at `i`, or null if layer `i` is a delta-net
     /// block. Non-owning -- `layers_` owns it.
@@ -280,6 +293,8 @@ public:
         prefill_op_.reset();
         prefill8_op_.reset();
         prefill_headpar_op_.reset();
+        prefill_headpar_plane4_op_.reset();
+        if (attn_eng_) attn_eng_->direct_plane4 = false;
         prefill_proj_.reset();
         delta_proj_.reset();
         delta_net_.reset();
@@ -297,6 +312,8 @@ public:
         if (prefill_op_ && attn_eng_) prefill_op_->set_layout(attn_eng_->t);
         if (prefill8_op_ && attn_eng_) prefill8_op_->set_layout(attn_eng_->t);
         if (prefill_headpar_op_ && attn_eng_) prefill_headpar_op_->set_layout(attn_eng_->t);
+        if (prefill_headpar_plane4_op_ && attn_eng_)
+            prefill_headpar_plane4_op_->set_layout(attn_eng_->t);
     }
 
     void save_state(state_slot s)    { for (auto& l : layers_) l->save_state(s); }
@@ -414,6 +431,45 @@ private:
         );
     }
 
+
+    /// Register the plane4 head-parallel attention core
+    /// (attention_prefill_headpar_plane4.xclbin). Only meaningful under
+    /// FLM_TQ4_PLANE4; a missing file is a silent fallback to the bf16
+    /// headpar -> lq8 -> lq16 chain unless FLM_Q38_HEADPAR_PLANE4 was set
+    /// explicitly. FLM_Q38_HEADPAR=0 and FLM_Q38_HEADPAR_PLANE4=0 are
+    /// kill-switches.
+    bool _build_prefill_headpar_plane4(npu_xclbin_manager* npu,
+                                       const std::string& path) {
+        const char* e = std::getenv("FLM_Q38_HEADPAR_PLANE4");
+        const bool explicit_on  = e && e[0] && e[0] != '0';
+        const bool explicit_off = e && e[0] && e[0] == '0';
+        if (explicit_off) return false;
+        if (!qwen38::tq4::plane4()) {
+            if (explicit_on)
+                throw std::runtime_error(
+                    "FLM_Q38_HEADPAR_PLANE4=1 needs FLM_TQ4_PLANE4=1");
+            return false;
+        }
+        const char* hp = std::getenv("FLM_Q38_HEADPAR");
+        if (hp && hp[0] && hp[0] == '0') return false;
+        if (!std::filesystem::exists(path)) {
+            if (explicit_on)
+                throw std::runtime_error(
+                    "layer_stack: no attention_prefill_headpar_plane4.xclbin (" +
+                    path + ") but FLM_Q38_HEADPAR_PLANE4 is set");
+            return false;
+        }
+        npu_app_manager* mgr = npu->register_xclbin(path);
+        prefill_headpar_plane4_op_ =
+            std::make_unique<q38npu::prefill_attn_op_headpar_plane4>(
+                mgr->create_app(), attn_eng_->t,
+                q38npu::headpar_plane4_attn::rtp_addresses{});
+        header_print("FLM",
+            "prefill head-parallel plane4 attention core active for L <= 8 "
+            "(attention_prefill_headpar_plane4.xclbin, 24 heads; "
+            "FLM_Q38_HEADPAR_PLANE4=0 disables)");
+        return true;
+    }
 
     /// Register the head-parallel attention core
     /// (attention_prefill_headpar.xclbin). Registered whenever the file is
@@ -641,6 +697,9 @@ private:
     /// The head-parallel core for the same window; optional, defaulted on for
     /// L <= 8 when staged, FLM_Q38_HEADPAR=0 disables.
     std::unique_ptr<q38npu::prefill_attn_op_headpar> prefill_headpar_op_;
+    /// The plane4 head-parallel core (L <= 8 over the 4-bit plane directly).
+    std::unique_ptr<q38npu::prefill_attn_op_headpar_plane4>
+        prefill_headpar_plane4_op_;
     /// Non-owning, parallel to layers_; null wherever the layer is not an NPU
     /// attention block.
     std::vector<q38npu::npu_attn_layer*>        npu_attn_;

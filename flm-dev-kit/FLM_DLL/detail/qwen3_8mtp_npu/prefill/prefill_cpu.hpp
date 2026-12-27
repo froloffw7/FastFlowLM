@@ -78,6 +78,8 @@ struct prefill_attn_block {
         q38npu::prefill_attn_op*  op    = stack->prefill_attn();
         q38npu::prefill_attn_op_lq8* op8 = stack->prefill8();
         q38npu::prefill_attn_op_headpar* oph = stack->prefill_headpar();
+        q38npu::prefill_attn_op_headpar_plane4* oph4 =
+            stack->prefill_headpar_plane4();
         q38npu::prefill_proj*     proj  = stack->prefill_proj();
         q38npu::npu_attn_layer*   dev   = stack->npu_attn(idx);
         cpu_ref::attention_layer* half  = stack->attn_half(idx);
@@ -104,7 +106,10 @@ struct prefill_attn_block {
         // Host-side TurboQuant probe: quantize this window's rows before the
         // core reads them, so the whole cache is quantized on write. No-op
         // unless FLM_TQ_SIM_BITS is set.
-        dev->quantize_rows(base, L);
+        const bool plane4_headpar_on =
+            qwen38::tq4::plane4() && stack->has_headpar_plane4();
+        if (!(plane4_headpar_on && L <= 8 && dev->packed()))
+            dev->quantize_rows(base, L);
         PREFILL8_PROF_TICK("attn:append_rows");
 
         attn_.resize((size_t)L * DQ);          // run() writes every row
@@ -120,7 +125,11 @@ struct prefill_attn_block {
             const char* e = std::getenv("FLM_Q38_HEADPAR");
             return !e || !e[0] || e[0] != '0';
         }();
-        if (headpar_on && oph != nullptr && L <= 8)
+        const bool bf16_domain =
+            !qwen38::tq4::enabled() || qwen38::tq4::prefill_bf16();
+        if (plane4_headpar_on && oph4 != nullptr && L <= 8 && dev->packed())
+            oph4->run(qh_.data(), L, base, dev->cache4(), attn_.data());
+        else if (headpar_on && bf16_domain && oph != nullptr && L <= 8)
             oph->run(qh_.data(), L, base, dev->cache(), attn_.data());
         else if (lq8_on && op8 != nullptr && L <= 8)
             op8->run(qh_.data(), L, base, dev->cache(), attn_.data());
