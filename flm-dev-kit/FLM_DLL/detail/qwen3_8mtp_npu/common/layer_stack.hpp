@@ -91,7 +91,7 @@ public:
             attn_rtp.qk = q38npu::attn_rtp_addresses::tq4_qk;
         // The two facts whose disagreement hangs the pass, together on one
         // line: the file the flag picked and the words the engine writes.
-        header_print("FLM", "attention verify: "
+        header_print("FLM", "Attention verify: "
                                 << std::filesystem::path(xclbin_path).filename().string()
                                 << ", RTP qk " << attn_rtp.qk << ", kv " << attn_rtp.kv);
         attn_eng_ = std::make_unique<q38npu::attn_engine>(
@@ -162,6 +162,8 @@ public:
         _build_prefill_headpar(npu, prefill_headpar_xclbin_path);
         const bool plane4_headpar =
             _build_prefill_headpar_plane4(npu, prefill_headpar_plane4_xclbin_path);
+        if (!plane4_headpar)
+            header_print("FLM", "Falling back to bf16 headpar/lq8");
         if (attn_eng_) attn_eng_->direct_plane4 = plane4_headpar;
         _build_prefill_proj(npu, proj_xclbin_path);
         _build_delta_net(desc, npu, deltanet_xclbin_path, conv_xclbin_path);
@@ -401,7 +403,7 @@ private:
                     std::make_unique<cpu_ref::attention_layer>(w, (int)i, /*max_len=*/0);
 
         DEBUG_BLOCK(2,
-            header_print("FLM", "prefill attention on the NPU (attn.xclbin, one "
+            header_print("FLM", "Prefill attention on the NPU (attn.xclbin, one "
                                 "dispatch per layer, L padded to " +
                                 std::to_string(q38npu::prefill_attn_op::CHUNK) + ")");
         );
@@ -434,7 +436,7 @@ private:
 
     /// Register the plane4 head-parallel attention core
     /// (attention_prefill_headpar_plane4.xclbin). Only meaningful under
-    /// FLM_TQ4_PLANE4; a missing file is a silent fallback to the bf16
+    /// FLM_TQ4_PLANE4; a missing file is logged and falls back to the bf16
     /// headpar -> lq8 -> lq16 chain unless FLM_Q38_HEADPAR_PLANE4 was set
     /// explicitly. FLM_Q38_HEADPAR=0 and FLM_Q38_HEADPAR_PLANE4=0 are
     /// kill-switches.
@@ -443,20 +445,33 @@ private:
         const char* e = std::getenv("FLM_Q38_HEADPAR_PLANE4");
         const bool explicit_on  = e && e[0] && e[0] != '0';
         const bool explicit_off = e && e[0] && e[0] == '0';
-        if (explicit_off) return false;
         if (!qwen38::tq4::plane4()) {
             if (explicit_on)
                 throw std::runtime_error(
                     "FLM_Q38_HEADPAR_PLANE4=1 needs FLM_TQ4_PLANE4=1");
             return false;
         }
+        if (explicit_off) {
+            header_print("FLM",
+                "Prefill head-parallel plane4 attention core disabled by "
+                "environment");
+            return false;
+        }
         const char* hp = std::getenv("FLM_Q38_HEADPAR");
-        if (hp && hp[0] && hp[0] == '0') return false;
+        if (hp && hp[0] && hp[0] == '0') {
+            header_print("FLM",
+                "Prefill head-parallel plane4 attention core disabled by "
+                "environment");
+            return false;
+        }
         if (!std::filesystem::exists(path)) {
             if (explicit_on)
                 throw std::runtime_error(
                     "layer_stack: no attention_prefill_headpar_plane4.xclbin (" +
                     path + ") but FLM_Q38_HEADPAR_PLANE4 is set");
+            header_print("FLM",
+                "Prefill head-parallel plane4 attention core not found (" +
+                path + ")");
             return false;
         }
         npu_app_manager* mgr = npu->register_xclbin(path);
@@ -465,7 +480,7 @@ private:
                 mgr->create_app(), attn_eng_->t,
                 q38npu::headpar_plane4_attn::rtp_addresses{});
         header_print("FLM",
-            "prefill head-parallel plane4 attention core active for L <= 8 "
+            "Prefill head-parallel plane4 attention core active for L <= 8 "
             "(attention_prefill_headpar_plane4.xclbin, 24 heads; "
             "FLM_Q38_HEADPAR_PLANE4=0 disables)");
         return true;
@@ -490,8 +505,8 @@ private:
         prefill_headpar_op_ = std::make_unique<q38npu::prefill_attn_op_headpar>(
             mgr->create_app(), attn_eng_->t, q38npu::headpar_attn::rtp_addresses{});
         header_print("FLM", std::string(explicit_on
-            ? "prefill head-parallel attention core enabled (attention_prefill_headpar.xclbin, 24 heads)"
-            : "prefill head-parallel attention core by default for L <= 8 "
+            ? "Prefill head-parallel attention core enabled (attention_prefill_headpar.xclbin, 24 heads)"
+            : "Prefill head-parallel attention core by default for L <= 8 "
               "(attention_prefill_headpar.xclbin, 24 heads; FLM_Q38_HEADPAR=0 disables)"));
         DEBUG_BLOCK(2,
             header_print("FLM", "head-parallel attention core "
@@ -524,7 +539,7 @@ private:
             mgr, attn_eng_->t, q38npu::dequant_mm_rtp_addresses{});
 
         DEBUG_BLOCK(2,
-            header_print("FLM", "the 16 attention layers' projections on the NPU "
+            header_print("FLM", "The 16 attention layers' projections on the NPU "
                                 "(dequant_mm.xclbin, 4 dispatches per 512-row "
                                 "tile)");
         );
@@ -579,7 +594,7 @@ private:
                     staging, t, w, (int)i);
 
         DEBUG_BLOCK(2,
-            header_print("FLM", "the 48 delta-net layers' projections on the NPU "
+            header_print("FLM", "The 48 delta-net layers' projections on the NPU "
                                 "(dequant_mm.xclbin, 9.98 GiB resident)");
         );
     }
@@ -619,7 +634,7 @@ private:
             q38npu::delta_verify_layout::build(desc.delta, /*L=*/8));
 
         DEBUG_BLOCK(2,
-            header_print("FLM", "the 48 delta-net layers on the NPU whole "
+            header_print("FLM", "The 48 delta-net layers on the NPU whole "
                                 "(deltanet_layer.xclbin, one dispatch per layer "
                                 "per 8 rows; the state replay overlaps the next "
                                 "layer's)");
@@ -671,7 +686,7 @@ private:
                     staging, *delta_halves_[i]);
 
         DEBUG_BLOCK(2,
-            header_print("FLM", "the 48 delta-net layers' recurrence on the NPU "
+            header_print("FLM", "The 48 delta-net layers' recurrence on the NPU "
                                 "(conv1d + GateDeltaNet_prefill, L padded to " +
                                 std::to_string(q38npu::delta_net_op::MT_L) +
                                 ", windows of " +
