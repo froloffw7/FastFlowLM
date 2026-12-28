@@ -17,7 +17,7 @@ import uuid
 
 from ..client import HttpError
 from ..harness import ServerGone, expect, skip, warn
-from ..plan import WHISPER_FAMILIES
+from ..plan import EMBEDDING_FAMILIES, WHISPER_FAMILIES
 from ..server import ServerError
 
 NAME = "serving"
@@ -56,9 +56,17 @@ DISCONNECT_AFTER = 4
 
 UNKNOWN_MODEL = "npu-test-no-such-model:1b"
 
+# The tiers of the cases after load, which skip when it fails.
+AFTER_LOAD_TIERS = {"queue-full": "core", "concurrent-complete": "core",
+                    "client-disconnect": "core", "api-cancel": "full",
+                    "unknown-model": "variant", "model-switch": "core"}
+# Why the queue cases need no sensitive tag (ci/test_sensitive_tags.py asks
+# it of every serving case).
+QUEUE_ONLY = "queue and thread logic only; the CPU http-guard tests cover admission"
+
 # Families /v1/models leaves out (get_all_models_openai in model_list.hpp):
 # they are served by their own endpoints, not chat.
-NOT_LISTED = WHISPER_FAMILIES | {"embed-gemma", "d3", "d1-omni"}
+NOT_LISTED = WHISPER_FAMILIES | EMBEDDING_FAMILIES | {"d3", "d1-omni", "d1"}
 
 
 def run(ctx) -> None:
@@ -71,7 +79,9 @@ def run(ctx) -> None:
         with ctx.server(NAME, ["-q", str(QUEUE_LEN)]) as server:
             _cases(ctx, server, primary, secondary)
         with ctx.server(f"{NAME}-warm-npu", [primary, "--max-loaded-models", "2"]) as server:
-            with ctx.case(NAME, "warm-named-npu", primary, server) as case:
+            with ctx.case(NAME, "warm-named-npu", primary, server, tier="core",
+                          os_reviewed="loads one model, so the Windows-only memory check "
+                                      "for a second resident model is not reached") as case:
                 _warm_named_npu(server.client, primary, case)
     except ServerError as exc:
         ctx.not_attempted(NAME, models, f"server did not start: {exc}")
@@ -84,7 +94,9 @@ def run(ctx) -> None:
 def _cases(ctx, server, primary: str, secondary: str | None) -> None:
     client = server.client
 
-    with ctx.case(NAME, "models-endpoint", server=server) as case:
+    with ctx.case(NAME, "models-endpoint", server=server, tier="core", scope="once",
+                  os_reviewed="compares the server with `flm list` of the same binary") as case:
+        case.gate()
         listing = client.get_json("/v1/models", timeout=60)
         expect(listing.get("object") == "list", f"object is {listing.get('object')!r}, not 'list'")
         entries = listing.get("data")
@@ -101,21 +113,26 @@ def _cases(ctx, server, primary: str, secondary: str | None) -> None:
         expect(not missing, f"catalog chat models missing: {', '.join(missing[:10])}")
         expect(not extra, f"listed but not chat models of the catalog: {', '.join(extra[:10])}")
 
-    with ctx.case(NAME, "load", primary, server) as case:
+    with ctx.case(NAME, "load", primary, server, tier="core", sensitive=("os",),
+                  guards="client-disconnect needs it (#680, #1261)") as case:
         reply = _ask(client, primary, ANSWERS[0][0])
         case.data["load_duration"] = reply.usage.get("load_duration")
         expect(reply.content.strip(), "empty content")
     if not case.ok:
         for name in ("queue-full", "concurrent-complete", "client-disconnect", "api-cancel",
                      "unknown-model", "model-switch"):
-            with ctx.case(NAME, name, primary, server):
+            with ctx.case(NAME, name, primary, server, tier=AFTER_LOAD_TIERS[name],
+                          os_reviewed="records a skip only") as case:
+                case.gate()
                 skip(f"{primary} did not load")
         return
 
-    with ctx.case(NAME, "queue-full", primary, server) as case:
+    with ctx.case(NAME, "queue-full", primary, server, tier="core",
+                  os_reviewed=QUEUE_ONLY) as case:
         _queue_full(ctx, client, primary, case)
 
-    with ctx.case(NAME, "concurrent-complete", primary, server) as case:
+    with ctx.case(NAME, "concurrent-complete", primary, server, tier="core",
+                  os_reviewed=QUEUE_ONLY) as case:
         expect(_wait_idle(client, IDLE_TIMEOUT), "NPU still busy before the case started")
         # Each prompt alone first, for its greedy reference reply; then all at
         # once. Comparing against the model's own replies tests routing alone,
@@ -149,15 +166,21 @@ def _cases(ctx, server, primary: str, secondary: str | None) -> None:
             # reply that differs without matching another's is not a mix-up.
             warn("replies differed from the same prompt sent alone: " + "; ".join(drifted))
 
-    with ctx.case(NAME, "client-disconnect", primary, server) as case:
+    with ctx.case(NAME, "client-disconnect", primary, server, tier="core",
+                  sensitive=("os", "runtime"),
+                  guards="#680 (slot leak on a client abort), #1261 (blocking peek)") as case:
         _client_disconnect(ctx, server, primary, case)
     _recover(ctx, server, client, primary, "client-disconnect")
 
-    with ctx.case(NAME, "api-cancel", primary, server) as case:
+    with ctx.case(NAME, "api-cancel", primary, server, tier="full",
+                  os_reviewed="/api/cancel flips an in-process cancellation token: no OS path") as case:
+        case.gate()
         _api_cancel(ctx, client, primary, case)
     _recover(ctx, server, client, primary, "api-cancel")
 
-    with ctx.case(NAME, "unknown-model", primary, server) as case:
+    with ctx.case(NAME, "unknown-model", primary, server, tier="variant",
+                  os_reviewed="no OS logic: the name is refused before any load") as case:
+        case.gate()
         try:
             body = client.post_json("/v1/chat/completions", {
                 "model": UNKNOWN_MODEL, "stream": False, "max_tokens": SHORT_TOKENS,
@@ -176,7 +199,8 @@ def _cases(ctx, server, primary: str, secondary: str | None) -> None:
         # 404, as OpenAI answers a model that does not exist.
         expect(status == 404, f"unknown model answered HTTP {status}")
 
-    with ctx.case(NAME, "model-switch", primary, server) as case:
+    with ctx.case(NAME, "model-switch", primary, server, tier="core", sensitive=("runtime",),
+                  guards="#1282: unloading and reloading an engine on HRX") as case:
         if not secondary:
             skip("one model in the plan; a switch needs two")
         prompt, word = ANSWERS[0]
@@ -206,9 +230,16 @@ def _warm_named_npu(client, model: str, case) -> None:
                      completion_tokens=reply.usage.get("completion_tokens"), resident=resident)
     expect(served == model and reply.finish_reason in ("stop", "length") and reply.content.strip(),
            f"invalid warm reply from {served}: {reply.finish_reason}, {reply.content[:120]!r}")
+    # Messages and Responses run on the same loaded engine (that turns overlap is test_http_session's to show).
+    for path, body in (
+            ("/v1/messages", {"max_tokens": SHORT_TOKENS, "messages": [{"role": "user", "content": ANSWERS[0][0]}]}),
+            ("/v1/responses", {"max_output_tokens": SHORT_TOKENS, "input": ANSWERS[0][0]})):
+        served = client.post_json(path, {"model": model, **body}, timeout=120)
+        expect(served.get("model") == model and served["usage"]["output_tokens"] > 0,
+               f"invalid warm reply on {path}: {str(served)[:200]}")
     after = client.get_json("/api/ps")["models"]
     expect([(entry["name"], entry["details"].get("device")) for entry in after] == expected,
-           "warm Chat changed the resident model or device")
+           "a warm turn changed the resident model or device")
 
 
 def _queue_full(ctx, client, model: str, case) -> None:
@@ -292,23 +323,10 @@ def _client_disconnect(ctx, server, model: str, case) -> None:
 
 
 def _api_cancel(ctx, client, model: str, case) -> None:
-    # Off until the server bug is fixed: handle_request registers every request
-    # under the request_id in its body, /api/cancel included, so a cancel by id
-    # cancels itself and never reaches its target (src/server/server.cpp,
-    # process_task). Delete this line to turn the case back on.
-    skip("disabled: /api/cancel cancels itself rather than the request it names (server bug)")
     # /api/cancel finds a request by the request_id of its JSON body
     # (WebServer::handle_request registers it), which an OpenAI chat body
     # may carry like any other field.
     reply = client.post_json("/api/cancel", {"request_id": _request_id("none")}, timeout=30)
-    if reply.get("cancelled") is True:
-        # Known server bug: handle_request registers every request under the
-        # request_id in its body, /api/cancel included, so the cancel request
-        # replaces the target's entry and then cancels itself
-        # (src/server/server.cpp, process_task). A cancel by id never reaches
-        # its target until that is fixed; this turns back into a failure then.
-        warn("known server bug: /api/cancel cancels itself rather than the request "
-             "it names (server.cpp registers the cancel request under that request_id)")
     expect(reply.get("cancelled") is False, f"cancelling an unknown id answered {reply}")
 
     expect(_wait_idle(client, IDLE_TIMEOUT), "NPU still busy before the case started")
@@ -349,7 +367,8 @@ def _recover(ctx, server, client, model: str, after: str) -> None:
     """
     if _wait_idle(client, RELEASE_TIMEOUT):
         return
-    with ctx.case(NAME, "npu-stuck", model, server) as case:
+    with ctx.case(NAME, "npu-stuck", model, server, tier="core",
+                  os_reviewed="records the restart after a failed cancellation case") as case:
         case.data["after"] = after
         restarted = server.restart()
         case.data["restarted"] = restarted

@@ -9,6 +9,7 @@
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "runner.hpp"
 #include "server.hpp"
+#include "dual_serve.hpp"
 #include "model_list.hpp"
 #include "build_features.hpp"
 #include "AutoModel/model_backend.hpp"
@@ -19,13 +20,20 @@
 #include "AutoModel/local_model_oga.hpp"
 #include "utils/utils.hpp"
 #include "utils/npu_platform.hpp"
+#include "utils/async_console.hpp"
 #include "program_args.hpp"
 #include "AutoModel/local_model_npu.hpp"
 #include "minja/chat-template.hpp"
+#include "whisper/whisper_family.hpp"
+#ifndef FLM_NO_AUDIO
+#include "qwen3_tts/modeling_qwen3_tts.hpp"
+#endif
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <tuple>
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -602,10 +610,153 @@ static bool register_local_model(program_args_t& args, model_list& models, const
     }
 }
 
+///@brief `flm list --check-updates`: every installed oga-hipep model, or the one args.model_tag names,
+///       against the newest revision of its Hugging Face repo
+///@return the exit code
+///@note Reads only: `flm pull <tag> --update` is what downloads the newer files.
+static int list_model_updates(model_list& models, ModelDownloader& downloader, const program_args_t& args) {
+    namespace update = flm::model_update;
+    if (args.list_filter == "not-installed") {
+        header_print("ERROR", "--check-updates compares installed models; it does not combine with --filter not-installed");
+        return 1;
+    }
+    std::string only;
+    if (!args.model_tag.empty() && args.model_tag != "model-faker") {
+        only = models.rectify_model_tag(args.model_tag);
+        if (!models.is_model_supported(only)) {
+            header_print("ERROR", "Model not found: " << args.model_tag << "; Please check with `flm list` and try again.");
+            return 1;
+        }
+        if (!update::tracks_updates(models.get_model_info(only).second)) {
+            header_print("ERROR", only << " is not an oga-hipep model from a Hugging Face repo; --check-updates "
+                                          "compares those only. Other models change with FastFlowLM releases.");
+            return 1;
+        }
+    }
+    // Installed as `flm list --filter installed` has it: every file is there (nothing is hashed).
+    std::vector<nlohmann::json> installed;
+    const nlohmann::json catalog = models.get_all_models();
+    for (const auto& model : catalog["models"]) {
+        const std::string tag = model["name"].get<std::string>();
+        if ((!only.empty() && tag != only) || !update::tracks_updates(model)) continue;
+        if (downloader.is_model_downloaded(tag, true, /*fast_check=*/true) == ModelDownloader::ModelStatus::Ready) {
+            installed.push_back(model);
+        }
+    }
+    if (!only.empty() && installed.empty()) {
+        header_print("ERROR", only << " is not installed; run `flm pull " << only << "` first.");
+        return 1;
+    }
+
+    // Once the Hub is out of reach the other models skip it rather than each wait out the timeout.
+    std::string unreachable;
+    const update::Fetch fetch = [&unreachable](const std::string& url, bool use_hf_token) {
+        if (!unreachable.empty()) return download_utils::HttpResponse{0, {}, unreachable};
+        auto response = download_utils::http_get(url, use_hf_token);
+        if (response.status == 0) unreachable = response.error.empty() ? "no answer from Hugging Face" : response.error;
+        return response;
+    };
+
+    nlohmann::json output = {{"models", nlohmann::json::array()}};
+    if (!args.json_output) std::cout << "Models:" << std::endl;
+    for (auto& model : installed) {
+        const std::string tag = model["name"].get<std::string>();
+        nlohmann::json update_json;
+        std::string line;
+        const char* icon = " ❔";
+        try {
+            const update::Check check = downloader.check_update(tag, fetch);
+            update_json = update::to_json(check);
+            line = update::describe(check);
+            if (check.status == update::Status::UpToDate) icon = " ✅";
+            else if (check.status == update::Status::UpdateAvailable) icon = " ⬆️";
+        } catch (const std::exception& e) {
+            update_json = {{"status", "unknown"}, {"note", e.what()}};
+            line = std::string("not checked: ") + e.what();
+        }
+        if (args.json_output) {
+            model["installed"] = true;
+            model["update"] = std::move(update_json);
+            output["models"].push_back(std::move(model));
+        } else {
+            std::cout << "  - " << tag << (args.sub_process_mode ? "" : icon) << " " << line << std::endl;
+        }
+    }
+    if (args.json_output) {
+        std::cout << output.dump(4) << std::endl;
+    } else if (installed.empty()) {
+        std::cout << "  No installed oga-hipep models." << std::endl;
+    }
+    return 0;
+}
+
 ///@brief run the command line; main ends the process with its result
 ///@param argc the number of arguments
 ///@param argv the arguments
 ///@return the exit code
+/// \brief the family of a catalog tag ("" when the catalog has no family for it)
+static std::string family_of_tag(model_list& models, const std::string& tag) {
+    if (!models.is_model_supported(models.rectify_model_tag(tag))) return "";
+    return models.get_model_info(tag).second.value("details", nlohmann::json::object()).value("family", std::string());
+}
+
+#ifndef FLM_NO_AUDIO
+/// \brief `flm tts <tag> "<text>"`: speak the text into a WAV file
+static int run_tts(model_list& models, ModelDownloader& downloader, const program_args_t& args) {
+    const auto [tag, info] = models.get_model_info(args.model_tag);
+    switch (downloader.is_model_downloaded(tag, false, /*fast_check=*/true)) {
+        case ModelDownloader::ModelStatus::Ready:
+            break;
+        case ModelDownloader::ModelStatus::Outdated:
+        case ModelDownloader::ModelStatus::Missing:
+            if (!downloader.pull_model(tag, args.modelscope)) {
+                header_print("ERROR", "Failed to pull model: " + tag);
+                return 1;
+            }
+            break;
+        case ModelDownloader::ModelStatus::Incompatible:
+            header_print("ERROR", "Model is incompatible with this version of FastFlowLM: " + tag);
+            return 1;
+    }
+    const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
+    Qwen3TTS tts(utils::require_npu_device(nullptr, args.power_mode), args.preemption);
+    tts.load_model(models.get_model_path(tag), utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+    Qwen3TTS::options o;
+    o.text = args.tts_text;
+    o.voice = args.tts_voice;
+    o.instructions = args.tts_instructions;
+    o.language = args.tts_language;
+    o.seed = args.tts_seed;
+    o.ref_text = args.tts_ref_text;
+    o.x_vector_only = args.tts_x_vector_only;
+    if (!args.tts_ref_audio.empty()) {
+        std::ifstream clip(args.tts_ref_audio, std::ios::binary);
+        if (!clip) {
+            header_print("ERROR", "cannot read --ref-audio " << args.tts_ref_audio);
+            return 1;
+        }
+        o.ref_audio.assign(std::istreambuf_iterator<char>(clip), std::istreambuf_iterator<char>());
+    }
+    try {
+        const Qwen3TTS::result r = tts.synthesize(o, tag);
+        std::ofstream out(args.tts_output, std::ios::binary);
+        const std::string wav = Qwen3TTS::to_wav(r.samples);
+        out.write(wav.data(), (std::streamsize)wav.size());
+        if (!out) {
+            header_print("ERROR", "could not write " << args.tts_output);
+            return 1;
+        }
+        header_print("FLM", "Wrote " << args.tts_output << ": " << r.seconds << " s of speech, "
+                            << (r.clone.empty() ? "voice " + r.voice : "cloned voice (" + r.clone + ")")
+                            << ", language " << r.language << ", seed " << o.seed);
+    } catch (const Qwen3TTS::request_error& e) {
+        header_print("ERROR", e.what());
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 static int run_flm(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -740,7 +891,7 @@ static int run_flm(int argc, char* argv[]) {
     }
 
     const bool starts_model = parsed_args.command == "run" || parsed_args.command == "serve" ||
-                              parsed_args.command == "bench";
+                              parsed_args.command == "bench" || parsed_args.command == "tts";
 
     // An NPU folder runs on the kernels filed under xclbins/<model name>; pick that folder.
     if (!parsed_args.model_dir.empty()) {
@@ -760,11 +911,11 @@ static int run_flm(int argc, char* argv[]) {
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 #endif
 
-    if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench") {
+    if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench" || parsed_args.command == "tts") {
         parsed_args.model_tag = availble_models.rectify_model_tag(parsed_args.model_tag);
 #ifdef FLM_NO_AUDIO
         if (availble_models.is_audio_model_left_out(parsed_args.model_tag)) {
-            header_print("ERROR", parsed_args.model_tag << " is a speech-to-text model, not in this build: " << flm::kNoAudioMessage);
+            header_print("ERROR", parsed_args.model_tag << " is a speech model, not in this build: " << flm::kNoAudioMessage);
             return 1;
         }
 #endif
@@ -792,9 +943,29 @@ static int run_flm(int argc, char* argv[]) {
                 return 1;
             }
             const std::string asr_family = family_of(parsed_args.asr_tag);
-            const bool serve_only = asr_family == "r2t2" || asr_family == "cohere-transcribe2";
+            const bool serve_only = flm::is_qwen3_asr_family(asr_family) || flm::is_engine_asr_family(asr_family);
             if (!flm::is_whisper_family(asr_family) && !(serve_only && parsed_args.command == "serve")) {
                 header_print("ERROR", parsed_args.asr_tag << " is not an ASR model" << (serve_only ? " for `flm run`; use `flm serve`" : "") << "; use e.g. -a whisper-v3:turbo");
+                return 1;
+            }
+        }
+        if (!parsed_args.tts_tag.empty()) {
+#ifdef FLM_NO_AUDIO
+            header_print("ERROR", "--tts: " << flm::kNoAudioMessage);
+            return 1;
+#endif
+            parsed_args.tts_tag = availble_models.rectify_model_tag(parsed_args.tts_tag);
+            if (!availble_models.is_model_supported(parsed_args.tts_tag)) {
+                header_print("ERROR", "TTS model not found: " << parsed_args.tts_tag << "; Please check with `flm list` and try again.");
+                return 1;
+            }
+            if (!flm::is_tts_family(family_of(parsed_args.tts_tag))) {
+                header_print("ERROR", parsed_args.tts_tag << " is not a text-to-speech model; use e.g. --tts qwen3-tts:1.7b-customvoice");
+                return 1;
+            }
+            if (flm::is_tts_family(family_of(parsed_args.model_tag))) {
+                header_print("ERROR", parsed_args.model_tag << " is a text-to-speech model: serve it alone (`flm serve "
+                                      << parsed_args.model_tag << "`) or next to a chat model with --tts");
                 return 1;
             }
         }
@@ -806,6 +977,18 @@ static int run_flm(int argc, char* argv[]) {
             }
             if (!is_embedding_model(availble_models.get_model_info(parsed_args.embed_tag).second)) {
                 header_print("ERROR", parsed_args.embed_tag << " is not an embedding model; use e.g. -e embed-gemma:300m");
+                return 1;
+            }
+        }
+        if (!parsed_args.second_model_tag.empty()) {
+            try {
+                std::tie(parsed_args.model_tag, parsed_args.second_model_tag) = flm::residency::validate_dual_serve_models(
+                    availble_models, parsed_args, [&](const nlohmann::json& info) {
+                        return frontend_registry.generation_provider(info.at("details").at("family").get<std::string>(),
+                                                                     info.value("frontend_provider", std::string()));
+                    });
+            } catch (const std::exception& e) {
+                header_print("ERROR", "Cannot serve these two models together: " << e.what());
                 return 1;
             }
         }
@@ -833,20 +1016,26 @@ static int run_flm(int argc, char* argv[]) {
 
 #ifndef _WIN32
     // Raise memlock limit to accommodate the model being loaded
-    if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench")) {
+    if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench" || parsed_args.command == "tts")) {
         rlim_t model_size = 0;
         rlim_t asr_size = 0;
         rlim_t embedding_size = 0;
 
-        if (parsed_args.model_tag != "model-faker" && !parsed_args.model_tag.empty()) {
-            auto [resolved_tag, model_info] = availble_models.get_model_info(parsed_args.model_tag);
+        for (const auto& tag : {parsed_args.model_tag, parsed_args.second_model_tag}) {
+            if (tag == "model-faker" || tag.empty()) continue;
+            auto [resolved_tag, model_info] = availble_models.get_model_info(tag);
             if (model_info.contains("size")) {
-                model_size = model_info["size"].get<uint64_t>();
+                model_size += model_info["size"].get<uint64_t>();
             }
         }
         if (parsed_args.asr) {
             asr_size = 1000000000;
             header_print_g("FLM", "ASR mode enabled: reserving additional 1GB of memory");
+        }
+        if (!parsed_args.tts_tag.empty()) {
+            const uint64_t tts_size = availble_models.get_model_info(parsed_args.tts_tag).second.value("size", uint64_t{3000000000});
+            asr_size += tts_size;
+            header_print_g("FLM", "TTS model enabled: reserving additional " << tts_size / 1000000 << " MB of memory");
         }
         if (parsed_args.embed) {
             embedding_size = availble_models.get_model_info(parsed_args.embed_tag).second.value("size", uint64_t{300000000});
@@ -898,6 +1087,9 @@ static int run_flm(int argc, char* argv[]) {
 
         // Load the model list with the models directory as the base
         ModelDownloader downloader(availble_models);
+#if defined(FLM_ENABLE_OGA_HIPEP)
+        downloader.set_hipep_runtime(flm::model_update::parse_version(flm::oga::HipEpRuntimeVersion()));
+#endif
         if (parsed_args.dry_run) {
             std::cout << downloader.preview_pull(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);
             return 0;
@@ -922,20 +1114,47 @@ static int run_flm(int argc, char* argv[]) {
                                   << parsed_args.model_tag << "` and POST /v1/embeddings");
             return 1;
         }
+        if ((parsed_args.command == "run" || parsed_args.command == "bench") &&
+            parsed_args.model_tag != "model-faker" &&
+            flm::catalog::is_rerank_model(availble_models.get_model_info(parsed_args.model_tag).second)) {
+            header_print("ERROR", parsed_args.model_tag << " is a reranking model: use `flm serve "
+                                  << parsed_args.model_tag << "` and POST /v1/rerank");
+            return 1;
+        }
         if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench") &&
             parsed_args.model_tag != "model-faker" &&
-            availble_models.get_model_info(parsed_args.model_tag).second.value("details", nlohmann::json::object())
-                    .value("family", std::string()) == "cohere-transcribe2") {
+            flm::is_engine_asr_family(availble_models.get_model_info(parsed_args.model_tag).second
+                                     .value("details", nlohmann::json::object()).value("family", std::string()))) {
             header_print("ERROR", parsed_args.model_tag << " is a transcription model: use `flm serve -a "
                                   << parsed_args.model_tag << "` and POST /v1/audio/transcriptions");
             return 1;
         }
+        const bool tts_model = parsed_args.model_tag != "model-faker" &&
+                               flm::is_tts_family(family_of_tag(availble_models, parsed_args.model_tag));
+        if (parsed_args.command == "tts" && !tts_model) {
+            header_print("ERROR", parsed_args.model_tag << " is not a text-to-speech model; use e.g. `flm tts qwen3-tts:1.7b-customvoice \"Hello.\"`");
+            return 1;
+        }
+        if ((parsed_args.command == "run" || parsed_args.command == "bench") && tts_model) {
+            header_print("ERROR", parsed_args.model_tag << " is a text-to-speech model: use `flm tts " << parsed_args.model_tag
+                                  << " \"<text>\" -o out.wav`, or `flm serve " << parsed_args.model_tag
+                                  << "` and POST /v1/audio/speech");
+            return 1;
+        }
+#ifndef FLM_NO_AUDIO
+        if (parsed_args.command == "tts") return run_tts(availble_models, downloader, parsed_args);
+#endif
         flm_rt::device* npu_device = nullptr;
         if ((parsed_args.command == "serve" || parsed_args.command == "bench") &&
             parsed_args.model_tag != "model-faker") {
             const auto info = availble_models.get_model_info(parsed_args.model_tag).second;
-            if (!is_embedding_model(info)) {
+            if (!is_embedding_model(info) && !flm::catalog::is_rerank_model(info) && !tts_model) {
                 npu_device = resolve_model_load(parsed_args.model_tag, availble_models, parsed_args.backend)
+                                 .prepare_device(nullptr, parsed_args.power_mode);
+            }
+            // `flm serve <gpu> <npu>`: a missing NPU ends the start here, before the GPU model is downloaded.
+            if (!npu_device && !parsed_args.second_model_tag.empty()) {
+                npu_device = resolve_model_load(parsed_args.second_model_tag, availble_models, parsed_args.backend)
                                  .prepare_device(nullptr, parsed_args.power_mode);
             }
         }
@@ -964,6 +1183,8 @@ static int run_flm(int argc, char* argv[]) {
             runner.run();
 
         } else if (parsed_args.command == "serve") {
+            // Request threads log on every request; keep them from waiting on a redirected console.
+            flm::async_console::Console console;
             check_and_notify_new_version();
             // Create the server
             int port = utils::get_server_port(parsed_args.port);
@@ -989,7 +1210,10 @@ static int run_flm(int argc, char* argv[]) {
             // server->stop();
         }
         else if (parsed_args.command == "pull") {
-                bool success = downloader.pull_model(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);
+                // --update is the only thing that moves an oga-hipep model to newer files of its repo.
+                bool success = parsed_args.update
+                    ? downloader.update_model(parsed_args.model_tag, parsed_args.force_redownload)
+                    : downloader.pull_model(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);
                 if (!success) {
                     header_print("ERROR", "Failed to pull model: " + parsed_args.model_tag);
                     return 1; 
@@ -1007,6 +1231,9 @@ static int run_flm(int argc, char* argv[]) {
             if (!(parsed_args.list_filter == "installed" || parsed_args.list_filter == "not-installed" || parsed_args.list_filter == "all")) {
                 header_print("Error", "Invalid filter: please use 'all', 'installed', or 'not-installed'");
                 return 1;
+            }
+            if (parsed_args.check_updates) {
+                return list_model_updates(availble_models, downloader, parsed_args);
             }
             if (parsed_args.json_output) {
                 nlohmann::json output_json;

@@ -4,7 +4,9 @@ vision encoder, sees.
 Replaces the old per-model sweeps, which only checked that a reply arrived:
 each check here has a known answer, so a model that loads but emits garbage
 fails. One plain server serves the whole suite; the model switches with each
-request, which also exercises unload/load between engines.
+request, which also exercises unload/load between engines. Each case names
+its tier (harness.Context.case): which pull request jobs run it, and which
+only the nightly does.
 """
 
 from __future__ import annotations
@@ -13,11 +15,12 @@ import base64
 from pathlib import Path
 
 from ..client import HttpError
-from ..harness import ServerGone, expect, skip, warn
+from ..harness import PASS, ServerGone, expect, skip, warn
 from ..server import ServerError
 
 NAME = "chat"
-DESCRIPTION = "per-model answer, streaming, two turns, non-streamed usage, vision, stale image cache"
+DESCRIPTION = ("per-model answer, streaming, two turns (the first not streamed, with its usage), "
+               "stale image cache, vision")
 
 # Greedy, so the content checks see the model's single most likely answer.
 # FLM keeps sampling and think settings on the loaded model between requests,
@@ -29,7 +32,6 @@ ANSWER_WORD = "paris"
 
 TURNS = ("Name one primary color. Answer in one short sentence.",
          "Now name a different primary color. Answer in one short sentence.")
-NON_STREAM_PROMPT = "Name the largest planet in the solar system. Answer in one short sentence."
 
 # Translators answer every prompt with a translation, so they get one to do.
 TRANSLATE_TEXT = "Thank you very much."
@@ -50,18 +52,32 @@ PHOTO_PROMPT = "Describe this image in one sentence."
 ANSWER_TOKENS = 64
 TURN_TOKENS = 128
 THINKING_TOKENS = 1024
-# On the pr tier, the cases that pass on reasoning alone (stream-two-turns,
-# non-stream) give such a model this much instead: they check the stream,
-# the second turn and usage, not the answer, and the full 1024 made
-# nanbeige's two turns the slowest case of every job (about 90 s). The
-# answer case keeps THINKING_TOKENS, since it needs the content after the
+# On the pr tier, the case that passes on reasoning alone, stream-two-turns,
+# gives such a model less in both its turns (reasoning_only_tokens): it
+# checks the non-streamed first turn and its usage, the streamed second turn
+# and the cache between them, not the answer. The pr tier's own picks of
+# these families, nanbeige4.1:3b and lfm2.5-tk:1.2b, used all 256 tokens
+# (finish 'length') in every such request, so 64 checks the same things on
+# them. nanbeige4.1:3b's first turn was still reasoning at the cap on both
+# OSes, as was lfm2.5-tk:1.2b's on Linux. On Windows lfm2.5-tk:1.2b's ended
+# its reasoning before the cap, so its second turn was built from content.
+# At 64 it does not; the answer case, 432 tokens there, still crosses from
+# reasoning to content. A model of a family the change touches, or one it
+# adds, keeps 256: most of these models end their reasoning and answer
+# within it. For a touched family PR_CHAT leaves out (qwen3-tk, deepseek-r1,
+# gpt-oss, inkling-2, ...) the api suite adds no model on the pr tier, so
+# turn 1 of stream-two-turns is its only non-streamed request there that
+# ends on its own, and turn 2 its only second turn built from a real answer.
+# The answer case keeps THINKING_TOKENS, since it needs the content after the
 # reasoning; the full tier keeps it everywhere.
-PR_REASONING_ONLY_TOKENS = 256
+PR_REASONING_ONLY_TOKENS = 64
+PR_TOUCHED_REASONING_ONLY_TOKENS = 256
 
 # Families whose vision-photo case runs on the full tier, and on a pull
 # request that touches them, only. Their large models take about 20 s per
-# photo, and vision and vision-stale (which tests their own image-hash code)
-# still run on every pull request.
+# photo, and vision-stale (which tests their own image-hash code) still runs
+# on every pull request, with vision after it when it cannot stand in for
+# vision.
 PR_NO_PHOTO_FAMILIES = {"qwen3.8-mtp", "qwen3.6-moe"}
 
 # lfm2-trans is LFM2-2.6B-Transcript, a meeting-transcript summarizer with
@@ -79,7 +95,8 @@ def run(ctx) -> None:
         return
     # The reject-model checks test the server's routing, not the loaded
     # engine: on the pr tier they run with the first text model and the first
-    # vision model only (the full tier runs them with every model).
+    # vision model only (a run that takes the full tier's extras,
+    # ctx.runs_full(), runs them with every model).
     rejected: set = set()
     try:
         with ctx.server("chat") as server:
@@ -107,7 +124,9 @@ def _reject_non_generation_models(ctx, server, model_id) -> None:
             ("Ollama/embed-gemma:300m", 400, "embedding model"),
             ("no-such-model:missing", 404, "does not exist"),
         ):
-            with ctx.case(NAME, f"reject-model:{path}:{tag}", model_id, server):
+            with ctx.case(NAME, f"reject-model:{path}:{tag}", model_id, server,
+                          tier="variant") as case:
+                case.gate()
                 before = client.get_json("/api/ps")["models"][0]["name"]
                 for stream in (False, True):
                     try:
@@ -125,6 +144,18 @@ def _reject_non_generation_models(ctx, server, model_id) -> None:
                     expect(after == before, f"rejected tag unloaded {before!r}")
 
 
+def reasoning_only_tokens(ctx, model) -> int:
+    """The budget of a model that always reasons in the case that passes on
+    reasoning alone (both turns of stream-two-turns): THINKING_TOKENS off the
+    pr tier; on it PR_REASONING_ONLY_TOKENS, or PR_TOUCHED_REASONING_ONLY_TOKENS
+    for a model the change adds or whose family it touches."""
+    if ctx.tier != "pr":
+        return THINKING_TOKENS
+    if ctx.added(model.id) or model.family in ctx.plan.touched_families:
+        return PR_TOUCHED_REASONING_ONLY_TOKENS
+    return PR_REASONING_ONLY_TOKENS
+
+
 def _model_cases(ctx, server, model, rejected: set) -> None:
     client = server.client
     # A model that crashed the server once is likely to again; its remaining
@@ -137,7 +168,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     thinks = model.always_thinks
     translator = model.translation and not model.id.startswith(OFF_FORMAT_PREFIXES)
 
-    reasoning_only = PR_REASONING_ONLY_TOKENS if ctx.tier == "pr" else THINKING_TOKENS
+    reasoning_only = reasoning_only_tokens(ctx, model)
 
     def chat(messages, max_tokens, stream=True, thinking=THINKING_TOKENS):
         return client.chat(model.id, messages, stream=stream, think=False,
@@ -151,7 +182,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         else:
             expect(reply.content.strip(), f"{what}: empty content")
 
-    with ctx.case(NAME, "answer", model.id, server) as case:
+    with ctx.case(NAME, "answer", model.id, server, tier="core") as case:
         if translator:
             prompt, word = _translate_prompt(model.id, TRANSLATE_TEXT), TRANSLATE_WORD
         else:
@@ -173,17 +204,31 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     if crashed():
         return
     kind = "vision" if model.vlm else "text"
-    if ctx.tier != "pr" or kind not in rejected:
+    if ctx.runs_full(NAME) or kind not in rejected:
         rejected.add(kind)
         _reject_non_generation_models(ctx, server, model.id)
 
-    with ctx.case(NAME, "stream-two-turns", model.id, server) as case:
+    with ctx.case(NAME, "stream-two-turns", model.id, server, tier="core") as case:
+        # Turn 1 is not streamed, so it is also the check of a non-streamed
+        # reply and its usage, which a single-turn model (no turn 2) gets
+        # too; turn 2 is streamed, as the answer case is. The case keeps the
+        # name it had when both turns streamed: known failures, ci-alert
+        # issues and the results' history are keyed on it.
         turns = ([_translate_prompt(model.id, t) for t in TRANSLATE_TURNS] if translator
                  else list(TURNS))
         messages = [{"role": "user", "content": turns[0]}]
-        first = chat(messages, TURN_TOKENS, thinking=reasoning_only)
+        first = chat(messages, TURN_TOKENS, stream=False, thinking=reasoning_only)
         case.data["turn1"] = _timing(first)
         check_reply(first, "turn 1")
+        usage = first.usage
+        prompt_tokens, completion_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        expect(isinstance(prompt_tokens, int) and prompt_tokens > 0,
+               f"turn 1: usage.prompt_tokens is {prompt_tokens!r}")
+        expect(isinstance(completion_tokens, int) and completion_tokens > 0,
+               f"turn 1: usage.completion_tokens is {completion_tokens!r}")
+        expect(usage.get("total_tokens") == prompt_tokens + completion_tokens,
+               f"turn 1: usage.total_tokens {usage.get('total_tokens')!r} != "
+               f"{prompt_tokens} + {completion_tokens}")
         if model.single_turn:
             skip("turn 1 passed; turn 2 not sent to a single-turn model")
         messages += [{"role": "assistant", "content": first.content or first.reasoning[:500]},
@@ -202,42 +247,23 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
                    f"turn 2 reported cached_tokens={second.cached_tokens}")
             warn(f"turn 2 reported cached_tokens={second.cached_tokens}")
 
-    if crashed():
-        return
-    with ctx.case(NAME, "non-stream", model.id, server) as case:
-        prompt = (_translate_prompt(model.id, TRANSLATE_TEXT) if translator
-                  else NON_STREAM_PROMPT)
-        reply = chat([{"role": "user", "content": prompt}], TURN_TOKENS, stream=False,
-                     thinking=reasoning_only)
-        case.data.update(_timing(reply))
-        check_reply(reply, "non-stream")
-        usage = reply.usage
-        prompt_tokens, completion_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
-        expect(isinstance(prompt_tokens, int) and prompt_tokens > 0,
-               f"usage.prompt_tokens is {prompt_tokens!r}")
-        expect(isinstance(completion_tokens, int) and completion_tokens > 0,
-               f"usage.completion_tokens is {completion_tokens!r}")
-        expect(usage.get("total_tokens") == prompt_tokens + completion_tokens,
-               f"usage.total_tokens {usage.get('total_tokens')!r} != "
-               f"{prompt_tokens} + {completion_tokens}")
-
     if not model.vlm or crashed():
         return
-    with ctx.case(NAME, "vision", model.id, server) as case:
-        if model.translation:
-            # A translator answers the question with its translation, so the
-            # colour word is not a fair check; the photo case still runs.
-            skip("translation model: does not answer questions about images")
-        for color, relative in COLOR_IMAGES.items():
-            reply = chat([_image_message(ctx.asset(relative), COLOR_PROMPT)], ANSWER_TOKENS)
-            case.data[color] = {**_timing(reply), "content": reply.content[:120]}
-            expect(reply.content.strip(), f"{color} square: empty content")
-            expect(color in reply.content.lower(),
-                   f"{color} square: answer was {reply.content[:120]!r}")
-
-    if crashed():
-        return
-    with ctx.case(NAME, "vision-stale", model.id, server) as case:
+    # vision-stale runs first, and stands in for vision (each square's
+    # colour, the square sent alone) when it passes with the model naming
+    # blue (the resend) and red (the control), the red from the cache of
+    # `again`: the control's cached tokens cover that request's prompt, the
+    # red square sent alone, so the answer came from the square prefilled as
+    # vision sends it. vision runs when vision-stale failed (a known failure
+    # too), skipped (a single-turn model, a turn 1 that named a colour or
+    # gave only reasoning), or warned: a control that missed the cache
+    # prefilled the square as the first of three messages, and a resend
+    # whose cached tokens covered the replaced image leaves the count no
+    # proof of reuse. A translator skips both.
+    named = set()  # the colours vision-stale saw the model name
+    reused = False  # whether the control's red came from the cache `again` left
+    with ctx.case(NAME, "vision-stale", model.id, server, tier="core",
+                  guards="#959: a cached image reused for another of the same size") as stale:
         # The red and blue squares are the same size, so they expand to the
         # same tokens: a cache that matches on tokens alone takes a resend
         # with turn 1's image swapped as a hit and answers from the old
@@ -251,7 +277,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         red = _image_message(ctx.asset(COLOR_IMAGES["red"]), LOOK_PROMPT)
         blue = _image_message(ctx.asset(COLOR_IMAGES["blue"]), LOOK_PROMPT)
         first = chat([red], ANSWER_TOKENS)
-        case.data["turn1"] = _timing(first)
+        stale.data["turn1"] = _timing(first)
         check_reply(first, "turn 1")
         answer = first.content
         if not answer.strip():
@@ -267,12 +293,13 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         # engine sees the image hashes differ and drops the cache from that
         # image on, so few or no cached tokens is the correct outcome here.
         resent = chat([blue] + tail, ANSWER_TOKENS)
-        case.data["resent"] = {**_timing(resent), "content": resent.content[:120],
-                               "cached_tokens": resent.cached_tokens}
+        stale.data["resent"] = {**_timing(resent), "content": resent.content[:120],
+                                "cached_tokens": resent.cached_tokens}
         expect(resent.content.strip(), "resent with blue: empty content")
         expect("blue" in resent.content.lower(),
                f"turn-1 image replaced by blue, answer was {resent.content[:120]!r}: "
                f"stale red image state reused")
+        named.add("blue")
         if (resent.cached_tokens or 0) >= first.usage.get("prompt_tokens", 1 << 30):
             notes.append(f"resent with blue reported cached_tokens={resent.cached_tokens}, "
                          f"covering all of turn 1's prompt including the replaced image")
@@ -283,11 +310,13 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         again = chat([red], ANSWER_TOKENS)
         check_reply(again, "turn 1 again")
         control = chat([red] + tail, ANSWER_TOKENS)
-        case.data["control"] = {**_timing(control), "content": control.content[:120],
-                                "cached_tokens": control.cached_tokens}
+        stale.data["control"] = {**_timing(control), "content": control.content[:120],
+                                 "cached_tokens": control.cached_tokens}
         expect(control.content.strip(), "control with red: empty content")
         expect("red" in control.content.lower(),
                f"control with the original red image, answer was {control.content[:120]!r}")
+        named.add("red")
+        reused = (control.cached_tokens or 0) >= (again.usage.get("prompt_tokens") or 1 << 30)
         if not control.cached_tokens:
             # As in stream-two-turns: reuse is an optimisation, so a miss is
             # worth seeing, not failing.
@@ -298,10 +327,31 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
 
     if crashed():
         return
-    with ctx.case(NAME, "vision-photo", model.id, server) as case:
-        if (ctx.tier == "pr" and model.family in PR_NO_PHOTO_FAMILIES
-                and model.family not in ctx.plan.families):
-            skip("pr tier: the photo case of this family runs nightly (vision and vision-stale ran)")
+    with ctx.case(NAME, "vision", model.id, server, tier="core") as case:
+        if model.translation:
+            # A translator answers the question with its translation, so the
+            # colour word is not a fair check; the photo case still runs.
+            skip("translation model: does not answer questions about images")
+        # A pass, not stale.ok: a warning does not stand in (see above), and
+        # a known failure stays a failure here (Context.record makes only the
+        # report's copy of it a warning).
+        if stale.status == PASS and named == set(COLOR_IMAGES) and reused:
+            skip("vision-stale saw the model name blue and red, red from the cache of the red "
+                 "square sent alone; not asked again")
+        for color, relative in COLOR_IMAGES.items():
+            reply = chat([_image_message(ctx.asset(relative), COLOR_PROMPT)], ANSWER_TOKENS)
+            case.data[color] = {**_timing(reply), "content": reply.content[:120]}
+            expect(reply.content.strip(), f"{color} square: empty content")
+            expect(color in reply.content.lower(),
+                   f"{color} square: answer was {reply.content[:120]!r}")
+
+    if crashed():
+        return
+    with ctx.case(NAME, "vision-photo", model.id, server, tier="variant") as case:
+        case.gate()
+        if (not ctx.runs_full(NAME) and model.family in PR_NO_PHOTO_FAMILIES
+                and model.family not in ctx.plan.touched_families):
+            skip("pr tier: the photo case of this family runs nightly (the colour cases ran)")
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)
         case.data.update(_timing(reply), content=reply.content[:200])
         check_reply(reply, "photo")

@@ -15,7 +15,7 @@
 
 FastFlowLM runs LLMs with **Vision**, **Audio**, **Embedding**, and **MoE** support on AMD Ryzen™ AI, on both the **NPU** and the **iGPU** for full SoC support. Setup takes minutes.
 
-The iGPU path (`oga-hipep`) runs on Windows and Linux; on Linux install `libamdhip64-7` and `libhipblaslt1` (or another ROCm that provides `libhipblaslt.so.1`).
+The iGPU path (`oga-hipep`) runs on Windows and on Linux with glibc 2.39 and the libstdc++ of GCC 14 or newer (Ubuntu 24.04 or later); on Linux it needs `libamdhip64.so.7` (Ubuntu 26.04: `libamdhip64-7`; Ubuntu 24.04: ROCm 7.2.2), which the XRT `.deb` recommends on distributions that package it.
 
 
 - 🔋 **No discrete GPU needed.** Over 10× more power-efficient than GPU-first stacks, and faster.
@@ -91,18 +91,22 @@ flm serve llama3.2:1b
 
 ## 📰 In the News
 
+- 12/22/2026 🎉 Using the **Ryzen™ AI NPU** with **AnythingLLM** and FLM — watch AMD's **[walkthrough video](https://www.youtube.com/watch?v=Lo8eC0Ft3Oo)** turning lecture recordings into transcripts, summaries and study notes locally.
+
+- 12/19/2026 🎉 **XDA reviews FastFlowLM** — running a 20B local LLM (`gpt-oss:20b`) on a Ryzen™ AI laptop NPU while keeping the GPU free for heavier workloads. Read the **[XDA review](https://www.xda-developers.com/run-local-llms-laptop-npu-fastflowlm/)**.
+
 - 12/04/2026 🎉 The **FLM NPU backend design is now fully open source.** The engine libraries, NPU kernels (`.xclbin`) and weight converter are all in **[`flm-dev-kit/`](./flm-dev-kit/README.md)**, with build instructions for each part.
 
 - 11/30/2026 🎉 The **Tencent Hy Translate** browser extension now runs **fully offline on the Ryzen™ AI NPU**, powered by FLM — webpage, selection and text translation with **Hy-MT2-1.8B** (4-bit), and **[Hy-MT3-1.8B](https://fastflowlm.com/docs/models/hy-mt3/)** is also supported. Install it for **[Chrome](https://chromewebstore.google.com/detail/tencent-hy-translate-a-pe/plkeongecagdacbbldjkoaijdogfkhof)** or **[Edge](https://microsoftedge.microsoft.com/addons/detail/npohaablejgdcokflkffadojdconaacm)**.
 
 - 11/23/2026 🎉 Starting from **v1.0.13**, FLM has a **HIP EP backend** that enables **GPU (iGPU)** execution, alongside the NPU, for full SoC support on Ryzen™ AI.
 
+<details>
+<summary><b>See more</b></summary>
+
 - 10/19/2026 🎉 FLM now powers **live-stream danmaku (bullet comment) translation** in **[Bilibili](https://www.bilibili.com/)**'s official streaming app — the translation runs locally on the Ryzen™ AI NPU. Become a streamer and try it on your AI PC: **[download the Bilibili Live app](https://link.bilibili.com/p/eden/download#/web)**.
 
 - 08/11/2026 🎉 FLM is now part of **[ROCm](https://github.com/ROCm/FastFlowLM)** (v1.0.0) — the repo has moved to AMD's open-source ROCm organization.
-
-<details>
-<summary><b>See more</b></summary>
 
 - 08/11/2026 🎉 FLM releases its first **SmolVLA** model (v1.0.0) — a Vision-Language-Action robotics policy running on the NPU. See the **[model card](https://fastflowlm.com/docs/models/smolvla/)** and **[benchmarks](https://fastflowlm.com/docs/benchmarks/smolvla_results/)**.
 
@@ -141,9 +145,8 @@ No model rewrites, no tuning — it just works.
 
 ## 📄 License
 
-- All orchestration code and CLI tools are open-source under the [MIT License](./LICENSE_RUNTIME.txt).  
-- The NPU-accelerated binary kernels are not open source, but are completely free for any use, including non-commercial and commercial use, and may be freely redistributed in unmodified form under the [FastFlowLM NPU Binary License](./LICENSE_BINARY.txt).
-- The FastFlowLM developer kit in [`flm-dev-kit/`](./flm-dev-kit/) (NPU engine and kernel sources, the Q4NX converter, and the prebuilt aiebu libraries the engines link) is open-source under the [MIT License](./LICENSE_RUNTIME.txt). Files that carry their own license line, such as code derived from mlir-aie, keep that license.  
+- All of FastFlowLM is open-source under the MIT License: orchestration code, CLI tools and the NPU kernels.  
+- The FastFlowLM developer kit in [`flm-dev-kit/`](./flm-dev-kit/) (NPU engine and kernel sources, the Q4NX converter, and the prebuilt aiebu libraries the engines link) is open-source under the MIT License. Files that carry their own license line, such as code derived from mlir-aie, keep that license.  
 - Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.txt](./THIRD_PARTY_NOTICES.txt).
 - Please acknowledge FastFlowLM in your README/project page (or product) as follows:
   ```

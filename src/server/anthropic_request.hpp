@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <nlohmann/json.hpp>
+#include "AutoModel/reasoning_effort_levels.hpp"
 #include "chat/positional_tool_results.hpp"
 
 namespace flm::anthropic {
@@ -59,6 +61,54 @@ inline std::string text_blocks(const json& content, const std::string& p) {
     return result;
 }
 
+inline json image_block(const json& b, const std::string& p, std::string& first_image, bool tool = false) {
+    if (first_image.empty()) first_image = p;
+    keys(b,p,{"type","source","cache_control"});
+    const auto& src = member(b,"source",p,json::value_t::object);
+    const auto sp = p+".source";
+    if (text(src,"type",sp) != "base64") throw request_error(sp+".type","send an inline base64 image");
+    keys(src,sp,{"type","media_type","data"});
+    const auto mime = text(src,"media_type",sp);
+    if (mime!="image/png" && mime!="image/jpeg" && mime!="image/webp" && (tool || mime!="image/gif"))
+        throw request_error(sp+".media_type","unsupported image media type");
+    return {{"type","image_url"},{"_source_path",sp+".data"},
+            {"image_url",{{"url","data:"+mime+";base64,"+text(src,"data",sp)}}}};
+}
+
+inline json tool_result_content(const json& content, const std::string& p, std::string& first_image) {
+    if (content.is_string()) return content;
+    if (!content.is_array()) throw request_error(p,"expected text or image blocks");
+    json parts = json::array();
+    std::string joined_text;
+    bool has_image = false;
+    size_t run_length = 0;
+    bool run_has_text = false;
+    for (size_t i = 0; i < content.size(); ++i) {
+        const auto at = at_index(p,i);
+        const auto& b = content[i];
+        const auto type = text(b,"type",at);
+        if (type == "text") {
+            keys(b,at,{"type","text","cache_control"});
+            if (i) joined_text += "\n";
+            const auto value = text(b,"text",at);
+            joined_text += value;
+            // After an image, defer leading blank lines until a real caption arrives. This keeps
+            // all its separators, without turning empty results into an unsupported Gemma layout.
+            const size_t breaks = !has_image || run_has_text ? (run_length ? 1 : 0) :
+                                  value.empty() ? 0 : run_length;
+            parts.push_back({{"type","text"},{"text",std::string(breaks, '\n') + value},{"_source_path",at+".text"}});
+            ++run_length;
+            run_has_text |= !value.empty();
+        } else if (type == "image") {
+            parts.push_back(image_block(b,at,first_image,true));
+            run_length = 0;
+            run_has_text = false;
+            has_image = true;
+        } else throw request_error(at+".type","only text or image supported here");
+    }
+    return has_image ? parts : json(joined_text);
+}
+
 inline bool provided(const json& obj, const char* key) {
     const auto it = obj.find(key);
     return it != obj.end() && !it->is_null();
@@ -98,7 +148,8 @@ inline json prompt_fields(const json& req, std::string& first_image) {
                 if (!parts.empty() || !pending.erase(id)) throw request_error(p+".tool_use_id","late, unknown, or duplicate tool result");
                 if (provided(b,"is_error") && member(b,"is_error",p,json::value_t::boolean).get<bool>())
                     throw request_error(p+".is_error","error results are not representable");
-                out.push_back({{"role","tool"},{"tool_call_id",id},{"content",provided(b,"content") ? text_blocks(b["content"],p+".content") : ""}});
+                out.push_back({{"role","tool"},{"tool_call_id",id},{"content",provided(b,"content") ?
+                    tool_result_content(b["content"],p+".content",first_image) : json("")}});
             } else if (type == "tool_use" && role == "assistant") {
                 keys(b,p,{"type","id","name","input","cache_control"});
                 const auto id = text(b,"id",p), name = text(b,"name",p);
@@ -123,18 +174,8 @@ inline json prompt_fields(const json& req, std::string& first_image) {
                 }
             } else if (type == "image" && role == "user") {
                 if (user_text_seen) throw request_error(p,"the local prompt accepts images before the turn's text only");
-                if (first_image.empty()) first_image = p;
-                keys(b,p,{"type","source","cache_control"});
                 if (!pending.empty()) throw request_error(p,"expected tool results first");
-                const auto& src = member(b,"source",p,json::value_t::object);
-                const auto sp = p+".source";
-                if (text(src,"type",sp) != "base64") throw request_error(sp+".type","send an inline base64 image");
-                keys(src,sp,{"type","media_type","data"});
-                const auto mime = text(src,"media_type",sp);
-                if (mime!="image/png" && mime!="image/jpeg" && mime!="image/webp" && mime!="image/gif")
-                    throw request_error(sp+".media_type","unsupported image media type");
-                parts.push_back({{"type","image_url"},{"_source_path",sp+".data"},
-                    {"image_url",{{"url","data:"+mime+";base64,"+text(src,"data",sp)}}}});
+                parts.push_back(image_block(b,p,first_image));
             } else throw request_error(p+".type","unsupported "+role+" block: "+type);
         }
         if (role == "assistant") {
@@ -173,8 +214,9 @@ inline json prompt_fields(const json& req, std::string& first_image) {
 
 struct generation_request { json chat; int thinking_budget = 0; bool show_local_thinking = true; std::string first_image; };
 inline generation_request convert(const json& req) {
-    keys(req,"",{"model","max_tokens","messages","system","tools","tool_choice","thinking","stream",
-                 "temperature","top_p","top_k","stop_sequences","metadata","service_tier","cache_control"});
+    keys(req,"",{"model","max_tokens","messages","system","tools","tool_choice","thinking","output_config",
+                 "stream","temperature","top_p","top_k","frequency_penalty","presence_penalty","seed",
+                 "stop_sequences","metadata","service_tier","cache_control"});
     generation_request out;
     out.chat = prompt_fields(req, out.first_image);
     if (req.at("messages").back().at("role")=="assistant")
@@ -191,6 +233,16 @@ inline generation_request convert(const json& req) {
         c[k] = req[k];
     }
     if (provided(req,"top_k")) c["top_k"] = integer(req,"top_k","",0);
+    for (const char* k : {"frequency_penalty","presence_penalty"}) if (provided(req,k)) {
+        const auto& value = req.at(k);
+        if (!value.is_number() || value.get<double>() < -2.0 || value.get<double>() > 2.0)
+            throw request_error(k,"expected a number from -2 to 2");
+        c[k] = value;
+    }
+    if (provided(req,"seed")) {
+        if (!req.at("seed").is_number_integer()) throw request_error("seed","expected an integer");
+        c["seed"] = req.at("seed");
+    }
     if (provided(req,"stop_sequences") && !member(req,"stop_sequences","",json::value_t::array).empty())
         throw request_error("stop_sequences","matched stop sequences are not available");
     if (provided(req,"tool_choice")) {
@@ -207,26 +259,47 @@ inline generation_request convert(const json& req) {
         if (provided(choice,"disable_parallel_tool_use"))
             c["parallel_tool_calls"] = !member(choice,"disable_parallel_tool_use","tool_choice",json::value_t::boolean).get<bool>();
     }
+    std::optional<std::string> effort;
+    if (provided(req,"output_config")) {
+        const auto& config = member(req,"output_config","",json::value_t::object);
+        keys(config,"output_config",{"effort"});
+        if (provided(config,"effort")) {
+            effort = text(config,"effort","output_config");
+            if (!flm::inkling_valid_effort(*effort))
+                throw request_error("output_config.effort",
+                    "expected none, minimal, low, medium, high, xhigh, max, or a number in [0, 0.99]");
+        }
+    }
+    auto read_display = [&](const json& t) {
+        if (!provided(t,"display")) return;
+        const auto mode = text(t,"display","thinking");
+        if (mode!="summarized" && mode!="omitted")
+            throw request_error("thinking.display","expected summarized or omitted");
+        // Local models have no summarizer. Withhold raw reasoning rather than
+        // mislabel it as a summary or replay fabricated text on the next turn.
+        out.show_local_thinking = false;
+    };
     if (provided(req,"thinking")) {
         const auto& t = req["thinking"];
         const auto mode = text(t,"type","thinking");
         if (mode=="enabled") {
             keys(t,"thinking",{"type","budget_tokens","display"});
-            if (provided(t,"display")) {
-                const auto mode_display = text(t,"display","thinking");
-                if (mode_display!="summarized" && mode_display!="omitted")
-                    throw request_error("thinking.display","expected summarized or omitted");
-                // Local models have no summarizer. Withhold raw reasoning rather than
-                // mislabel it as a summary or replay fabricated text on the next turn.
-                out.show_local_thinking = false;
-            }
+            read_display(t);
             out.thinking_budget = integer(t,"budget_tokens","thinking",1024);
             if (out.thinking_budget >= total) throw request_error("thinking.budget_tokens","must be below max_tokens");
-            c["reasoning_effort"] = "medium";
+            c["reasoning_effort"] = effort.value_or("medium");
+        } else if (mode=="adaptive") {
+            keys(t,"thinking",{"type","display"});
+            read_display(t);
+            if (effort) c["reasoning_effort"] = *effort;
         } else if (mode=="disabled") {
             keys(t,"thinking",{"type"});
+            if (effort && *effort != "none")
+                throw request_error("output_config.effort","conflicts with thinking.type disabled");
             c["reasoning_effort"] = "none";
-        } else throw request_error("thinking.type","expected enabled or disabled");
+        } else throw request_error("thinking.type","expected enabled, adaptive or disabled");
+    } else if (effort) {
+        c["reasoning_effort"] = *effort;
     }
     return out;
 }

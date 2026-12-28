@@ -20,6 +20,7 @@ enum class chat_format_kind {
     GLM_XML,        // <tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>  (Laguna, GLM-4.5)
     INKLING,        // <|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{..}}<|end_message|> (Inkling 2)
     MINICPM_XML,    // <function name="f"><param name="k">v</param></function>, v in CDATA when it holds < & or \n (MiniCPM5)
+    MUSE,           // <|start|>assistant to=f<|message|><atem:function_calls><atem:invoke name="f">..   (Muse Glimmer)
 };
 
 /// \brief Everything the parser needs to know about one model's output syntax
@@ -27,7 +28,7 @@ struct chat_format_spec {
     chat_format_kind kind = chat_format_kind::CONTENT_ONLY;
     std::string reasoning_start; // empty when the model has no reasoning block
     std::string reasoning_end;
-    std::string tool_start;      // opens one tool call block, empty for CONTENT_ONLY and HARMONY;
+    std::string tool_start;      // opens one tool call block, empty for CONTENT_ONLY, HARMONY and MUSE;
                                  // INKLING: the call's content marker, its header comes before it
     std::string tool_end;
     std::string stop_marker;     // text after it is never part of the turn, e.g. Gemma4's <|tool_response>
@@ -103,3 +104,13 @@ size_t chat_format_tool_end(const chat_format_spec& spec, const std::string& tex
 ///         template already opened the reasoning block
 std::string chat_format_prefill(const chat_format_spec& spec, const std::string& prompt_tail, bool continuing = false,
                                 bool tool_calls = false);
+
+/// \brief Whether the prompt ends with a reasoning block the template opened and
+///        closed empty, as thinking-off templates do ("<think></think>"): the turn
+///        is meant to have no reasoning, and a model that opens another block anyway
+///        must be kept from it
+/// \param spec the model's output syntax; false when it has no reasoning block or
+///        the model always reasons
+/// \param prompt_tail the end of the prompt as the model sees it (whitespace around
+///        and between the two markers allowed)
+bool chat_format_reasoning_closed(const chat_format_spec& spec, const std::string& prompt_tail);

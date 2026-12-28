@@ -22,6 +22,7 @@ const format_name_entry FORMAT_NAMES[] = {
     {chat_format_kind::GLM_XML, "glm_xml"},
     {chat_format_kind::INKLING, "inkling"},
     {chat_format_kind::MINICPM_XML, "minicpm_xml"},
+    {chat_format_kind::MUSE, "muse"},
 };
 
 bool is_call_space(char c) {
@@ -175,6 +176,12 @@ chat_format_spec chat_format_make(chat_format_kind kind, bool with_reasoning) {
             spec.tool_start = "<function name=\"";
             spec.tool_end = "</function>";
             break;
+        case chat_format_kind::MUSE:
+            // messages addressed to a recipient, not tags; the muse parser knows its own
+            // markers. <|eom|> ends a message and the turn goes on, so it is no stop
+            spec.reasoning_start.clear();
+            spec.reasoning_end.clear();
+            break;
     }
     return spec;
 }
@@ -193,6 +200,10 @@ chat_format_spec chat_format_detect(const std::string& template_src,
     // most specific first: these markers are unique to one family
     if (known("<|content_invoke_tool_json|>") && known("<|message_model|>")) {
         return chat_format_make(chat_format_kind::INKLING, false);
+    }
+    // Muse Glimmer heads its messages like harmony, with no channels and atem calls
+    if (known("<|eom|>") && known("<|message|>") && in_template("<atem:function_calls>")) {
+        return chat_format_make(chat_format_kind::MUSE, false);
     }
     if (known("<|channel|>") && known("<|message|>")) {
         return chat_format_make(chat_format_kind::HARMONY, false);
@@ -324,11 +335,17 @@ std::string open_tool_call(const chat_format_spec& spec, const std::string& prom
 
 std::string chat_format_prefill(const chat_format_spec& spec, const std::string& prompt_tail, bool continuing,
                                 bool tool_calls) {
-    if (spec.kind == chat_format_kind::HARMONY) {
+    if (spec.kind == chat_format_kind::HARMONY || spec.kind == chat_format_kind::MUSE) {
         // the generation prompt ends with an open "<|start|>assistant" header, and
-        // may have started a channel too; the header is parsed with the output
+        // may have started a channel (harmony) or named the recipient too; the header
+        // is parsed with the output
         size_t start = prompt_tail.rfind("<|start|>");
-        return start == std::string::npos ? std::string() : prompt_tail.substr(start + 9);
+        if (start == std::string::npos) {
+            return "";
+        }
+        // a continued message's text is the client's, not output: only its header is
+        size_t body = continuing ? prompt_tail.find("<|message|>", start) : std::string::npos;
+        return prompt_tail.substr(start + 9, body == std::string::npos ? std::string::npos : body + 11 - (start + 9));
     }
     if (spec.kind == chat_format_kind::INKLING) {
         // a new turn opens with the model's own <|message_model|>; a continued message
@@ -358,4 +375,21 @@ std::string chat_format_prefill(const chat_format_spec& spec, const std::string&
     // only the tag: what follows it in the prompt is whitespace, and some
     // decoders render that as byte tokens like <0x0A>
     return spec.reasoning_start;
+}
+
+bool chat_format_reasoning_closed(const chat_format_spec& spec, const std::string& prompt_tail) {
+    if (!spec.has_reasoning() || spec.reasoning_start.empty() || spec.reasoning_forced) {
+        return false;
+    }
+    auto is_space = [](char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; };
+    size_t end = prompt_tail.size();
+    while (end > 0 && is_space(prompt_tail[end - 1])) end--;
+    const std::string& close = spec.reasoning_end;
+    if (end < close.size() || prompt_tail.compare(end - close.size(), close.size(), close) != 0) {
+        return false;
+    }
+    end -= close.size();
+    while (end > 0 && is_space(prompt_tail[end - 1])) end--;
+    const std::string& open = spec.reasoning_start;
+    return end >= open.size() && prompt_tail.compare(end - open.size(), open.size(), open) == 0;
 }

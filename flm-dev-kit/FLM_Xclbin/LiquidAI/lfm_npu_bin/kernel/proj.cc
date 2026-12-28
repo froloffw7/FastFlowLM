@@ -1,22 +1,27 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "common.h"
-#include "q4_k.h"
 
 #include "qmm.h"
 // #define REFERENCE_CODE
 #include "aie_kernel_utils.h"
 
+#if MODEL_TYPE == LFM_2_5_2_6B
+#include "q4_k.h"
+using weight_block = q4k_block;
+#else
 typedef struct {
     bf16 scales[NPU_M_TILE * 8]; // per-group scales and mins
     bf16 mins[NPU_M_TILE * 8]; // per-group scales and mins
     int4 qs[NPU_M_TILE * NPU_K_TILE];           // 4-bit quantized values
-}q4k_block;
+}q41_block;
+using weight_block = q41_block;
 
 
-template <int M, int N>
-inline void _qmm_q4k_bf16(
-    const q4k_block * A,
+// HAS_MIN: add each 32-input group's min. The host stores min' = min + 8 * scale beside signed int4 nibbles.
+template <int M, int N, bool HAS_MIN = false>
+inline void _qmm_bf16(
+    const q41_block * A,
     const bf16 * B,
     float * c
 ) { 
@@ -24,8 +29,7 @@ inline void _qmm_q4k_bf16(
     static_assert(M == 32, "M must be = 32");
     constexpr int pr = 16;
     constexpr int pc = 8;
-    const q4k_block * A_q4k = (q4k_block *)A;
-    uint8_t* qs_ptr = (uint8_t*)(A_q4k->qs);
+    uint8_t* qs_ptr = (uint8_t*)(A->qs);
     float* c_ptr = const_cast<float*>(c);
     
     // precompute chunk sum of B;
@@ -37,7 +41,8 @@ inline void _qmm_q4k_bf16(
         c_accum.from_vector(aie::load_v<pr>(c + row));
         bf16* it_B = const_cast<bf16*>(B);
         
-        bf16* scales_ptr = const_cast<bf16*>(A_q4k->scales + row);
+        bf16* scales_ptr = const_cast<bf16*>(A->scales + row);
+        bf16* mins_ptr = const_cast<bf16*>(A->mins + row);
 
         AIE_PREPARE_FOR_PIPELINING
         AIE_LOOP_RANGE(QK_K / 32, QK_K / 32)
@@ -203,12 +208,23 @@ inline void _qmm_q4k_bf16(
 
             } // end of cc, 32 columns (manually unrolled);
             c_accum = aie::mac(c_accum, c_local_accum.template to_vector<bf16>(), a_scales);
+            if constexpr (HAS_MIN) {
+                aie::vector<bf16, pr> a_mins = aie::load_v<pr>(mins_ptr);
+                mins_ptr += M;
+                // fp32 sum of the 32 inputs (a float vector add does not legalize on this Peano, so add in the accumulator)
+                aie::accum<accfloat, 16> b_acc;
+                b_acc.from_vector(b_col.template extract<16>(0));
+                b_acc = aie::add(b_acc, b_col.template extract<16>(1));
+                float sum_b = aie::reduce_add(b_acc.template to_vector<float>());
+                c_accum = aie::mac(c_accum, a_mins, (bf16)sum_b);
+            }
         } // end of sub_chunk, 256 columns;
         aie::vector<float, pr> c_accum_f32 = c_accum.template to_vector<float>();
         aie::store_v(c_ptr, c_accum_f32);
         c_ptr += pr;
     }
 }
+#endif
 
 template<int m>
 inline void copy_y(bf16 * y, const float * y_acc) {
@@ -233,12 +249,12 @@ constexpr int rtp_available_lock = 6;
 // phase 4 is special, do not clear y to zero
 
 float y_acc[32] = {0};
-template<int M, int K, int m, int k>
+template<int M, int K, int m, int k, bool HAS_MIN = false>
 void linear_proj_iD(
     bf16 * x_ping,
     bf16 * x_pong,
-    q4k_block * w_ping,
-    q4k_block * w_pong,
+    weight_block * w_ping,
+    weight_block * w_pong,
     bf16 * y_ping,
     bf16 * y_pong,
     const uint32 pkt_id
@@ -251,13 +267,13 @@ void linear_proj_iD(
         {
             _lock_acquire(w_cons_lock);
             _lock_acquire(x_cons_lock);
-            _qmm_q4k_bf16<m, k>(w_ping, x_ping, y_acc);
+            _qmm_bf16<m, k, HAS_MIN>(w_ping, x_ping, y_acc);
             _lock_release(w_prod_lock);
             _lock_release(x_prod_lock);
 
             _lock_acquire(w_cons_lock);
             _lock_acquire(x_cons_lock);
-            _qmm_q4k_bf16<m, k>(w_pong, x_pong, y_acc);
+            _qmm_bf16<m, k, HAS_MIN>(w_pong, x_pong, y_acc);
             _lock_release(w_prod_lock);
             _lock_release(x_prod_lock);
         }
@@ -271,13 +287,13 @@ void linear_proj_iD(
         {
             _lock_acquire(w_cons_lock);
             _lock_acquire(x_cons_lock);
-            _qmm_q4k_bf16<m, k>(w_ping, x_ping, y_acc);
+            _qmm_bf16<m, k, HAS_MIN>(w_ping, x_ping, y_acc);
             _lock_release(w_prod_lock);
             _lock_release(x_prod_lock);
 
             _lock_acquire(w_cons_lock);
             _lock_acquire(x_cons_lock);
-            _qmm_q4k_bf16<m, k>(w_pong, x_pong, y_acc);
+            _qmm_bf16<m, k, HAS_MIN>(w_pong, x_pong, y_acc);
             _lock_release(w_prod_lock);
             _lock_release(x_prod_lock);
         }
@@ -292,10 +308,10 @@ extern "C" {
 constexpr int total_cores = 16;
 void proj(
     bf16 * y_ping,
-    q4k_block * w_ping,
+    weight_block * w_ping,
     bf16 * x_ping,
     bf16 * y_pong,
-    q4k_block * w_pong,
+    weight_block * w_pong,
     bf16 * x_pong,
     int* IS_ATTN
 )
@@ -329,7 +345,7 @@ void proj(
     
     }
     else if (IS_ATTN[0] == 2) {
-        linear_proj_iD<65536 / total_cores, D, m, k>(x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, 1); // send rms_core
+        linear_proj_iD<VOCAB_PADDED / total_cores, D, m, k, LM_HEAD_HAS_MIN>(x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, 1); // send rms_core
     }
 
 }

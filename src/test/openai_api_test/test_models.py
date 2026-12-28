@@ -6,7 +6,8 @@ tools, takes images and thinks, and how long its context is. Each entry keeps th
 (`id`, `object`, `created`, `owned_by`) and adds:
 
 * ``capabilities``: Ollama's words, ``completion`` first (``tools``, ``vision``, ``audio``,
-  ``thinking``, ``embedding``);
+  ``thinking``, ``embedding``), ``rerank`` for a reranking model, and ``tts`` for a
+  text-to-speech model (text in, audio out);
 * ``context_length``: the context the server will use, `--ctx-len` when it was started with it
   (a single-turn model keeps its own);
 * ``architecture.input_modalities`` / ``output_modalities`` and ``supported_parameters``
@@ -42,8 +43,8 @@ from flm_api import Api, Skip, case, expect
 
 def catalog_path() -> Path:
     """The catalog the server under test ships: $FLM_MODEL_LIST (the npu_test harness points
-    it at the package's model_list.json, as its test jobs check out only src/test), else
-    src/model_list.json beside this suite."""
+    it at the package's model_list.json, the one its server reads), else src/model_list.json
+    beside this suite."""
     env = os.environ.get("FLM_MODEL_LIST")
     return Path(env) if env else Path(__file__).resolve().parents[2] / "model_list.json"
 
@@ -65,7 +66,7 @@ def single_turn_models() -> dict[str, int]:
             for family, sizes in catalog["models"].items()
             for size, entry in sizes.items()
             if "single-turn" in entry.get("label", [])}
-WORDS = {"completion", "tools", "vision", "audio", "thinking", "embedding"}
+WORDS = {"completion", "tools", "vision", "audio", "thinking", "embedding", "rerank", "tts"}
 PARAMETERS = {"tools", "tool_choice", "reasoning"}
 # a 1x1 PNG
 PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
@@ -100,7 +101,7 @@ def strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-@case
+@case(tier="variant", scope="once")
 def every_entry_has_the_fields(api: Api) -> None:
     for entry in listing(api):
         name = entry.get("id")
@@ -132,6 +133,8 @@ def every_entry_has_the_fields(api: Api) -> None:
                f"{name}: vision and input_modalities disagree: {entry}")
         expect(("audio" in capabilities) == ("audio" in architecture["input_modalities"]),
                f"{name}: audio and input_modalities disagree: {entry}")
+        expect(("tts" in capabilities) == (architecture["output_modalities"] == ["audio"]),
+               f"{name}: tts and output_modalities disagree: {entry}")
         expect(("tools" in capabilities) == ("tools" in parameters)
                == ("tool_choice" in parameters),
                f"{name}: tools and supported_parameters disagree: {entry}")
@@ -139,7 +142,7 @@ def every_entry_has_the_fields(api: Api) -> None:
                f"{name}: thinking and supported_parameters disagree: {entry}")
 
 
-@case
+@case(tier="variant", scope="once")
 def a_vision_model_lists_images_and_a_text_model_does_not(api: Api) -> None:
     seen = 0
     for model, image, tools in (("qwen3.5:4b", True, True), ("llama3.2:1b", False, False)):
@@ -158,8 +161,12 @@ def a_vision_model_lists_images_and_a_text_model_does_not(api: Api) -> None:
         raise Skip("this server lists neither qwen3.5:4b nor llama3.2:1b")
 
 
-@case
+@case(tier="manual", os_reviewed="the test reads the catalog file itself; the listing is OS-neutral host code")
 def context_length_follows_ctx_len(api: Api) -> None:
+    """Every chat model's context_length is the server's --ctx-len.
+
+    Manual: needs FLM_TEST_CTX_LEN set to the --ctx-len the server was started with.
+    """
     declared = os.environ.get("FLM_TEST_CTX_LEN")
     if not declared:
         raise Skip("set FLM_TEST_CTX_LEN to the --ctx-len the server was started with")
@@ -188,7 +195,7 @@ def needs_engine(api: Api) -> dict[str, Any]:
     return entry
 
 
-@case
+@case(tier="variant")
 def a_model_listed_with_tools_answers_a_forced_call(api: Api) -> None:
     entry = needs_engine(api)
     reply = api.post(api.body(user("What is the weather in Paris?"), max_tokens=128,
@@ -207,7 +214,7 @@ def a_model_listed_with_tools_answers_a_forced_call(api: Api) -> None:
                f"{reply.status}: {str(reply.body)[:200]}")
 
 
-@case
+@case(tier="variant")
 def a_model_listed_with_image_input_accepts_an_image(api: Api) -> None:
     entry = needs_engine(api)
     message = {"role": "user", "content": [

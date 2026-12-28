@@ -57,7 +57,8 @@ The following endpoints are actively supported and maintained:
 - `v1/chat/completions`
 - [`v1/responses`](../responses/) (stateless text generation and client-executed function calls)
 - [`POST /v1/messages`](../reasoning_and_tools/#anthropic-messages-clients) for Anthropic-compatible clients
-- `v1/audio/transcriptions` (Whisper with `--asr 1`, or a speech model such as [`r2t2:1.7b`](/docs/models/r2t2/) when it is the requested `model`)
+- `v1/audio/transcriptions` (Whisper with `--asr 1`, or a speech model such as [`r2t2:1.7b`](/docs/models/r2t2/) or [`qwen3-asr:1.7b`](/docs/models/qwen3-asr/) when it is the requested `model`)
+- `v1/audio/speech` (text to speech with a [Qwen3-TTS](/docs/models/qwen3-tts/) model, served alone or with `--tts`)
 - [`v1/embeddings`](../../models/embeddinggemma.md)
 - [`GET /health`](../model_capabilities/#check-readiness-and-inspect-a-prompt) (readiness check)
 - [`POST /tokenize`, `POST /detokenize`, `POST /apply-template`](../model_capabilities/#check-readiness-and-inspect-a-prompt) (resident prompt inspection, without a `/v1` prefix)
@@ -369,7 +370,7 @@ Streaming works the same way: each content chunk carries `choices[0].logprobs.co
 - The log probabilities are the model's own distribution, before temperature, top-k/top-p, penalties, or the grammar from `tool_choice` / `response_format` are applied. Under a grammar, the chosen token can be one the model itself thought unlikely.
 - Only `content` has log probabilities. Tokens of `reasoning_content` and of tool calls are left out, and chunks that carry them have `logprobs: null`.
 - `bytes` is `null` for special tokens such as end-of-turn, which can appear among `top_logprobs`. A token that holds only part of a UTF-8 character is named by its bytes, for example `"bytes:\xe4\xbd"`.
-- On `qwen3.8-mtp`, `qwen3.8-dflash2`, `inkling-2-dflash2` and `qwen3.5-dflash2`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
+- On `qwen3.8-mtp`, `qwen3.8-dflash2`, `inkling-2-dflash2`, `qwen3.5-dflash2` and `ornith1.5-dflash`, tokens produced by speculative decoding take their log probabilities from the batched pass that checks the draft. That pass runs different kernels from one-token decoding, so the values can differ slightly from what the same model reports with speculation off.
 - `top_logprobs` without `logprobs=True`, or outside 0–20, gets HTTP 400.
 
 ---
@@ -523,11 +524,25 @@ gc.collect()
 
 Inline images and audio on `/v1/chat/completions` (`image_url`, `input_audio`, and legacy `images` / `audios` fields) are validated **before the model is loaded or streaming begins**. Any malformed media rejects the whole request with HTTP 400 (`"type": "invalid_request_error"`) and names the failing field in `error.param` (for example, `messages[0].content[1].image_url.url`, `messages[0].content[1].input_audio.data`, or `messages[0].images[0]`), using the original request message indices:
 
-- **Images (`image_url` / `images`):** Allowed only in `user` messages (images in `system` or `assistant` messages return HTTP 400). Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
+- **Images (`image_url` / `images`):** Typed images are allowed in `user` messages and in matched tool results as described below. The legacy `images` field remains user-only. Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
 - **Audio (`input_audio` / `audios`):** Send raw base64 audio bytes in `input_audio.data` — **not** a `data:` URL. Malformed `input_audio` objects, missing/non-string/empty `input_audio.data`, `data:` URLs, invalid base64, unrecognized audio containers, and clips containing no audio samples return HTTP 400.
 - **Legacy `images` / `audios` arrays:** Non-array values or non-string entries return HTTP 400. An explicit `null` or empty array (`[]`) is treated as unset.
 
 ---
+
+### Returning an image from a tool
+
+Use a typed `image_url` part instead of `tool.images`. Include the original assistant call and its ID:
+
+```json
+{"role":"tool","tool_call_id":"call_camera","content":[{"type":"text","text":"Left camera:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}
+```
+
+This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the order of text and images. `gemma4-it:e2b` (NPU) and the verified Qwen OGA/HIP packages (`qwen3.5-oga-hipep:9b`, `qwen3.6-oga-hipep:27b` / `35b-a3b`, `qwen3.8-oga-hipep:27b`, and `qwen4-oga-hipep:35b-a3b`) accept images alone or text followed by images; nonempty text after an image returns HTTP 400. These packages accept inline PNG, JPEG and WebP. JPEG data URLs can use `image/jpeg` or `image/jpg`. Other packages/backends reject tool images rather than dropping the image or changing its role. For a parallel call, return one result per ID; the results may arrive in any order.
+
+All results in a batch containing an image must be text or inline images; tool audio is not supported in that batch. On Gemma, a text-only sibling such as `{"n":7}` is sent to the template as the text the tool returned. Earlier all-text batches keep their structured JSON rendering on replay.
+
+Chat `auto` and `/v1/route` filter on tool images anywhere in the submitted history and on their layout even without a new `tools` list. If no installed package fits, `auto` returns 404. To keep a tool workflow on the same model, name that model from its first turn.
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)
 

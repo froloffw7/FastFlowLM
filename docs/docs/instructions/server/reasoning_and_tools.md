@@ -59,14 +59,30 @@ with client.messages.stream(
 |---|---|
 | `model`, `messages`, `max_tokens` | Required. `max_tokens` caps the whole output, including thinking. Top-level `system` takes a string or text blocks. Use `user` and `assistant` roles. End with a user turn: final assistant prefill is not supported. |
 | Text and images | A vision model accepts inline base64 image blocks before the text of a user turn. Image-after-text ordering cannot be represented and returns 400. Remote URL sources, documents and unknown blocks return a field-specific 400. |
-| `tools`, `tool_choice` | Client-executed tools with `input_schema`; `auto`, `any`, `tool` by name, `none`, and `disable_parallel_tool_use`. Return text results with the original `tool_use_id`; unknown, duplicated or missing IDs are refused. `eager_input_streaming` is accepted as a hint. FLM streams text and thinking as they arrive. It buffers each tool input until the block closes, then sends its JSON fragments; on a length stop it withholds the last open tool, even if the parser could turn the unfinished input into valid JSON. Server tools and `is_error:true` results are not supported. |
-| `thinking` | On Qwen3 with the `flm` NPU backend, `enabled` requires an integer `budget_tokens` of at least 1024 and less than `max_tokens`. When a thinking block reaches its budget, FLM feeds its closing token back to the model and continues decoding the answer within the **original** total limit. A natural close may occur sooner. Leave enough total tokens for the visible answer. If a tool grammar is already invalid or rejects the forced close, the turn fails at the budget boundary instead of continuing unconstrained. Unsupported backends, invalid budgets and `adaptive` return 400 before streaming. `disabled` requests the model's no-thinking mode. Omitting `thinking` keeps the model default and sets no manual budget. |
-| Thinking output | Without `display`, FLM returns the model's local reasoning text. `display:"omitted"` returns an empty thinking block. For `"summarized"`, FLM also leaves the block empty: there is no local summarizer, and FLM does not send raw reasoning as a summary. Local signatures are empty; nonempty foreign signatures and redacted blocks cannot be replayed. |
-| `stream`, `temperature`, `top_p`, `top_k` | Forwarded to the shared chat turn. Streams have named events and end with `message_stop`, not `[DONE]`. A failure after streaming begins is an `error` event. |
+| `tools`, `tool_choice` | Client-executed tools with `input_schema`; `auto`, `any`, `tool` by name, `none`, and `disable_parallel_tool_use`. Return results (text, or inline images on the supported packages below) with the original `tool_use_id`; unknown, duplicated or missing IDs are refused. `eager_input_streaming` is accepted as a hint. FLM streams text and thinking as they arrive. It buffers each tool input until the block closes, then sends its JSON fragments; on a length stop it withholds the last open tool, even if the parser could turn the unfinished input into valid JSON. Server tools and `is_error:true` results are not supported. |
+| `thinking` | `enabled` requires an integer `budget_tokens` of at least 1024 and less than `max_tokens`. On Qwen3 with the `flm` NPU backend, when a thinking block reaches its budget, FLM feeds its closing token back to the model and continues decoding the answer within the **original** total limit. A natural close may occur sooner. Leave enough total tokens for the visible answer. If a tool grammar is already invalid or rejects the forced close, the turn fails at the budget boundary instead of continuing unconstrained. Unsupported backends and invalid budgets return 400 before streaming. `adaptive` (Anthropic's current mode) takes no budget; `budget_tokens` is valid only with `enabled` and is rejected with `adaptive`. `disabled` requests the model's no-thinking mode (`none`) and rejects a conflicting non-`none` `output_config.effort`. Omitting `thinking` keeps the model default and sets no manual budget. |
+| `output_config` | Accepts `{"effort": "<level>"}` and `null`. The level is validated with Inkling-2's rules: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a decimal string from `0` to `0.99`; an invalid value returns 400 naming `output_config.effort`. It maps to the chat request's `reasoning_effort`. An explicit effort overrides the `medium` implied by `thinking.type` `enabled`; `disabled` agrees only with `none` and rejects other levels. With `adaptive` or no `thinking` field, `effort` sets the level directly, while omitting it leaves the model default. Unknown keys in `output_config` return 400. |
+| Thinking output | Without `display`, FLM returns the model's local reasoning text. `display:"omitted"` returns an empty thinking block; `"summarized"` is also returned empty (for `enabled` and `adaptive`) because there is no local summarizer, and FLM does not send raw reasoning as a summary. Local signatures are empty; nonempty foreign signatures and redacted blocks cannot be replayed. |
+| `stream`, `temperature`, `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`, `seed` | Forwarded to the shared chat turn. `temperature` and `top_p` take numbers from 0 to 1; `top_k` takes a non-negative integer; `frequency_penalty` and `presence_penalty` take numbers from -2 to 2; `seed` takes an integer. `null` counts as unset, and ill-typed or out-of-range values return 400 naming the field. Streams have named events and end with `message_stop`, not `[DONE]`. A failure after streaming begins is an `error` event. |
 | `cache_control`, `metadata`, `service_tier` | Accepted but ignored. FLM manages its local cache: `input_tokens` excludes `cache_read_input_tokens`, and cache creation is reported as zero. |
 | `stop_sequences` | Nonempty custom sequences are refused; FLM cannot report which matched. |
 
 `anthropic-version`, `anthropic-beta`, `x-api-key` and `Authorization` are optional for local serving. Sending a beta header does not enable hosted features. `/v1/messages/count_tokens` is not part of this route.
+
+### Effort and thinking mapping
+
+| `thinking` | `output_config.effort` | Resulting chat `reasoning_effort` |
+|---|---|---|
+| omitted | omitted or `null` | Model default (unset) |
+| omitted | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or numeric string `0`..`0.99` | The given level, passed through unchanged |
+| `{"type": "enabled", "budget_tokens": N}` | omitted or `null` | `medium` with manual thinking budget `N` |
+| `{"type": "enabled", "budget_tokens": N}` | any valid level | The given level with manual thinking budget `N` (overrides `medium`) |
+| `{"type": "adaptive"}` | omitted or `null` | Model default (unset), no manual budget |
+| `{"type": "adaptive"}` | any valid level | The given level, no manual budget |
+| `{"type": "disabled"}` | omitted, `null`, or `"none"` | `none` |
+| `{"type": "disabled"}` | any level other than `"none"` | HTTP 400 naming `output_config.effort` |
+
+Numeric effort levels are passed as decimal strings such as `"0.5"` (as on the OpenAI endpoint for Inkling-2); the template prints the value it receives. `budget_tokens` with `adaptive`, invalid budget values, and invalid effort values are rejected before generation starts.
 
 ---
 
@@ -86,6 +102,8 @@ FLM detects the format once, when the model loads, from its chat template and to
 | `gemma4` | Gemma4 | `<|channel>thought … <channel|>` | `<|tool_call>call:f{a:<|"|>x<|"|>}<tool_call|>` |
 | `harmony` | gpt-oss | `analysis` channel | `commentary to=functions.f` channel |
 | `inkling` | Inkling-2 | `<|content_thinking|>` message | `<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{…}}` message |
+| `muse` | Muse Glimmer 1.5 | `<|start|>assistant to=self<|message|>…<|eom|>` message | `<|start|>assistant to=f<|message|><atem:function_calls><atem:invoke name="f"><atem:parameter name="k">v</atem:parameter></atem:invoke></atem:function_calls>` message |
+| `glm_xml` | Laguna, Flint | `<think>…</think>` | `<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` |
 | `content_only` | everything else | `<think>…</think>` if the model uses it (e.g. DeepSeek-R1) | none: the model has no tool call syntax |
 
 Your code doesn't depend on any of this. The table explains why a model can or can't call tools, and what its raw output looks like if you ever read the server log.
@@ -314,14 +332,14 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 | `no_think` | **HTTP 400** | **HTTP 400** | `no_think` | **HTTP 400** |
 | anything else | **HTTP 400** | **HTTP 400** | **HTTP 400** | numeric string in `[0, 0.99]`, else **HTTP 400** |
 
-For the Qwen3 and Qwen3.5 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
+For the Qwen3, Qwen3.5, Qwen4, MiniCPM5 and LFM3 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
 
 ```python
 client.chat.completions.create(model="qwen3.5:9b", messages=msgs,
                                extra_body={"chat_template_kwargs": {"enable_thinking": False}})
 ```
 
-`chat_template_kwargs.enable_thinking` means the same as `think`. Only this one key is read; other keys in `chat_template_kwargs` are ignored. A `null` container or value counts as not sent. A value that is not `true` or `false`, a `chat_template_kwargs` that is not an object, or a request whose `think` or `reasoning_effort` says the opposite is rejected with HTTP 400 before any output. Other models ignore the field.
+`chat_template_kwargs.enable_thinking` means the same as `think`. It is the only key read, except that Qwen4 also reads its template's `chat_template_kwargs.reasoning_effort` (see the [Qwen page](https://fastflowlm.com/docs/models/qwen/)); other keys in `chat_template_kwargs` are ignored. A `null` container or value counts as not sent. A value that is not `true` or `false`, a `chat_template_kwargs` that is not an object, or a request whose `think` or `reasoning_effort` says the opposite is rejected with HTTP 400 before any output. Other models ignore the field.
 
 > ℹ️ **The setting applies to its own request.** A request that doesn't mention `think` or `reasoning_effort` gets the model's default, not what an earlier request set. This holds for the `reasoning_effort` levels of GPT-OSS, Hy-Memory and Inkling-2 too.
 
@@ -488,3 +506,5 @@ Answer **every** call with its own `tool` message before the next request. To ge
 | `reasoning_content` is empty but I asked for thinking | The model defaults to thinking off (for example Qwen3 / Qwen3.5 on the NPU or Hy-Memory), or the model doesn't reason. Pass `think: true` or a `reasoning_effort` above `"none"` on the request. |
 | Long pause before the first content token | The model is thinking. Stream it and read `reasoning_content`, or turn thinking off. |
 | `usage` is missing in streams | Pass `stream_options={"include_usage": True}`. |
+
+For image-returning tools, use Chat typed `image_url`, Responses `function_call_output.output[].input_image`, or Anthropic `tool_result.content[].image` with a base64 source. Preserve the call ID (`tool_use_id` on Anthropic). See [supported packages and layouts](../openapi/#returning-an-image-from-a-tool).

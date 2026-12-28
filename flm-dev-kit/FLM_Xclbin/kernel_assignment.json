@@ -121,6 +121,16 @@
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
       }
     },
+    "qwen3-reranker:8b": {
+      "folder": "Qwen3-Reranker-8B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
+        "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B",
+        "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_8B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+      }
+    },
     "qwen3vl-it:4b": {
       "folder": "Qwen3-VL-4B-Instruct-NPU2",
       "kernels": {
@@ -166,6 +176,12 @@
         "layer.xclbin": "xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_2B",
         "lm_head.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_2B",
         "mm.xclbin": "xclbins-dequant_mm_512x512x512",
+        "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "mm_rtm2_glu.xclbin": "xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512",
+        "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
+        "qwen3_5_acc16.switches": "xclbins-Qwen3_5_prefill_switches_acc16",
+        "qwen3_5_acc16s.switches": "xclbins-Qwen3_5_prefill_switches_acc16s_2b",
         "vision_mm.xclbin" : "xclbins-MM_host7_mt_variant_bias_QWEN3_5_2B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_2B-VISION-ATTENTION"
       },
@@ -182,9 +198,11 @@
         "lm_head_q4k.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
         "mm.xclbin": "xclbins-dequant_mm_512x512x512",
         "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "mm_rtm2_glu.xclbin": "xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512",
         "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
         "qwen3_5_acc16.switches": "xclbins-Qwen3_5_prefill_switches_acc16",
+        "qwen3_5_acc16s.switches": "xclbins-Qwen3_5_prefill_switches_acc16s",
         "qwen3_5_decode.switches": "xclbins-Qwen3_5_decode_switches",
         "qwen3_5_verify.switches": "xclbins-Qwen3_5_verify_switches",
         "qwen3_5_vision.switches": "xclbins-Qwen3_5_vision_switches",
@@ -204,7 +222,16 @@
         "GateDeltaNet_prefill.xclbin": "xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill",
         "layer.xclbin": "xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_9B",
         "lm_head.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B",
+        "lm_head_q4k.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_9B_Q4K",
         "mm.xclbin": "xclbins-dequant_mm_512x512x512",
+        "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "mm_rtm2_glu.xclbin": "xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512",
+        "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
+        "qwen3_5_acc16.switches": "xclbins-Qwen3_5_prefill_switches_acc16",
+        "qwen3_5_acc16s.switches": "xclbins-Qwen3_5_prefill_switches_acc16s",
+        "qwen3_5_verify.switches": "xclbins-Qwen3_5_verify_switches_9b",
+        "verify.xclbin": "xclbins-Qwen3_5_verify_switches_9b",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_5_9B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_9B-VISION-ATTENTION"
       },
@@ -354,16 +381,66 @@
         "prefill_overlay.xclbin": "xclbins-MiniCPM5_prefill_overlay"
       }
     },
+    "flint1.1:40b-a2.5b": {
+      "folder": "Flint-v1.1-NPU2",
+      "kernels": {
+        "dense_layer.xclbin": "xclbins-Flint_dense_decoding",
+        "moe_layer.xclbin": "xclbins-Flint_moe_decoding",
+        "lm_head.xclbin": "xclbins-Flint_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-Flint_prefill_overlay"
+      }
+    },
+    "muse-glimmer1.5:30b": {
+      "folder": "Muse-Glimmer-1.5-30B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-MuseGlimmer_dense_decoding",
+        "lm_head.xclbin": "xclbins-MuseGlimmer_lm_head_npu_bin",
+        "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
+        "muse_prefill.switches": "xclbins-MuseGlimmer_prefill_switches",
+        "muse_verify.switches": "xclbins-MuseGlimmer_verify_switches",
+        "muse_vision.switches": "xclbins-MuseGlimmer_vision_switches",
+        "prefill_overlay.xclbin": "xclbins-MuseGlimmer_prefill_overlay",
+        "verify.xclbin": "xclbins-MuseGlimmer_verify_switches",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_MUSE_GLIMMER-VISION-ATTENTION",
+        "vision_mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
+      }
+    },
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {
+        "attn_bfp16c.xclbin": "xclbins-Qwen3_5_gated_attention_prefill_chunked",
         "decode.xclbin": "xclbins-Qwen4_decode_layer",
-        "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
+        "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_switches",
+        "q4m_prefill.switches": "xclbins-Qwen4_prefill_switches",
+        "q4m_vis.switches": "xclbins-Qwen4_vision_switches",
         "verify.xclbin": "xclbins-Qwen4_verify_layer",
+        "vision_attn2.xclbin": "xclbins-Qwen4_vision_switches",
+        "vision_gemm.xclbin": "xclbins-Qwen4_vision_switches",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
       },
       "vlm": true
+    },
+    "sweep-next-edit:0.5b": {
+      "folder": "Sweep-Next-Edit-0.5B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b",
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B",
+        "mm_bfp16.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b",
+        "sne_check.switches": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_0_5B",
+        "sne_prefill.switches": "xclbins-Sweep_Next_Edit_prefill_switches_0_5b"
+      }
+    },
+    "sweep-next-edit:1.5b": {
+      "folder": "Sweep-Next-Edit-1.5B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches",
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B",
+        "mm_bfp16.xclbin": "xclbins-Sweep_Next_Edit_prefill_switches",
+        "sne_check.switches": "xclbins-Sweep_Next_Edit_check_switches_SWEEP_NEXT_EDIT_1_5B",
+        "sne_prefill.switches": "xclbins-Sweep_Next_Edit_prefill_switches"
+      }
     },
     "gemma3:1b": {
       "folder": "Gemma3-1B-NPU2",
@@ -606,6 +683,19 @@
       },
       "vlm": true
     },
+    "gemma4-it:26b-a4b": {
+      "folder": "Gemma4-26B-A4B-IT-NPU2",
+      "kernels": {
+        "gemma4_moe_decode.switches": "xclbins-Gemma4_26B_A4B_decode_switches",
+        "layer.xclbin": "xclbins-Gemma4_26B_A4B_moe_decoding",
+        "lm_head.xclbin": "xclbins-Gemma4_26B_A4B_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-Gemma4_26B_A4B_prefill_overlay",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
+      },
+      "vlm": true
+    },
     "gpt-oss:20b": {
       "folder": "GPT-OSS-20B-NPU2",
       "kernels": {
@@ -678,6 +768,14 @@
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
       }
     },
+    "lfm2.5-tk:2.6b": {
+      "folder": "LFM2.5-2.6B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_64_GQA_1_4",
+        "layer.xclbin": "xclbins-LiquidAI_lfm_npu_bin_LFM_2_5_2_6B",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE"
+      }
+    },
     "lfm3:1.7b": {
       "folder": "LFM3-1.7B-NPU2",
       "kernels": {
@@ -685,8 +783,10 @@
         "dequant.xclbin": "xclbins-Dequant_Q4_0_w128x512",
         "dspark.xclbin": "xclbins-Inkling2_dflash2_layer",
         "layer.xclbin": "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B",
+        "lfm3_prefill.switches": "xclbins-LiquidAI_lfm3_prefill_switches",
         "lm_head_8.xclbin": "xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B",
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC",
+        "mm_acc16_q40.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0",
         "verify.xclbin": "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       }
     },
@@ -695,7 +795,24 @@
       "kernels": {
         "attn.xclbin": "xclbins-LiquidAI_d1_set_attention",
         "d1.switches": "xclbins-LiquidAI_d1_switches",
-        "mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16"
+        "mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_0"
+      }
+    },
+    "d1-omni:600m": {
+      "folder": "D1-Omni-600M-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1o_switches",
+        "d1o.switches": "xclbins-LiquidAI_d1o_switches",
+        "gemm.xclbin": "xclbins-LiquidAI_d1o_switches"
+      }
+    },
+    "d1:3b": {
+      "folder": "D1-3B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "d1q.switches": "xclbins-LiquidAI_d1q_switches",
+        "mm16.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "mmq.xclbin": "xclbins-LiquidAI_d1q_switches"
       }
     },
     "phi4-mini-it:4b": {
@@ -723,6 +840,15 @@
         "prefill_overlay.xclbin": "xclbins-Hy_MT2_1.8B_prefill_overlay"
       }
     },
+    "bonsai:8b": {
+      "folder": "Bonsai-8B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-Bonsai_decoding",
+        "prefill_attn.xclbin": "xclbins-Bonsai_prefill_attn",
+        "prefill_mm.xclbin": "xclbins-Bonsai_prefill_mm",
+        "prefill_overlay.xclbin": "xclbins-Bonsai_prefill_overlay"
+      }
+    },
     "r2t2:1.7b": {
       "folder": "Confucius4-R2T2-NPU2",
       "kernels": {
@@ -733,12 +859,57 @@
         "r2t2.switches": "xclbins-r2t2_switches"
       }
     },
+    "qwen3-asr:1.7b": {
+      "folder": "Qwen3-ASR-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
+    "qwen3-tts:1.7b-base": {
+      "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
+    "qwen3-tts:1.7b-customvoice": {
+      "folder": "Qwen3-TTS-12Hz-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-qwen3_speech_prefill_attention",
+        "cp.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_CP",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER",
+        "prefill.xclbin": "xclbins-qwen3_speech_prefill_mm",
+        "r2t2.switches": "xclbins-qwen3_speech_switches"
+      }
+    },
     "cohere-transcribe2:nano": {
       "folder": "Cohere-Transcribe-2.0-Nano-NPU2",
       "kernels": {
         "audio_gemm.xclbin": "xclbins-bfp16_gemm",
         "cohere_enc.switches": "xclbins-cohere_asr_encoder_switches",
         "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
+      }
+    },
+    "parakeet-tdt-v2:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v2-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop.xclbin": "xclbins-parakeet_tdt_dec_loop_g1",
+        "dec_loop_e.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
+      }
+    },
+    "parakeet-tdt-v3:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v3-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop_v3.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
       }
     },
     "whisper-v3:turbo": {
@@ -768,6 +939,18 @@
         "mm.xclbin": "xclbins-Embedding_Gemma_MM",
         "mv.xclbin": "xclbins-Embedding_Gemma_mv",
         "sliding_attn.xclbin": "xclbins-Embedding_Gemma_gemma_embed_attention_sliding_non_causal_mask"
+      }
+    },
+    "embed-gemma2:740m": {
+      "folder": "EmbeddingGemma-2-NPU2",
+      "kernels": {
+        "attn_global.xclbin": "xclbins-Embedding_Gemma2_attention_global_mqa",
+        "attn_sliding.xclbin": "xclbins-Embedding_Gemma2_attention_sliding_chunked",
+        "eg2.switches": "xclbins-Embedding_Gemma2_eg2_switches",
+        "mm.xclbin": "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU",
+        "vision_attn.xclbin": "xclbins-Embedding_Gemma2_attention_vision",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH"
       }
     },
     "d3:lite": {
@@ -847,7 +1030,12 @@
         "prefill_attn.xclbin": "xclbins-Inkling2_prefill_attention",
         "verify.xclbin": "xclbins-Inkling2_verify_switches",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_4B-VISION-ATTENTION",
-        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM"
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM",
+        "decode_plane4.xclbin": "xclbins-Inkling2_decode_switches_plane4",
+        "inkling2_decode_plane4.switches": "xclbins-Inkling2_decode_switches_plane4",
+        "lm_head.xclbin": "xclbins-Inkling2_lm_head",
+        "verify_plane4.xclbin": "xclbins-Inkling2_verify_switches_plane4",
+        "inkling2_verify_plane4.switches": "xclbins-Inkling2_verify_switches_plane4"
       },
       "vlm": true
     },

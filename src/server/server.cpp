@@ -141,6 +141,17 @@ void brief_print_message_request(nlohmann::json request) {
                             contentItem["input_audio"]["data"] = utf8_truncate_middle(audio_base64, 10, 10);
                         }
                     }
+                    else if (contentItem.contains("type") && contentItem["type"] == "video_url" &&
+                             contentItem["video_url"].is_object()) {
+                        auto& video = contentItem["video_url"];
+                        if (video.contains("url") && video["url"].is_string()) {
+                            std::string video_url = video["url"].get<std::string>();
+                            if (video_url.size() > 20) video["url"] = utf8_truncate_middle(video_url, 10, 10);
+                        }
+                        if (video.contains("frames") && video["frames"].is_array()) {
+                            video["frames"] = std::to_string(video["frames"].size()) + " frame(s)";
+                        }
+                    }
                 }
             }
             // Handle legacy "images" array
@@ -245,6 +256,7 @@ void HttpSession::read_request() {
     res_ = {};
     chat_request = {};
     route_header_.clear();
+    warning_header_.clear();
     parser_.emplace();
     parser_->body_limit(server_.get_max_body_size_bytes());
     arm_deadline(server_.idle_timeout_, requests_ > 0);
@@ -488,21 +500,29 @@ void HttpSession::prepare_response_headers(http::response_header<>& headers, boo
     const auto id = new_http_request_id();
     headers.set("x-request-id", id.data());
     const bool has_route = !preflight && !route_header_.empty() && headers.result_int() == 200;
+    const bool has_warning = !preflight && !warning_header_.empty() && headers.result_int() == 200;
     if (has_route) {
         headers.set("x-flm-route", route_header_);
     }
+    if (has_warning) {
+        headers.set("x-flm-warning", warning_header_);
+    }
     if (!preflight && !origin.empty() && headers.count(http::field::access_control_allow_origin)) {
         // Expose-Headers is a list: add an entry without replacing any already exposed fields.
-        headers.insert(http::field::access_control_expose_headers,
-                       has_route ? "x-request-id, x-flm-route" : "x-request-id");
+        std::string exposed = "x-request-id";
+        if (has_route) exposed += ", x-flm-route";
+        if (has_warning) exposed += ", x-flm-warning";
+        headers.insert(http::field::access_control_expose_headers, exposed);
     }
 
     const std::string method = req_.method() == http::verb::unknown ? "UNKNOWN" : std::string(http::to_string(req_.method()));
     const char* route = server_.routes.count(method + " " + path) ? path.c_str() : "unmatched";
-    // One stdio write, framed on both ends even when another thread is printing a partial line.
-    std::fprintf(stdout, "\nflm.http_response id=%s method=%s route=%s status=%u\n",
-                 id.data(), method.c_str(), route, headers.result_int());
-    std::fflush(stdout);  // Make the record visible in a redirected server log before the reply.
+    // One string, framed on both ends even when another thread is printing a partial line. It goes
+    // through std::cout: under `flm serve`'s async console the writer thread prints it, so the reply
+    // never waits on a redirected stdout. The record can reach the log just after the reply.
+    const std::string record = "\nflm.http_response id=" + std::string(id.data()) + " method=" + method +
+                               " route=" + route + " status=" + std::to_string(headers.result_int()) + "\n";
+    std::cout << record << std::flush;
 }
 
 ///@brief write response
@@ -916,12 +936,16 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
     const auto route_proto = flm::error_model::protocol_for_path(path);
     const bool needs_npu = requires_npu_access(std::string(req.method_string()), path);
-    const bool is_chat = key == "POST /v1/chat/completions" && classify_chat_;
+    const bool is_chat_completions = key == "POST /v1/chat/completions" && classify_chat_;
+    const bool is_chat = is_chat_completions || ((key == "POST /v1/messages" || key == "POST /v1/responses") && classify_chat_);
+    const bool is_auto_routable =
+        (key == "POST /v1/chat/completions" || key == "POST /v1/messages" || key == "POST /v1/responses") && prepare_chat_;
     const bool is_route_preview = key == "POST /v1/route";
-    if (is_chat && !req.body().empty() && !session->chat_request.parsed) {
+    if ((is_chat || is_auto_routable) && !req.body().empty() && !session->chat_request.parsed) {
         flm_prof::scope prof_parse("srv.json_parse");
         try {
             session->chat_request.body = json::parse(req.body());
+            session->chat_request.parsed = true;
         } catch (...) {
             // A full queue takes precedence over a malformed request, as on other routes.
             chat_parse_error = std::current_exception();
@@ -986,7 +1010,9 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             request_id = "req_" + std::to_string(counter.fetch_add(1));
         }
 
-        register_active_request(request_id, cancellation_token);
+        // POST /api/cancel names its target by the same request_id: registering it would replace the target's
+        // entry, and the cancel would cancel itself
+        if (path != "/api/cancel") register_active_request(request_id, cancellation_token);
         auto unregister = std::make_shared<AcceleratorRequestCompletionGuard>([this, request_id, cancellation_token] {
             cancellation_token->complete();
             unregister_active_request(request_id, cancellation_token);
@@ -1015,7 +1041,19 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             staged.version(res_ptr->version());
             // A handler that owns its status (System One: 422 {"detail": ...}) wraps its reply as
             // {"__http_status": code, "__http_body": body}.
-            if (response_data.is_object() && response_data.contains("__http_status")) {
+            if (response_data.is_object() && response_data.contains("__http_body_bytes")) {
+                // A binary body (POST /v1/audio/speech): {"__http_body_bytes": bytes, "__content_type": type,
+                // "__http_headers": {name: value}}; the bytes are never dumped as JSON.
+                staged.result(http::status::ok);
+                staged.body() = response_data["__http_body_bytes"].get<std::string>();
+                staged.set(http::field::content_type, response_data.value("__content_type", std::string("application/octet-stream")));
+                if (response_data.contains("__http_headers")) {
+                    for (const auto& [name, value] : response_data["__http_headers"].items())
+                        staged.set(name, value.get<std::string>());
+                }
+                staged.prepare_payload();
+            }
+            else if (response_data.is_object() && response_data.contains("__http_status")) {
                 staged.result(static_cast<http::status>(response_data["__http_status"].get<int>()));
                 staged.body() = flm::error_model::dump_json(response_data["__http_body"]);
                 staged.set(http::field::content_type, "application/json");
@@ -1073,6 +1111,18 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
         try {
             if (chat_parse_error) std::rethrow_exception(chat_parse_error);
+            // Auto chose before this request waited; a turn that ran since can have made that model unloadable.
+            if (session) {
+                // taken out of the session: the copy of the request it keeps is freed with it
+                const auto choose_again = std::exchange(session->chat_request.choose_again, nullptr);
+                if (choose_again && target == Target::exclusive) {
+                    if (const auto refused = choose_again()) {
+                        finish_with_error(flm::error_model::extract_error(*refused).value_or(
+                            flm::error_model::ErrorValue{400, "invalid_request_error", "Invalid chat routing request"}));
+                        return;
+                    }
+                }
+            }
             it->second(req_ref, send_response, send_streaming_response, session, cancellation_token);
         }
         catch (const json::parse_error& e) {
@@ -1115,7 +1165,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
 
     auto admit_task = [this, process_task = std::move(process_task), route_proto, res_ptr, session,
-                       is_chat, cancellation_token, key, request_use](bool async_resume) mutable -> bool {
+                       is_chat, is_chat_completions, cancellation_token, key, request_use](bool async_resume) mutable -> bool {
         if (!running || cancellation_token->cancelled()) {
             cancellation_token->complete();
             session->close_connection();
@@ -1124,12 +1174,12 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         // Keep the turn executor alive across pending admissions and handoffs during stop().
         auto executor = net::prefer(turn_workers_.get_executor(), net::execution::outstanding_work.tracked);
         AcceleratorRequestCoordinator::Admission admission;
-        if (is_chat && batch_chat_) {
+        if (is_chat_completions && batch_chat_) {
             auto batch_executor = net::prefer(batch_workers_->get_executor(), net::execution::outstanding_work.tracked);
             admission = npu_request_coordinator_.admit_shared(cancellation_token.get(), [this, session] {
                 return batch_chat_(session->chat_request.body);
             }, [this, session] {
-                return classify_chat_(session->chat_request.body);
+                return classify_chat_(session->chat_request.body, true);
             }, [executor, batch_executor, task = std::move(process_task), request_use](Target target, bool, bool shared) mutable {
                 auto run = [task = std::move(task), target, shared, request_use = std::move(request_use)] {
                     task(target, true, shared);
@@ -1138,8 +1188,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 else net::post(executor, std::move(run));
             });
         } else {
-            admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat] {
-                return is_chat ? classify_chat_(session->chat_request.body) : Target::exclusive;
+            admission = npu_request_coordinator_.admit(cancellation_token.get(), [this, session, is_chat, is_chat_completions] {
+                return is_chat ? classify_chat_(session->chat_request.body, is_chat_completions) : Target::exclusive;
             }, [executor, task = std::move(process_task), request_use](Target target, bool) mutable {
                 net::post(executor, [task = std::move(task), target, request_use = std::move(request_use)] {
                     task(target, true, false);
@@ -1172,7 +1222,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         return true;
     };
 
-    if (is_chat && prepare_chat_ && !chat_parse_error) {
+    if (is_auto_routable && !chat_parse_error) {
+        session->chat_request.route_path = path;
         auto admit_shared = std::make_shared<decltype(admit_task)>(std::move(admit_task));
         bool sync_deferred = true;
         const bool async_pending = prepare_chat_(

@@ -131,6 +131,14 @@ enum {
     FLM_BACKEND_TRAIT_ALIGNS_PREFILL_CHUNKS = 1u << 3,
 };
 
+enum {
+    FLM_BACKEND_DEVICE_DOMAIN_AUTO = 0,
+    FLM_BACKEND_DEVICE_DOMAIN_CPU = 1,
+    FLM_BACKEND_DEVICE_DOMAIN_NPU = 2,
+    FLM_BACKEND_DEVICE_DOMAIN_GPU_HIPEP = 3,
+    FLM_BACKEND_DEVICE_DOMAIN_GPU_GENERIC = 4,
+};
+
 typedef struct flm_backend_traits_v1 {
     size_t struct_size;
     uint32_t flags;
@@ -141,11 +149,18 @@ typedef struct flm_backend_traits_v1 {
     /// Borrowed during `register_backend_provider`; the host copies the ids.
     const int32_t* forced_eos_ids;
     size_t forced_eos_ids_size;
+    /// Optional capability tail (present when struct_size >= FLM_BACKEND_TRAITS_V1_CAPABILITIES_SIZE).
+    uint32_t device_domain;
+    uint32_t max_output_tokens;
 } flm_backend_traits_v1;
 
 #define FLM_BACKEND_TRAITS_V1_MIN_SIZE \
     (offsetof(flm_backend_traits_v1, forced_eos_ids_size) + \
      sizeof(((flm_backend_traits_v1*)0)->forced_eos_ids_size))
+
+#define FLM_BACKEND_TRAITS_V1_CAPABILITIES_SIZE \
+    (offsetof(flm_backend_traits_v1, max_output_tokens) + \
+     sizeof(((flm_backend_traits_v1*)0)->max_output_tokens))
 
 /// \brief Operations implemented by one opaque causal-language-model engine.
 /// \note Providers must catch all exceptions before returning through this ABI.
@@ -377,8 +392,12 @@ typedef struct flm_chat_template_result_v1 {
 ///       `tools` are ordered JSON values; `images` and `audios` are string
 ///       arrays; their matching `*_payload_types` are integer arrays using
 ///       0=file, 1=base64, and 2=URL; `requested_max_new_tokens` is an optional
-///       positive integer; `continue_final_message` is a boolean. Fields are
-///       never removed or retyped.
+///       positive integer; `continue_final_message` is a boolean;
+///       `text_completion` is true on a Text Completions request
+///       (`POST /v1/completions`), where `prompt` is raw text: the provider
+///       must not render a chat template and must return the tokens of
+///       `prompt` unchanged, or the host answers 400. Fields are never
+///       removed or retyped.
 ///       Provider-private preprocessed data is returned only as an opaque
 ///       payload.
 /// \note Calls for one instance are serialized. Providers must catch all

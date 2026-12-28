@@ -11,24 +11,50 @@ This page explains the key concepts behind **Local LLM Servers**, including Fast
 
 ## Keeping two chat models loaded
 
-With `flm serve --max-loaded-models 2`, explicitly name the NPU or GPU chat
-model in each request. A request that omits `model` goes to the most recently
-used resident model. Once both models are warm, two `POST /v1/chat/completions`
-requests that explicitly name models on different devices can generate at the
-same time, streamed or not. Requests on the same device queue in order. A model
-switch, an omitted model, or another inference endpoint waits for exclusive
-access. The default `--max-loaded-models 1` keeps turns serial.
+`flm serve <npu_model> <gpu_model>` (in either order) loads both models before it
+answers the first request, and exits with the reason if they cannot stay loaded
+together:
+
+```shell
+flm serve qwen3.5:4b qwen3.5-oga-hipep:9b
+curl http://127.0.0.1:52625/api/ps   # both models, with details.device "npu" and "gpu"
+```
+
+With `flm serve --max-loaded-models 2` and at most one model tag, requests load
+the models instead.
+
+Explicitly name the NPU or GPU chat model in each request. A request that omits
+`model` goes to the most recently used resident model; at first that is the
+first model on the command line. Once both models are warm, two requests that
+explicitly name models on different devices can generate at the same time,
+streamed or not. Each can be a `POST /v1/chat/completions`, `/v1/messages` or
+`/v1/responses` request, so these two run together:
+
+```shell
+curl http://127.0.0.1:52625/v1/messages -H "Content-Type: application/json" \
+  -d '{"model": "qwen3.5:4b", "max_tokens": 200, "messages": [{"role": "user", "content": "Hello"}]}'
+curl http://127.0.0.1:52625/v1/responses -H "Content-Type: application/json" \
+  -d '{"model": "qwen3.5-oga-hipep:9b", "input": "Hello"}'
+```
+
+Requests on the same device queue in order. A model switch, an omitted model, or
+another inference endpoint waits for exclusive access. The default
+`--max-loaded-models 1` keeps turns serial.
 `GET /api/ps` shows what is currently loaded;
 `GET /v1/models` is the catalog, not the resident set.
 On the legacy `GET /api/npu/status`, `active_requests` counts turns that hold
 either device, including a reservation during a queued handoff. A single GPU
 turn counts as one; two independent warm turns count as two.
 
-On Windows the reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b`
-(GPU), using their default cache and prefill settings and at most the package's
-default context length. An uncalibrated package, a larger context, explicit
+The reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b` (GPU),
+using their default cache and prefill settings and at most the package's
+default context length. The pair and the headroom rule below apply on Windows
+and on Linux. The peaks were measured on Windows, and the Linux path was
+checked on one host, a Ryzen AI MAX+ 395 with the GPU model in VRAM. An
+uncalibrated package, a larger context, explicit
 cache/prefill overrides, an unknown memory reading or insufficient shared host
-memory makes the server switch one model at a time instead. A new model on the
+memory makes the server switch one model at a time instead; `flm serve` with two
+models does not start in those cases. A new model on the
 same device replaces its predecessor. Eviction releases only the engine and its
 in-memory conversation state: a later request cold-loads an installed, compatible
 package without downloading it. There is no idle timeout or SSD snapshot.
@@ -38,10 +64,18 @@ commit. On a 64 GB Ryzen AI Max+ 395, the standalone default-context loads
 reduced available memory by about 5.6 GiB (NPU) and 9.3 GiB (GPU). The 10 and
 16 GiB incoming estimates include room for future conversation slots; the check
 also leaves 4 GiB for the resident's slots and 2 GiB for the host. These are
-estimates, not allocator guarantees. Without a supported host-memory reading
-(including on Linux), the server logs the fallback and switches one model at a
-time. If that cold load fails after memory was freed, the evicted model remains
-installed, not resident. An unrelated failure during an admitted two-model load
+estimates, not allocator guarantees. On Linux the check uses `MemAvailable`
+from `/proc/meminfo`; swap is not counted. The 10 and 16 GiB estimates were
+measured on Windows and are used unchanged on Linux. The Linux reading does not
+include GPU VRAM, which is where most of an APU's GPU model sits, and it does
+not see a container or cgroup memory limit: a pair admitted against the host's
+free memory can still be killed by the OOM killer inside a container with a
+`--memory` limit. With `vm.overcommit_memory=2`, `CommitLimit - Committed_AS`
+can be lower than `MemAvailable`, so a load the check admits can still fail.
+That setting is uncommon on desktops. Without a supported host-memory reading,
+the server logs the fallback and switches one model at a time. If that cold
+load fails after memory was freed, the evicted model remains installed, not
+resident. An unrelated failure during an admitted two-model load
 does not cause the server to discard the peer or retry.
 
 ---

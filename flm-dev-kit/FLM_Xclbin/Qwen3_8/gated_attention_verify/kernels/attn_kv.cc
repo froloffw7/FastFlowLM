@@ -24,7 +24,7 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
              , const aie::vector<bf16, 16>& rms
 #endif
 );
-template <unsigned N>
+template <unsigned N, int HALF = 0>
 void scale_div_aie(bf16 *a, bf16* o, float *l);
 template <typename T_in, typename T_out, int N>
 void passThrough_aie(T_in *restrict in0, T_out *restrict out);
@@ -43,6 +43,12 @@ constexpr int l_cons_lock = 7;
 #ifndef ATTN_G
 #define ATTN_G 1
 #endif
+// Tokens per 8-row score mmul, see attn_qk.cc: one y accumulator then holds
+// ATTN_PACK tokens, rows 0-3 token a and rows 4-7 token b.
+#ifndef ATTN_PACK
+#define ATTN_PACK 1
+#endif
+#define ATTN_NY (ATTN_G / ATTN_PACK)
 #if ATTN_G == 1
 constexpr int S_TOKEN_STRIDE = Q_HEADS_PADDED_PER_CU * 16 + 16;
 #else
@@ -162,11 +168,13 @@ void attn_kv(
     , int16_t * lutv_cd
 #endif
 #if ATTN_G > 1
-    // One accumulator per row of the group, tile buffers (iron/attn.py kv_tile).
+    // One accumulator per 8 score rows of the group, tile buffers (iron/attn.py kv_tile).
     , y_acc_dtype *__restrict y_0
+#endif
+#if ATTN_G > 1 && ATTN_NY > 1
     , y_acc_dtype *__restrict y_1
 #endif
-#if ATTN_G > 2
+#if ATTN_G > 1 && ATTN_NY > 2
     , y_acc_dtype *__restrict y_2
     , y_acc_dtype *__restrict y_3
 #endif
@@ -178,24 +186,26 @@ void attn_kv(
 #if ATTN_G == 1
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
     y_acc_dtype *const yg[1] = {y};
-#elif ATTN_G == 2
+#elif ATTN_NY == 1
+    y_acc_dtype *const yg[1] = {y_0};
+#elif ATTN_NY == 2
     y_acc_dtype *const yg[2] = {y_0, y_1};
-#elif ATTN_G == 4
+#elif ATTN_NY == 4
     y_acc_dtype *const yg[4] = {y_0, y_1, y_2, y_3};
 #else
-#error "ATTN_G must be 1, 2 or 4"
+#error "ATTN_G / ATTN_PACK must be 1, 2 or 4"
 #endif
 #if defined(__chess__)
     alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
 #endif
-    alignas(aie::vector_decl_align) static float l[16 * ATTN_G] = {};
+    alignas(aie::vector_decl_align) static float l[16 * ATTN_NY] = {};
     const aie::vector<float, 16> zero = aie::broadcast<float, 16>(0);
 
     // Peano's CDO loader does not zero .bss; keep ping/pong selectors in .data.
     AIE_PERSIST_ZERO static bool is_svc_ping = false;
     AIE_PERSIST_ZERO static bool is_lo_ping = false;
 
-    for (int g = 0; g < ATTN_G; g++) {
+    for (int g = 0; g < ATTN_NY; g++) {
         zero_vectorized<y_acc_dtype, 8*DH>(yg[g]);
         aie::store_v(l + 16 * g, zero);
     }
@@ -235,7 +245,7 @@ void attn_kv(
     // place (y is float, no scratch).  Same 8x8-blocked rows as the prefill.
     tq4aie::from_domain_rows(y, 8, DH, 0x1234u);
 #else
-        for (int g = 0; g < ATTN_G; g++) {
+        for (int g = 0; g < ATTN_NY; g++) {
             bf16 *s = s_base + g * S_TOKEN_STRIDE;
             float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
 #if !defined(SKIP_ATTN)  // timing experiment: locks only
@@ -252,7 +262,7 @@ void attn_kv(
     }
 #endif
     // One output row per token of the group, in token order.
-    for (int g = 0; g < ATTN_G; g++) {
+    for (int g = 0; g < ATTN_NY; g++) {
 #if defined(__chess__)
         passThrough_aie<y_acc_dtype, bf16, 8*DH>(yg[g], y_bf16);
 #else
@@ -263,6 +273,14 @@ void attn_kv(
         _lock_acquire(o_prod_lock);
         scale_div_aie<8 * DH>(y_bf16, o, l + 16 * g);
         _lock_release(o_cons_lock);
+#if ATTN_PACK == 2
+        // the packed second token: rows 4-7
+        is_lo_ping = !is_lo_ping;
+        o = is_lo_ping ? o_ping : o_pong;
+        _lock_acquire(o_prod_lock);
+        scale_div_aie<8 * DH, 1>(y_bf16, o, l + 16 * g);
+        _lock_release(o_cons_lock);
+#endif
     }
 }
 #endif  // PLANE4_KV
@@ -501,18 +519,19 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
 }
 
 #if !defined(__chess__)
-// Stores the first Q 8-lane head slices of v to o, two heads per 16-lane store.
-template <int Q>
+// Stores Q 8-lane head slices of v, from head 4 * HALF on, to o, two heads per
+// 16-lane store.
+template <int Q, int HALF = 0>
 inline void store_head_pairs(bf16 *o, const aie::vector<bf16, 64> &v) {
-    static_assert(Q % 2 == 0 && Q <= 8);
+    static_assert(Q % 2 == 0 && 4 * HALF + Q <= 8);
     if constexpr (Q >= 2) {
-        store_head_pairs<Q - 2>(o, v);
-        aie::store_v(o + 8 * (Q - 2), v.template extract<16>((Q - 2) / 2));
+        store_head_pairs<Q - 2, HALF>(o, v);
+        aie::store_v(o + 8 * (Q - 2), v.template extract<16>(2 * HALF + (Q - 2) / 2));
     }
 }
 #endif
 
-template <unsigned N>
+template <unsigned N, int HALF>
 void scale_div_aie(bf16 *a, bf16* o, float *l) {
     
     constexpr int vec_factor = 64;
@@ -544,14 +563,14 @@ void scale_div_aie(bf16 *a, bf16* o, float *l) {
         aie::vector<bf16, vec_factor> AL_bf16 = AL.template to_vector<bf16>();
 #if defined(__chess__)
         for (int h = 0; h < Q_HEADS_PER_GROUP; h++) {
-            aie::vector<bf16, 8> temp = AL_bf16.extract<8>(h);
+            aie::vector<bf16, 8> temp = AL_bf16.extract<8>(h + Q_HEADS_PER_GROUP * HALF);
             aie::store_v(pO1, temp);
             pO1 += 8;
         }
 #else
         // Peano miscompiles extract<8> with a runtime index. The heads' slices
         // go out back to back, so store them two at a time with constant indices.
-        store_head_pairs<Q_HEADS_PER_GROUP>(pO1, AL_bf16);
+        store_head_pairs<Q_HEADS_PER_GROUP, HALF>(pO1, AL_bf16);
         pO1 += 8 * Q_HEADS_PER_GROUP;
 #endif
         pA1 += vec_factor;

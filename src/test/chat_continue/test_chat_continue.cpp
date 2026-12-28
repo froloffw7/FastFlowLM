@@ -231,6 +231,21 @@ void test_prefill() {
     chat_format_spec qwen = chat_format_make(chat_format_kind::HERMES_JSON, true);
     CHECK_EQ(chat_format_prefill(qwen, "assistant\n<think>\n\n</think>\n\nThe answer is:", true), "");
     CHECK_EQ(chat_format_prefill(qwen, "assistant\n<think>\n\n</think>\n\n<think>\nLet me", true), "<think>");
+
+    // thinking off: the template closed an empty block at the very end of the prompt
+    const chat_format_spec lfm3 = chat_format_make(chat_format_kind::QWEN_XML, true);
+    CHECK(chat_format_reasoning_closed(lfm3, "<|im_start|>assistant\n<think></think>"));
+    CHECK(chat_format_reasoning_closed(qwen, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    // thinking on: the block is open
+    CHECK(!chat_format_reasoning_closed(lfm3, "<|im_start|>assistant\n<think>"));
+    // a closed block earlier in the history, then a header that opens nothing: the model may reason
+    CHECK(!chat_format_reasoning_closed(qwen, "<think>x</think>Paris<|im_end|>\n<|im_start|>assistant\n"));
+    // a block with reasoning in it is not the empty thinking-off one
+    CHECK(!chat_format_reasoning_closed(qwen, "<think>Let me see</think>"));
+    // no reasoning block in the format, or a model that always reasons: never
+    CHECK(!chat_format_reasoning_closed(chat_format_make(chat_format_kind::HERMES_JSON, false),
+                                        "assistant\n<think></think>"));
+    CHECK(!chat_format_reasoning_closed(r1, "<think></think>"));
 }
 
 void test_parse() {
@@ -254,6 +269,15 @@ void test_parse() {
     CHECK_EQ(in_reasoning.content, "Paris.");
     // a newline before a tool call is layout, not an answer
     CHECK_EQ(chat_parse(qwen, "\n<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>", false, keep).content, "");
+    // muse: the prefill is the continued message's header; its first text is exact, later messages laid out
+    const chat_format_spec muse = chat_format_make(chat_format_kind::MUSE, false);
+    CHECK_EQ(chat_parse(muse, "assistant to=user<|message|> Paris.", false, keep).content, " Paris.");
+    CHECK_EQ(chat_parse(muse, "assistant to=user<|message|> Paris.", false, plain).content, "Paris.");
+    CHECK_EQ(chat_parse(muse, "assistant to=user<|message|> Paris \n", true, keep).content, " Paris");
+    chat_msg muse_two = chat_parse(muse, "assistant to=self<|message|> the capital<|eom|><|start|>assistant to=user<|message|> Paris.",
+                                   false, keep);
+    CHECK_EQ(muse_two.reasoning, " the capital");
+    CHECK_EQ(muse_two.content, "Paris.");
 
     // a model that reasons first reads the continued message as reasoning, and closes it
     chat_parse_options closes = keep;

@@ -43,19 +43,23 @@ constexpr std::string_view kMarkerOwner = "FastFlowLM";
 constexpr std::uint64_t kInstallSafetyMargin = 64ULL * 1024ULL * 1024ULL;
 
 const HipEpRuntimeRelease& BuiltInRelease() {
-    // hip-ep v0.5.5 is the first release with ROCm/hip-ep#1877 (the one-row batch MatMul fold and
-    // the GEMM family reuse that the MiniCPM-V batch path is measured with). Its hipgpu.dll states
-    // 0.5.4.0, as that of v0.5.4 does, so the minimum stays 0.5.4: a minimum of 0.5.5 would refuse
-    // this very package. An installed 0.5.4 is therefore used as it is, and the version below
-    // names the install folder (flm-0.5.5), which is how the two are told apart on disk.
+    // hip-ep v0.5.7, which ships onnxruntime-genai 0.20.0. Its hipgpu.dll states 0.5.7.0, and that
+    // is the minimum: a machine with an older package downloads this one into flm-0.5.7 at its
+    // next oga-hipep load, and uses an installed one only when the download fails
+    // (InstallManagedPackage).
     static const HipEpRuntimeRelease release{
-        "0.5.5",
-        "amdgpu-0.5.5.zip",
-        "https://github.com/ROCm/hip-ep/releases/download/v0.5.5/amdgpu-0.5.5.zip",
-        155251582ULL,
-        369553542ULL,
-        "575d5c092e71a257179344362c170bb20a0004d1ef94b14bda70e9677845002b",
-        FileVersion{0, 5, 4, 0},
+        "0.5.7",
+        "amdgpu-0.5.7.zip",
+        "https://github.com/ROCm/hip-ep/releases/download/v0.5.7/amdgpu-0.5.7.zip",
+        155444567ULL,
+        391689956ULL,
+        "36a0c1c4553cc6c225e98dad82077bf81ecc3da38085415613d139a6d6ca56ea",
+        FileVersion{0, 5, 7, 0},
+        std::nullopt,
+        // hip-ep v0.5.6 (hipgpu.dll 0.5.6.0) crashes on a prompt with two images and changes greedy
+        // output (#1586 to #1589). The minimum already keeps discovery from choosing it; this
+        // entry makes the fallback after a failed download prefer any other installed package.
+        {FileVersion{0, 5, 6, 0}},
     };
     return release;
 }
@@ -311,11 +315,27 @@ UniqueHandle AcquireLock(const ManagedPaths& paths, const Hooks& hooks) {
     }
 }
 
+bool SameVersion(FileVersion a, FileVersion b) { return AtLeast(a, b) && AtLeast(b, a); }
+
+/// \brief whether discovery passes over `package`: its hip-ep is one of `skipped`, and
+///        `minimum_ep_version` (a model's minimum among them) does not ask for that version or later
+bool Skipped(const Package& package, std::optional<FileVersion> minimum_ep_version,
+             const std::vector<FileVersion>& skipped) {
+    if (!package.ep_version) return false;
+    for (const FileVersion version : skipped) {
+        if (!SameVersion(*package.ep_version, version)) continue;
+        if (!minimum_ep_version || !AtLeast(*minimum_ep_version, version)) return true;
+    }
+    return false;
+}
+
 std::optional<Package> FirstUsablePackage(const PackageSearch& search,
-                                          std::optional<FileVersion> minimum_ep_version) {
+                                          std::optional<FileVersion> minimum_ep_version,
+                                          const std::vector<FileVersion>& skipped = {}) {
     for (const PackageCandidate& candidate : search.candidates) {
         auto inspected = InspectPackage(candidate, minimum_ep_version);
-        if (auto* package = std::get_if<Package>(&inspected)) return *package;
+        auto* package = std::get_if<Package>(&inspected);
+        if (package && !Skipped(*package, minimum_ep_version, skipped)) return *package;
     }
     return std::nullopt;
 }
@@ -458,12 +478,19 @@ Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks
     EnsureNotReparseIfExists(std::filesystem::path(paths.archive_path.native() + L".part"), "installer archive part");
     UniqueHandle lock = AcquireLock(paths, hooks);
 
-    if (auto package = FirstUsablePackage(SearchPackages(environment), hooks.release.minimum_ep_version)) return *package;
+    if (auto package = FirstUsablePackage(SearchPackages(environment), hooks.release.minimum_ep_version,
+                                          hooks.release.skipped_ep_versions)) {
+        return *package;
+    }
 
     PrepareExistingTarget(paths, hooks);
     EnsureSpaceBudget(paths, hooks);
     if (!EnsureArchiveCached(paths, hooks)) {
-        if (auto installed = FirstUsablePackage(SearchPackages(environment), fallback_minimum)) {
+        // A version the release passes over is used only when no other installed package qualifies.
+        const PackageSearch search = SearchPackages(environment);
+        auto installed = FirstUsablePackage(search, fallback_minimum, hooks.release.skipped_ep_versions);
+        if (!installed) installed = FirstUsablePackage(search, fallback_minimum);
+        if (installed) {
             hooks.log("hip-ep " + hooks.release.version + " download failed; using installed hip-ep " +
                       VersionText(*installed->ep_version) + " from '" + Text(installed->bin) + "'");
             return std::move(*installed);
@@ -657,7 +684,10 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
     if (!search.candidates.empty() && search.candidates.front().source == "HIPEP_PKG_ROOT") {
         return FindPackage(search.candidates, search.notes, model_minimum);
     }
-    if (auto package = FirstUsablePackage(search, hooks.release.minimum_ep_version)) return *package;
+    if (auto package = FirstUsablePackage(search, hooks.release.minimum_ep_version,
+                                          hooks.release.skipped_ep_versions)) {
+        return *package;
+    }
     try {
         const FileVersion fallback_minimum = model_minimum && AtLeast(*model_minimum, kLegacyHipEpVersion)
             ? *model_minimum : kLegacyHipEpVersion;
@@ -674,6 +704,11 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
     }
 }
 
+std::string BuiltInHipEpVersion() {
+    const HipEpRuntimeRelease& release = BuiltInRelease();
+    return release.minimum_ep_version ? VersionText(*release.minimum_ep_version) : release.version;
+}
+
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {
     // Warn once per process about the obsolete environment variable.
     static std::atomic<bool> warned{false};
@@ -686,6 +721,14 @@ Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<
     package.bin = ShortPath(package.bin).value_or(package.bin);
     return package;
 }
+
+// On Windows, loaded DLLs already prevent deletion (checked by DeleteBlocker above), so the
+// process-level usage lock is a no-op here.
+HipEpUsageLock::~HipEpUsageLock() = default;
+
+void HipEpUsageLock::reset() noexcept { fd_ = -1; }
+
+HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path&) { return {}; }
 
 bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpInstallHooks& raw_hooks) {
     const Hooks hooks = ResolveHooks(raw_hooks);

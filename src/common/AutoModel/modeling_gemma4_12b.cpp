@@ -205,7 +205,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     }
     // generate() opens the channel from this flag. It depends only on the request, so record it
     // before a later return. The trim below still runs only when the prompt ends with the channel.
-    this->feed_empty_thought_ = flm::gemma4_feed_empty_thought(this->enable_think, meta_info.continue_final_message);
+    this->feed_empty_thought_ = flm::gemma4_feed_empty_thought(this->enable_think, meta_info.preserve_prompt_tokens());
 
 #if defined(FLM_ENABLE_OGA_HIPEP)
     const bool oga = this->backend_id() == flm::backend::kOgaHipepBackendId;
@@ -423,7 +423,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(gemma4_12b_message, input.tools, meta_info.continue_final_message);
     }
-    else{
+    else if (!meta_info.text_completion) {
 
         nlohmann::ordered_json messages;
         nlohmann::ordered_json content;
@@ -453,7 +453,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
         // generate() feeds this empty thought channel itself when thinking is off.
         // The processor must not run it, or the four tokens would be in the KV cache twice.
         const std::string thought = "<|channel>thought\n<channel|>";
-        if (!this->enable_think && !meta_info.continue_final_message &&
+        if (!this->enable_think && !meta_info.preserve_prompt_tokens() &&
             templated_text.size() >= thought.size() &&
             templated_text.compare(templated_text.size() - thought.size(), thought.size(), thought) == 0) {
             templated_text.resize(templated_text.size() - thought.size());
@@ -463,6 +463,13 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
             throw std::runtime_error("oga-hipep engine is not an OgaEngine");
         std::vector<int> image_tokens = engine->StagePromptImages(templated_text, oga_image_bytes);
         this->profiler_list[TKOEN_ENCODE_TIME].stop(image_tokens.size());
+        // Validate before clearing live KV cache so a 400 rejection never wipes resident history.
+        try {
+            this->_validate_prompt_capacity(meta_info, image_tokens.size(), 0, input.requested_max_new_tokens);
+        } catch (...) {
+            engine->DropStagedPrompt();
+            throw;
+        }
         // The processor already ran the whole prompt, so this prefill must not be chunked,
         // nor start after a cached prefix: the staged inputs are prefilled from token 0.
         if (!this->token_history.empty())
@@ -491,7 +498,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
 
     // update the tokens to include the image tokens
     std::vector<int> tokens;
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     int total_image_tokens = 0;
     for(int i = 0; i < image_payload.num_images; i++){
@@ -558,8 +565,8 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     static_assert(turn_end_token_id == flm::kGemma4TurnEnd);
     // The two tails are exclusive: the channel, or a tool result followed by the turn end the template writes
     // after a reply with text and tool calls. The latter is cut so the checkpoint is a prefix of the next prompt.
-    this->turn_end_trim_ = flm::gemma4_tool_turn_end_trim(this->enable_think, meta_info.continue_final_message, tokens);
-    size_t slot_trim = flm::gemma4_empty_thought_trim(this->enable_think, meta_info.continue_final_message, tokens) +
+    this->turn_end_trim_ = flm::gemma4_tool_turn_end_trim(this->enable_think, meta_info.preserve_prompt_tokens(), tokens);
+    size_t slot_trim = flm::gemma4_empty_thought_trim(this->enable_think, meta_info.preserve_prompt_tokens(), tokens) +
                              this->turn_end_trim_;
     if (image_payload.num_images == 0 && audio_payload.num_audios == 0 && !modal_tokens &&
         this->_prefix_slot_mode(meta_info, tokens.size(), slot_trim)) {
@@ -620,6 +627,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
             media[m].hash = nonzero(prefix_hash_bytes(mel.data(), mel.size() * sizeof(mel[0]), h));
         }
     }
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const prompt_reuse_t plan = this->_plan_reuse(tokens, media);
     {
         auto drop_front = [](auto& vec, size_t count) {

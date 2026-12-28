@@ -134,7 +134,7 @@ bool Gemma3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
         // Templating happens below, together with image decoding, so that a
         // failed image never gets an image-token placeholder in the prompt.
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         if (input.images.size() > 0) {
             nlohmann::ordered_json content;
@@ -244,7 +244,7 @@ bool Gemma3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
             header_print("FLM", "Image loaded in " << duration.count() << "ms");
         }
     }
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     // To avoid redownloading the model, a temporary fix, shall be removed in the next big update on gemma
     // if (tokens[tokens.size() - 1] != 107){
@@ -258,6 +258,7 @@ bool Gemma3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
     // (trim 0). The template folds the system prompt into the first user turn, so the shared head before "<start_of_turn>user" is a
     // BOS token only: no boundary slot, the end slots carry the reuse. After a resume token_history is the slot's tokens, so the
     // plan's skip below is the match length.
+    this->_validate_prompt_capacity(meta_info, tokens.size(), 0, input.requested_max_new_tokens);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine

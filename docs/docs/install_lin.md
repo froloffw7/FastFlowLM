@@ -31,7 +31,7 @@ This article will help you:
 
 ### Supported processors
 
-FastFlowLM on Linux requires an **AMD XDNA2 NPU**.
+NPU models (the `flm` family, for example `qwen3.5:9b`) on Linux require an **AMD XDNA2 NPU**. GPU models (the `-oga-hipep` family) do not need an NPU. They need a supported AMD GPU and the hip-ep package; see [oga-hipep](instructions/cli.md#oga-hipep-oga-models-on-the-gpu).
 
 | Ryzen AI family | Codename | Status |
 |---|---|---|
@@ -161,6 +161,14 @@ xrt-smi examine
 
 If `flm validate` passes but `flm run` fails with `No such device with index '0'`, XRT does not see a device. Make sure `xrt-plugin-amdxdna` is installed and `xrt-smi examine` lists the NPU.
 
+If `flm run` or `xrt-smi examine` prints `libxrt_driver_xdna.so.2: undefined symbol: _ZN8xrt_core7elf_int18get_partition_sizeERKN3xrt3elfE`, the `xrt` and `xrt-plugin-amdxdna` packages do not match: Arch ships `xrt` 2.25.0, while `xrt-plugin-amdxdna` is still built from the 2.21.75 tag, so XRT cannot load the plugin and finds no device ([amd/xdna-driver#1806](https://github.com/amd/xdna-driver/issues/1806)). Until a matching plugin is released, install the `xrt` build that matches the plugin and hold it:
+
+```sh
+sudo pacman -U https://archive.archlinux.org/packages/x/xrt/xrt-1:2.21.75-14-x86_64.pkg.tar.zst
+```
+
+Add `IgnorePkg = xrt` under `[options]` in `/etc/pacman.conf`, confirm `xrt-smi examine` lists the NPU, and remove the `IgnorePkg` line once `xrt-plugin-amdxdna` moves past 2.21.75. Preloading a library that only provides the missing symbol is not a fix: the two versions also number XRT's device queries differently.
+
 > **Arch firmware note:** Some `linux-firmware-other` versions ship both 1.0 and 1.1 NPU firmware for `17f0_10`. On stock Linux 6.19, forcing `npu.sbin.zst` to 1.1 firmware can make the NPU disappear because the in-tree driver expects the older firmware protocol. Use `amdxdna-dkms` or a newer kernel that supports the protocol-7 firmware path, then verify `flm validate` reports firmware `1.1.x`.
 
 ---
@@ -247,19 +255,20 @@ What the text-only build leaves out:
 
 - the audio decoders: libopus, libogg and libvorbis (not downloaded, built or linked) and dr_wav / dr_flac / dr_mp3
 - pocketfft (the FFT behind the audio features) and all audio feature code
-- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`r2t2`) and Cohere Transcribe (`cohere-transcribe2:nano`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`) and their NPU kernels are not installed
+- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`qwen3-asr:1.7b`, `r2t2`), Cohere Transcribe (`cohere-transcribe2:nano`) and Parakeet-TDT (`parakeet-tdt-v2:0.6b`, `parakeet-tdt-v3:0.6b`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`, `libparakeet_tdt_npu.so`) and their NPU kernels are not installed
+- the text-to-speech models Qwen3-TTS (`qwen3-tts:1.7b-customvoice`, `qwen3-tts:1.7b-base`): their code, their engine library (`libqwen3_tts_npu.so`) and their NPU kernels are not installed
 - loading FFmpeg at run time for video input (`FLM_VIDEO_FFMPEG` is forced `OFF`): flm never opens libavformat or libavcodec
 
-What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4 and Nemotron 3.5 Bolt keep text and image input and lose only audio input.
+What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4, Nemotron 3.5 Bolt and EmbeddingGemma 2 (`embed-gemma2:740m`) keep text and image input and lose only audio input.
 
 How a text-only build answers audio requests:
 
 | Request | Answer |
 |---|---|
-| `flm list`, `GET /v1/models` | no speech-to-text models; no model lists `audio` |
-| `flm pull` / `flm run` / `flm serve` of a speech-to-text model | error: not in this build |
-| `flm run` / `flm serve` with `--asr` / `-a` | error: not in this build |
-| `POST /v1/audio/transcriptions` | HTTP 400 |
+| `flm list`, `GET /v1/models` | no speech-to-text or text-to-speech models; no model lists `audio` |
+| `flm pull` / `flm run` / `flm serve` / `flm tts` of a speech model | error: not in this build |
+| `flm run` / `flm serve` with `--asr` / `-a`, `flm serve` with `--tts` | error: not in this build |
+| `POST /v1/audio/transcriptions`, `POST /v1/audio/speech` | HTTP 400 |
 | audio in a chat request (`input_audio` parts, `audios`) | HTTP 400 |
 | `flm version` | `FLM v<version> (text-only build: no audio)`; `--json` and `GET /api/version` add `"audio": false` |
 
