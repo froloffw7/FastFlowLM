@@ -18,6 +18,15 @@
       ],
       "uses": []
     },
+    "bonsai27b_npu": {
+      "families": [
+        "bonsai-2.5"
+      ],
+      "models": [
+        "bonsai2.5:27b"
+      ],
+      "uses": []
+    },
     "cohere_asr_npu": {
       "families": [
         "cohere-transcribe2"
@@ -252,6 +261,16 @@
       ],
       "models": [
         "minicpm5:15b-a2.5b"
+      ],
+      "uses": []
+    },
+    "exaone_npu": {
+      "families": [
+        "exaone"
+      ],
+      "models": [
+        "exaone3.5:2.4b",
+        "exaone3.5-q80:2.4b"
       ],
       "uses": []
     },

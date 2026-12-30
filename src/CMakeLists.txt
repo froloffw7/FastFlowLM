@@ -654,6 +654,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     phi4_npu
     nanbeige_npu
     bonsai_npu
+    bonsai27b_npu
     hunyuan_npu
     hy_mem_npu
     inkling2_npu
@@ -662,6 +663,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     muse_glimmer_npu
     qwen4_moe_npu
     d1o_npu
+    exaone_npu
 )
 
 if(NOT FLM_ENABLE_AUDIO)

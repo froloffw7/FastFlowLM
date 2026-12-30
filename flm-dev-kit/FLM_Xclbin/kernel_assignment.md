@@ -451,9 +451,11 @@ which packs `sne_check.switches`, the switches that run the check pass in the de
 | `attn.xclbin` | `xclbins-Gemma4_attention_DH_512_prefill` | Peano |
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
+| `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E2B` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E2B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16_q41.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 | `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E2B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
@@ -467,9 +469,11 @@ which packs `sne_check.switches`, the switches that run the check pass in the de
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
-| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 | `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
@@ -488,9 +492,11 @@ Q4_1 (converted from NVIDIA's Q4_K_M GGUF), as for `gemma4-it:e4b`.
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
-| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 | `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
@@ -510,10 +516,12 @@ dispatch, used for the verify rows and the draft rows) and `verify.xclbin` (`Gem
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
+| `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `lm_head_8.xclbin` | `xclbins-Gemma4_lm_head_8_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 | `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
 | `verify.xclbin` | `xclbins-Gemma4_verify_decoding_GEMMA4_E4B` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
@@ -549,10 +557,12 @@ Gemma4-E4B with the Gemma4 MTP NPU assistant drafter (engine `gemma4e_dflash`, `
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
+| `gemma4e_prefill.switches` | `xclbins-Gemma4_prefill_switches_e4b` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `lm_head_8.xclbin` | `xclbins-Gemma4_lm_head_8_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE_Q4_1` | Peano |
 | `mtp_attention.xclbin` | `xclbins-Gemma4_mtp_assistant_attention` | Peano |
 | `mtp_ops.xclbin` | `xclbins-Gemma4_mtp_assistant_ops` | Peano |
 | `mtp_projection.xclbin` | `xclbins-Gemma4_mtp_assistant` | Peano |
@@ -615,7 +625,7 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 |---|---|---|
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `fused_prefill.xclbin` | `xclbins-Gemma4_fused_prefill` | Peano |
-| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_KVBFP` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
@@ -770,6 +780,9 @@ reading the decode weight buffers.
 | `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
+| `minicpm5_decode.switches` | `xclbins-MiniCPM5_decode_switches` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `minicpm5_prefill.switches` | `xclbins-MiniCPM5_prefill_switches` | Peano |
 
 ### Flint
 
@@ -1197,6 +1210,26 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 | `layer.xclbin` | `xclbins-generic_decoding_layer_PHI4_4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 
+### EXAONE
+
+#### `exaone3.5:2.4b` → `EXAONE-3.5-2.4B-Instruct-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-EXAONE3_5_attention_prefill` | Peano |
+| `dequant_mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
+| `exaone.switches` | `xclbins-EXAONE3_5_prefill_switches_q4k` | Peano |
+| `layer.xclbin` | `xclbins-EXAONE3_5_decoding_EXAONE_2_4B_Q4K` | Peano |
+
+#### `exaone3.5-q80:2.4b` → `EXAONE-3.5-2.4B-Instruct-Q80-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-EXAONE3_5_attention_prefill` | Peano |
+| `dequant_mm.xclbin` | `xclbins-EXAONE3_5_prefill_mm` | Peano |
+| `exaone.switches` | `xclbins-EXAONE3_5_prefill_switches` | Peano |
+| `layer.xclbin` | `xclbins-EXAONE3_5_decoding_EXAONE_2_4B` | Peano |
+
 ### Nanbeige
 
 #### `nanbeige4.1:3b` → `Nanbeige4.1-3B-NPU2`
@@ -1227,6 +1260,14 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 | `prefill_attn.xclbin` | `xclbins-Bonsai_prefill_attn` | Peano |
 | `prefill_mm.xclbin` | `xclbins-Bonsai_prefill_mm` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Bonsai_prefill_overlay` | Peano |
+
+#### `bonsai2.5:27b` → `Bonsai-2.5-27B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `layer.xclbin` | `xclbins-Bonsai27B_decoding` | Peano |
+| `prefill_attn.xclbin` | `xclbins-Bonsai27B_prefill_attn` | Peano |
+| `prefill_mm.xclbin` | `xclbins-Bonsai27B_prefill_mm` | Peano |
 
 `prefill_overlay.xclbin` runs the prefill matmuls and attention in one hardware context; `prefill_mm.xclbin` and `prefill_attn.xclbin`
 are the fallback when the overlay cannot load (or with `BONSAI_PREFILL_OVERLAY=0`).

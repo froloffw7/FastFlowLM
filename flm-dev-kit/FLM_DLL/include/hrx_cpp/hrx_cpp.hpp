@@ -938,6 +938,7 @@ public:
         flushed_ = false;
         submit_error_ = false;
     }
+    explicit operator bool() const { return !runs_.empty(); }
 
     void execute() {
         std::lock_guard<std::recursive_mutex> lk(stream_mu());

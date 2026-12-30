@@ -83,8 +83,10 @@ Source: "cohere_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "parakeet_tdt_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_tts_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "sweep_next_edit_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "exaone_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "nanbeige_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "bonsai_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "bonsai27b_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_dflash.dll"; DestDir: "{app}"; Flags: ignoreversion

@@ -8,6 +8,7 @@
 ///       this build has it.
 #include "AutoModel/flm_backend.hpp"
 #include "AutoModel/model_backend.hpp"
+#include "models/exaone/flm/aie2p/exaone_npu.hpp"
 #include "models/gemma/flm/aie2p/gemma_npu.hpp"
 #include "models/gemma4_12b/flm/aie2p/gemma4_12b_npu.hpp"
 #include "models/gemma4_moe/flm/aie2p/gemma4_moe_npu.hpp"
@@ -33,6 +34,7 @@
 #include "models/minicpm_v_4_7_q80/flm/aie2p/minicpm_v_4_7_q80_npu.hpp"
 #include "models/nanbeige/flm/aie2p/nanbeige_npu.hpp"
 #include "models/bonsai/flm/aie2p/bonsai_npu.hpp"
+#include "models/bonsai27b/flm/aie2p/bonsai27b_npu.hpp"
 #include "models/phi4/flm/aie2p/phi4_npu.hpp"
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
@@ -149,8 +151,10 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
     RegisterFlm<bonsai_npu>(registry, "bonsai");
+    RegisterFlm<bonsai27b_npu>(registry, "bonsai-2.5");
     RegisterFlm<phi4_npu>(registry, "phi4");
     RegisterFlm<sweep_next_edit_npu>(registry, "sweep-next-edit");
+    RegisterFlm<exaone_npu>(registry, "exaone");
 
 #if defined(FLM_ENABLE_CORE)
     registry.register_backend("gemma4e", flm::backend::kCoreBackendId,
